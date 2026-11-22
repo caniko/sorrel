@@ -83,29 +83,33 @@ where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str,
 {
-    build(session, label_str, session.applied_commands())
+    build(session, label_str, &session.applied_commands(), false)
 }
 
 /// The document for a session whose artifacts were just rewritten (a sealed
-/// save): labels only, every cluster a unit.
+/// save): labels only, with one unit per cluster that still has spikes.
 pub fn curation_document_sealed<P, F>(session: &Session<P>, label_str: F) -> Value
 where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str,
 {
-    build(session, label_str, Vec::new())
+    build(session, label_str, &[], true)
 }
 
-fn build<P, F>(session: &Session<P>, label_str: F, history: Vec<CurationCommand>) -> Value
+fn build<P, F>(
+    session: &Session<P>,
+    label_str: F,
+    history: &[CurationCommand],
+    sealed: bool,
+) -> Value
 where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str,
 {
     let p = &session.provider;
     let uid = |c: ClusterId| p.unit_id_json(c);
-    let sealed = history.is_empty();
     let mut cmds = Vec::new();
-    flatten(&history, &mut cmds);
+    flatten(history, &mut cmds);
     let structural = cmds.iter().any(|c| {
         matches!(
             c,
@@ -114,18 +118,21 @@ where
     });
 
     if !structural {
-        // Labels only: either a sealed save (every cluster is a unit) or a
+        // Labels only: either a sealed save (only live clusters) or a
         // history that never touched spike membership (the provider's units).
         let n_units = if sealed {
             session.n_clusters()
         } else {
             p.n_clusters()
         };
-        let units = (0..n_units).map(|i| (uid(ClusterId(i)), ClusterId(i)));
-        let (defs, labels) = labels_document(session, &label_str, units);
+        let units = (0..n_units)
+            .map(ClusterId)
+            .filter(|&c| !sealed || !session.spike_times(c).is_empty())
+            .map(|c| (uid(c), c));
+        let (defs, labels) = labels_document(session, &label_str, units.clone());
         let mut doc = json!({
             "format_version": "2",
-            "unit_ids": (0..n_units).map(|i| uid(ClusterId(i))).collect::<Vec<_>>(),
+            "unit_ids": units.map(|(id, _)| id).collect::<Vec<_>>(),
             "label_definitions": defs,
             "manual_labels": labels,
             "merges": [],
@@ -535,6 +542,7 @@ pub fn import_commands<P: DataProvider>(
     use anyhow::bail;
     use sorrel_io::kilosort::valid_tag;
     use sorrel_io::ClusterId;
+    use std::collections::HashSet;
 
     let p = &session.provider;
     let clusters = (0..p.n_clusters()).map(ClusterId);
@@ -557,17 +565,59 @@ pub fn import_commands<P: DataProvider>(
             .copied()
             .with_context(|| format!("unit id {uid} is not in this dataset"))
     };
+    let mut merges = Vec::new();
+    let mut seen = HashSet::new();
+    let mut revived_targets = HashSet::new();
+    let mut empty_merge_sources = HashSet::new();
+    for group in &doc.merges {
+        let mut members = group
+            .iter()
+            .map(|u| cluster(u))
+            .collect::<Result<Vec<_>>>()?;
+        members.sort_unstable();
+        members.dedup();
+        if let Some(dup) = members.iter().find(|c| !seen.insert(**c)) {
+            bail!("cluster {} appears in more than one merge group", dup.0);
+        }
+        if let Some((&target, sources)) = members.split_first() {
+            // Already merged sources have nothing left to move, including tags.
+            let mut live_sources = Vec::new();
+            for &s in sources {
+                if session.spike_times(s).is_empty() {
+                    empty_merge_sources.insert(s);
+                } else {
+                    live_sources.push(s);
+                }
+            }
+            if !live_sources.is_empty() {
+                if session.spike_times(target).is_empty() {
+                    revived_targets.insert(target);
+                }
+                merges.push(CurationCommand::Merge {
+                    sources: live_sources,
+                    target,
+                });
+            }
+        }
+    }
     let mut out = Vec::new();
     for (uid, quality, tags) in &doc.labels {
         let c = cluster(uid)?;
+        if let Some(bad) = tags.iter().find(|t| !valid_tag(t)) {
+            bail!("unit {uid}: invalid tag {bad:?} (empty, or contains a comma/tab/newline)");
+        }
+        // Preserve metadata for provider-declared zero-spike units, not merged-away sources.
+        if session.spike_times(c).is_empty()
+            && !revived_targets.contains(&c)
+            && (empty_merge_sources.contains(&c) || !p.spike_times(c).is_empty())
+        {
+            continue;
+        }
         if let Some(q) = quality {
             let op = label_op(q.as_str())?;
             if label_op(current(c))? != op {
                 out.push(CurationCommand::Relabel { cluster: c, op });
             }
-        }
-        if let Some(bad) = tags.iter().find(|t| !valid_tag(t)) {
-            bail!("unit {uid}: invalid tag {bad:?} (empty, or contains a comma/tab/newline)");
         }
         // Session markers are not review state: ignore them when comparing
         // (re-import stays a no-op), never take them from the file, and keep
@@ -589,27 +639,7 @@ pub fn import_commands<P: DataProvider>(
             });
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    for group in &doc.merges {
-        let mut members = group
-            .iter()
-            .map(|u| cluster(u))
-            .collect::<Result<Vec<_>>>()?;
-        members.sort_unstable();
-        members.dedup();
-        if let Some(dup) = members.iter().find(|c| !seen.insert(**c)) {
-            bail!("cluster {} appears in more than one merge group", dup.0);
-        }
-        if let Some((&target, sources)) = members.split_first() {
-            // Already merged (e.g. imported, then saved): nothing left to move.
-            if sources.iter().any(|&s| !session.spike_times(s).is_empty()) {
-                out.push(CurationCommand::Merge {
-                    sources: sources.to_vec(),
-                    target,
-                });
-            }
-        }
-    }
+    out.extend(merges);
     Ok(out)
 }
 
@@ -736,6 +766,123 @@ mod tests {
     fn steps(doc: &Value) -> &Vec<Value> {
         doc.as_array()
             .expect("a history with merges/splits is a list")
+    }
+
+    #[test]
+    fn sealed_document_omits_emptied_clusters() {
+        let (mut s, _d) = session_with(3);
+        s.dispatch(merge(&[1], 0)).unwrap();
+
+        let doc = curation_document_sealed(&s, label_str);
+        assert_eq!(doc["unit_ids"], json!([0, 2]));
+        let labeled_ids: Vec<_> = doc["manual_labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|unit| unit["unit_id"].clone())
+            .collect();
+        assert_eq!(labeled_ids, vec![json!(0), json!(2)]);
+    }
+
+    #[test]
+    fn import_merge_does_not_copy_tags_from_already_empty_sources() {
+        let (mut s, _d) = session_with(4);
+        let empty = ClusterId(1);
+        let target = ClusterId(0);
+        s.dispatch(CurationCommand::Tag {
+            cluster: empty,
+            tags: vec!["review:split".into()],
+        })
+        .unwrap();
+        s.dispatch(merge(&[1], 3)).unwrap();
+        assert!(s.spike_times(empty).is_empty());
+        assert!(s.tags(empty).iter().any(|t| t == "review:split"));
+        let doc = sorrel_io::CurationImport {
+            labels: vec![("1".into(), None, vec![])],
+            merges: vec![vec!["0".into(), "1".into(), "2".into()]],
+        };
+
+        for command in import_commands(&s, &doc, |c| label_str(&s.label(c).unwrap())).unwrap() {
+            s.dispatch(command).unwrap();
+        }
+        assert_eq!(s.spike_times(target), &[SampleIndex(0), SampleIndex(20)]);
+        assert!(!s.tags(target).iter().any(|t| t == "review:split"));
+    }
+
+    #[test]
+    fn import_labels_and_tags_an_empty_merge_target_before_reviving_it() {
+        let (mut s, _d) = session_with(3);
+        let target = ClusterId(1);
+        s.dispatch(merge(&[1], 0)).unwrap();
+        assert!(s.spike_times(target).is_empty());
+        let doc = sorrel_io::CurationImport {
+            labels: vec![(
+                "1".into(),
+                Some(sorrel_io::kilosort::PhyLabel::Good),
+                vec!["review:merge".into()],
+            )],
+            merges: vec![vec!["1".into(), "2".into()]],
+        };
+
+        let commands = import_commands(&s, &doc, |c| label_str(&s.label(c).unwrap())).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                CurationCommand::Relabel {
+                    cluster: ClusterId(1),
+                    op: PhyLabelOp::SetGood
+                },
+                CurationCommand::Tag {
+                    cluster: ClusterId(1),
+                    ..
+                },
+                CurationCommand::Merge {
+                    target: ClusterId(1),
+                    ..
+                },
+            ]
+        ));
+        for command in commands {
+            s.dispatch(command).unwrap();
+        }
+        assert_eq!(s.spike_times(target), &[SampleIndex(20)]);
+        assert_eq!(s.label(target), Some(MockLabel::Good));
+        assert!(s.tags(target).iter().any(|t| t == "review:merge"));
+    }
+
+    #[test]
+    fn labels_only_import_preserves_metadata_for_provider_empty_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("s.journal")).unwrap();
+        let provider = Mock {
+            spikes: vec![vec![SampleIndex(10)], vec![], vec![SampleIndex(20)]],
+        };
+        let mut s = Session::new(provider, journal);
+        s.dispatch(merge(&[2], 0)).unwrap();
+        let mut doc = sorrel_io::CurationImport {
+            labels: [1, 2]
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        Some(sorrel_io::kilosort::PhyLabel::Good),
+                        vec!["agree".into()],
+                    )
+                })
+                .to_vec(),
+            merges: vec![vec!["0".into(), "1".into(), "2".into()]],
+        };
+        let current = |c| label_str(&s.label(c).unwrap());
+        assert!(import_commands(&s, &doc, current).unwrap().is_empty());
+        doc.merges.clear();
+
+        let commands = import_commands(&s, &doc, current).unwrap();
+        assert_eq!(commands.len(), 2);
+        for command in commands {
+            s.dispatch(command).unwrap();
+        }
+        assert!(s.spike_times(ClusterId(1)).is_empty());
+        assert_eq!(s.label(ClusterId(1)), Some(MockLabel::Good));
+        assert_eq!(s.tags(ClusterId(1)), ["agree"]);
     }
 
     #[test]

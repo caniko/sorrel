@@ -725,7 +725,13 @@ where
                 let s = host.read();
                 arg_u32_list(args, "clusters")?
                     .into_iter()
-                    .map(|c| check(&s, c))
+                    .map(|c| {
+                        let c = check(&s, c)?;
+                        if s.spike_times(c).is_empty() {
+                            return fail(format!("cluster {} is empty", c.0));
+                        }
+                        Ok(c)
+                    })
                     .collect::<Result<_, _>>()?
             };
             if ui.select.send(clusters).is_err() {
@@ -3152,6 +3158,40 @@ mod tests {
         assert_eq!((h.read().n_clusters(), h.read().version()), (n, v));
         let fresh = proposals::spike_basis(&h.read(), ClusterId(0));
         apply_split(&h, Actor::Human, ClusterId(0), vec![0], &fresh).unwrap();
+    }
+
+    #[test]
+    fn select_rejects_emptied_clusters_and_delivers_live_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = SessionHost::new(mock_session(dir.path()));
+        h.apply(
+            Actor::Human,
+            CurationCommand::Merge {
+                sources: vec![ClusterId(1)],
+                target: ClusterId(0),
+            },
+        )
+        .unwrap();
+        let (ui, rx) = ui();
+        let mut env = Env::new(dir.path(), false, label).with_ui(Some(ui));
+        let mut select = |id, clusters| {
+            handle_line(
+                &h,
+                &mut env,
+                &call(id, "select", json!({"clusters": clusters})),
+            )
+            .unwrap()
+        };
+
+        let bad = select(1, vec![0, 1]);
+        assert_eq!(bad["result"]["isError"], true);
+        assert!(bad["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cluster 1 is empty"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(select(2, vec![0])["result"]["isError"], false);
+        assert_eq!(rx.try_recv().unwrap(), [ClusterId(0)]);
     }
 
     #[test]
