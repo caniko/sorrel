@@ -1727,10 +1727,7 @@ fn features_grid_lasso_split() {
         snap(&mut h, "features_grid", name);
         lasso_and_split(&mut h);
         snap(&mut h, "features_lasso", name);
-        h.key_press(egui::Key::K);
-        settle(&mut h);
-        let s = sorrel_ui::jobs::read(h.state().session()).history_len();
-        assert_eq!(s, 1, "k splits the lassoed spikes as one journal entry");
+        assert_brushed_split(&mut h, true);
         h
     });
 }
@@ -2783,10 +2780,7 @@ fn amplitudes_threshold_split() {
         }
         h.input_mut().modifiers = egui::Modifiers::NONE;
         snap(&mut h, "amplitudes_threshold", name);
-        h.key_press(egui::Key::K);
-        settle(&mut h);
-        let s = sorrel_ui::jobs::read(h.state().session()).history_len();
-        assert_eq!(s, 1, "k splits the spikes under the threshold");
+        assert_brushed_split(&mut h, false);
         h
     });
 }
@@ -2857,10 +2851,7 @@ fn features_lasso_drawing_and_kmeans() {
         h.get_by_label("k-means").click();
         settle(&mut h);
         snap(&mut h, "features_kmeans", name);
-        h.key_press(egui::Key::K);
-        settle(&mut h);
-        let s = sorrel_ui::jobs::read(h.state().session()).history_len();
-        assert_eq!(s, 1, "k splits the k-means lasso as one journal entry");
+        assert_brushed_split(&mut h, true);
         // The Features pane is narrow (Compact): auto-run lives in its ⚙ popover.
         h.get_all_by_label("⚙")
             .find(|n| (630.0..955.0).contains(&n.rect().center().x))
@@ -4327,20 +4318,58 @@ fn mclust_w1_limit_set_multi_projection_commit_esc_brush_and_atomic_split() {
     );
     click_tab(&mut h, "Features");
 
-    // Pressing K commits one atomic split, and Ctrl+Z undoes it cleanly.
-    let (before_clusters, before_n) = {
+    // Restore the second Include so K cuts the intersection of both projections.
+    lasso_points_in_cell(&mut h, 2, 4);
+    h.get_by_label("+ limit").click();
+    settle(&mut h);
+    assert_eq!(count_committed_include(&h), 2);
+    let combined = h.state().brushes().spikes.as_ref().unwrap();
+    let (before_clusters, before_n, expected) = {
         let s = sorrel_ui::jobs::read(h.state().session());
-        (s.spike_clusters_global().to_vec(), s.n_clusters())
+        let expected: Vec<_> = combined
+            .spikes
+            .iter()
+            .filter_map(|(cid, hits)| {
+                let times = s.spike_times(*cid);
+                if hits.is_empty() || hits.len() == times.len() {
+                    return None;
+                }
+                let (inside, outside): (Vec<_>, Vec<_>) = times
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .partition(|&(i, _)| hits.contains(&(i as u32)));
+                Some((*cid, s.label(*cid), inside, outside))
+            })
+            .collect();
+        (s.spike_clusters_global().to_vec(), s.n_clusters(), expected)
     };
+    assert!(expected
+        .iter()
+        .any(|(_, label, _, _)| *label != Some(PhyLabel::Unsorted)));
+
+    // Pressing K commits one atomic split, and Ctrl+Z undoes it cleanly.
     h.key_press(egui::Key::K);
     settle(&mut h);
     {
         let s = sorrel_ui::jobs::read(h.state().session());
         assert_eq!(s.history_len(), 1, "K commits one atomic split");
-        assert!(
-            s.n_clusters() > before_n,
-            "split creates at least one child cluster"
-        );
+        assert_eq!(s.n_clusters(), before_n + expected.len() as u32);
+        for ((cid, label, inside, outside), child) in expected.into_iter().zip(before_n..) {
+            let child = sorrel_io::ClusterId(child);
+            assert_eq!(s.label(cid), label);
+            assert_eq!(s.label(child), Some(PhyLabel::Unsorted));
+            assert!(s
+                .spike_times(cid)
+                .iter()
+                .copied()
+                .eq(inside.into_iter().map(|(_, t)| t)));
+            assert!(s
+                .spike_times(child)
+                .iter()
+                .copied()
+                .eq(outside.into_iter().map(|(_, t)| t)));
+        }
         assert_ne!(s.spike_clusters_global(), before_clusters);
     }
 
@@ -4768,4 +4797,98 @@ fn mclust_w6_waveform_mean_sd_and_time_brush_overlay() {
         !caption.contains("loading"),
         "time-brush overlay job should be settled, got {caption:?}"
     );
+}
+
+fn assert_brushed_split(h: &mut Harness<'static, App>, keep_selected: bool) {
+    let (n_before, expected) = {
+        let s = sorrel_ui::jobs::read(h.state().session());
+        let brush = h.state().brushes().spikes.as_ref().expect("spike brush");
+        let mut expected = Vec::new();
+        for (cid, locals) in &brush.spikes {
+            let cid = *cid;
+            let times = s.spike_times(cid);
+            if locals.is_empty() || locals.len() == times.len() {
+                continue;
+            }
+            let mut keep_mask = vec![false; times.len()];
+            for &i in locals.iter() {
+                keep_mask[i as usize] = true;
+            }
+            let (mut kept, mut moved) = (Vec::new(), Vec::new());
+            for (&time, hit) in times.iter().zip(keep_mask) {
+                if hit == keep_selected {
+                    kept.push(time);
+                } else {
+                    moved.push(time);
+                }
+            }
+            expected.push((
+                cid,
+                s.label(cid).expect("existing cluster has a label"),
+                kept,
+                moved,
+            ));
+        }
+        (s.n_clusters(), expected)
+    };
+    assert!(
+        expected
+            .iter()
+            .any(|(_, label, _, _)| *label != PhyLabel::Unsorted),
+        "fixture must split at least one labeled cluster"
+    );
+    h.key_press(egui::Key::K);
+    settle(h);
+    let s = sorrel_ui::jobs::read(h.state().session());
+    assert_eq!(s.history_len(), 1, "one journal entry per split gesture");
+    assert_eq!(s.n_clusters(), n_before + expected.len() as u32);
+    for (offset, (cid, label, kept, moved)) in expected.into_iter().enumerate() {
+        let new_cid = sorrel_io::ClusterId(n_before + offset as u32);
+        assert_eq!(s.label(cid), Some(label), "original cluster {cid:?}");
+        assert_eq!(s.spike_times(cid), kept, "original cluster {cid:?}");
+        assert_eq!(s.label(new_cid), Some(PhyLabel::Unsorted));
+        assert_eq!(s.spike_times(new_cid), moved, "new cluster {new_cid:?}");
+    }
+}
+
+#[test]
+fn amplitudes_polygon_lasso_keeps_brushed_spikes_and_label() {
+    if no_gpu() {
+        return;
+    }
+    let mut h = fixture("split-labels-amp-lasso", 3, egui::Theme::Dark);
+    h.key_press(egui::Key::ArrowDown);
+    settle(&mut h);
+    click_tab(&mut h, "Amplitudes");
+    let plot = h.get_by_label("amplitude plot").rect();
+    // Cluster 0's template amplitudes sit near the top of the plot across the
+    // full time span; lasso the left half of that top band.
+    let (left, right, top, bottom) = (
+        plot.left() + 20.0,
+        plot.center().x,
+        plot.top() + 2.0,
+        plot.top() + 60.0,
+    );
+    for pos in [
+        egui::pos2(left, top),
+        egui::pos2(right, top),
+        egui::pos2(right, bottom),
+        egui::pos2(left, bottom),
+    ] {
+        h.hover_at(pos);
+        h.input_mut().modifiers = egui::Modifiers::COMMAND;
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            h.step();
+        }
+        settle(&mut h);
+    }
+    h.input_mut().modifiers = egui::Modifiers::NONE;
+    settle(&mut h);
+    assert_brushed_split(&mut h, true);
 }

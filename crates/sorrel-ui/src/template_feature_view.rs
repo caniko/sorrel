@@ -35,7 +35,7 @@ struct TfSet {
 #[derive(Default)]
 pub struct TemplateFeatureState {
     lasso: Lasso,
-    split_requested: bool,
+    pending_split: Option<(Vec<ClusterId>, u64)>,
     pz: crate::panzoom::PanZoom,
     memo: Memo<(Vec<ClusterId>, u64), Option<Arc<TfSet>>>,
     vertices: Option<(u64, bool, Arc<Vec<ScatterVertex>>)>,
@@ -49,12 +49,16 @@ impl TemplateFeatureState {
         self.lasso.is_closed()
     }
     pub fn request_split(&mut self) {
-        self.split_requested = self.lasso.is_closed();
+        self.pending_split = self
+            .memo
+            .last_key()
+            .filter(|_| self.lasso_closed())
+            .cloned();
     }
     pub fn cancel_lasso(&mut self) -> bool {
         let had = self.lasso.is_active();
         self.lasso.clear();
-        self.split_requested = false;
+        self.pending_split = None;
         had
     }
     pub fn cancel(&mut self) {
@@ -124,14 +128,23 @@ pub fn template_feature_view<P: DataProvider>(
 ) -> Option<Vec<(ClusterId, Vec<u32>)>> {
     let theme = Theme::from_ui(ui);
     if !session.cluster_index().has_template_features() {
+        state.pending_split = None;
         ui.label("template_features.npy and template_feature_ind.npy not loaded");
         return None;
     }
     if selection.len() != 2 {
+        state.pending_split = None;
         ui.label("select exactly two clusters (phy TemplateFeatureView)");
         return None;
     }
     let key = (selection.to_vec(), session.version());
+    if state
+        .pending_split
+        .as_ref()
+        .is_some_and(|target| target != &key)
+    {
+        state.pending_split = None;
+    }
     let sel = selection.to_vec();
     let current = state
         .memo
@@ -233,11 +246,15 @@ pub fn template_feature_view<P: DataProvider>(
             y.0 + (data.bottom() - p.y) / data.height() * (y.1 - y.0),
         ]
     };
-    if !state.lasso.interact(0, &resp, to_data, to_screen).consumed {
+    let ev = state.lasso.interact(0, &resp, to_data, to_screen);
+    if ev.changed || state.lasso.is_editing() {
+        state.pending_split = None;
+    }
+    if !ev.consumed {
         state.pz.interact(&resp, data);
     }
     state.lasso.paint(&painter, to_screen, theme.text);
-    // A1: the lasso is the spike brush (once the set is current).
+    // A1/A2: brush, ink, and hover-ring only apply once the set matches `selection`.
     if current.is_some() {
         sync_spike_brush(
             brushes,
@@ -252,41 +269,47 @@ pub fn template_feature_view<P: DataProvider>(
                 SpikeBrush::new(BrushSource::TemplateFeatureLasso, session.version(), hits)
             },
         );
-    }
-    // Brushed spikes on top in ink; a spike hovered elsewhere is ringed.
-    let ink = ink_packed(dark);
-    let sb = brushes.spikes.as_ref();
-    state.ink.paint(
-        ui,
-        data,
-        "template-feature-ink",
-        ink_key(set.generation, dark, brushes),
-        x,
-        y,
-        || {
-            let Some(sb) = sb else { return Vec::new() };
-            set.points
-                .iter()
-                .filter(|p| p.1 != BACKGROUND && sb.contains(selection[p.1 as usize], p.0))
-                .map(|p| ScatterVertex {
-                    pos: [p.2, p.3],
-                    color: ink,
-                })
-                .collect()
-        },
-    );
-    if let Some(h) = brushes.hover {
-        let ringed = set
-            .points
-            .iter()
-            .find(|p| p.1 != BACKGROUND && p.0 == h.local && selection[p.1 as usize] == h.cluster);
-        if let Some(q) = ringed {
-            ring(&painter, ui, to_screen([q.2, q.3]));
+        // Brushed spikes on top in ink; a spike hovered elsewhere is ringed.
+        let ink = ink_packed(dark);
+        let sb = brushes.spikes.as_ref();
+        state.ink.paint(
+            ui,
+            data,
+            "template-feature-ink",
+            ink_key(set.generation, dark, brushes),
+            x,
+            y,
+            || {
+                let Some(sb) = sb else { return Vec::new() };
+                set.points
+                    .iter()
+                    .filter(|p| {
+                        p.1 != BACKGROUND
+                            && selection
+                                .get(p.1 as usize)
+                                .is_some_and(|&c| sb.contains(c, p.0))
+                    })
+                    .map(|p| ScatterVertex {
+                        pos: [p.2, p.3],
+                        color: ink,
+                    })
+                    .collect()
+            },
+        );
+        if let Some(h) = brushes.hover {
+            let ringed = set.points.iter().find(|p| {
+                p.1 != BACKGROUND
+                    && p.0 == h.local
+                    && selection.get(p.1 as usize) == Some(&h.cluster)
+            });
+            if let Some(q) = ringed {
+                ring(&painter, ui, to_screen([q.2, q.3]));
+            }
         }
     }
 
-    if state.split_requested && state.lasso.is_closed() && current.is_some() {
-        state.split_requested = false;
+    if state.pending_split.is_some() && state.lasso.is_closed() && current.is_some() {
+        state.pending_split = None;
         let hits = split_hits(&set, &state.lasso, selection);
         state.lasso.clear();
         return Some(hits);

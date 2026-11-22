@@ -7,7 +7,7 @@ use sorrel_io::ClusterId;
 pub enum Snippet {
     /// `:g` merge the selection.
     Merge,
-    /// `:k` split off the lassoed spikes.
+    /// `:k` keep the lassoed spikes in their original cluster ID and label, moving the rest to a new unsorted cluster.
     Split,
     /// `:c 3 7 10-12` select these clusters.
     Select(Vec<ClusterId>),

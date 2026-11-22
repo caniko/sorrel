@@ -90,6 +90,20 @@ struct AmpKey {
     reorder: bool,
 }
 
+impl AmpKey {
+    /// Same clusters, session version, and displayed coordinate settings;
+    /// allows only the sample-to-full transition in Raw mode.
+    fn same_axes(&self, other: &Self) -> bool {
+        self.selection == other.selection
+            && self.version == other.version
+            && self.kind == other.kind
+            && self.feature == other.feature
+            && self.cfg == other.cfg
+            && self.shanks == other.shanks
+            && self.reorder == other.reorder
+    }
+}
+
 struct AmpSet {
     points: Vec<AmpPoint>,
     /// Every selected spike is present (splits need that).
@@ -110,7 +124,7 @@ pub struct AmplitudeViewState {
     lasso: Lasso,
     /// Amplitude threshold from Alt+right-drag (phy v2.1).
     threshold: Option<f32>,
-    split_requested: bool,
+    pending_split: Option<(AmpKey, Option<u32>)>,
     want_full: bool,
     memo: Memo<AmpKey, Arc<AmpSet>>,
     /// Stored sorter amplitudes, independent of the view's amplitude type.
@@ -155,7 +169,21 @@ impl AmplitudeViewState {
     }
 
     pub fn request_split(&mut self) {
-        self.split_requested = self.can_split();
+        // The last set may still be on screen while a new selection or axis loads.
+        // Capture the displayed Raw channel alongside its key so a later `want_full`
+        // request cannot pick up another cluster's channel from `memo.last()`.
+        let channel = self.memo.last().and_then(|s| s.channel);
+        self.pending_split = self
+            .memo
+            .last_key()
+            .filter(|_| self.can_split())
+            .cloned()
+            .map(|key| (key, channel));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_lasso(&mut self) {
+        self.lasso = Lasso::new(0, vec![[-1.0, 0.5], [1.0, 0.5], [1.0, 1.5], [-1.0, 1.5]]);
     }
 
     /// Esc: drop the lasso and the threshold. Returns whether there was one.
@@ -163,7 +191,7 @@ impl AmplitudeViewState {
         let had = self.lasso.is_active() || self.threshold.is_some();
         self.lasso.clear();
         self.threshold = None;
-        self.split_requested = false;
+        self.pending_split = None;
         self.want_full = false;
         had
     }
@@ -179,7 +207,13 @@ impl AmplitudeViewState {
 
 /// What the Amplitudes pane asks the app to do.
 pub enum AmpAction {
-    Split(Vec<(ClusterId, Vec<u32>)>),
+    /// Polygon lasso split: keep the selected (inside) spikes in their
+    /// original cluster (preserving its ID and label) and move the cut-away
+    /// remainder to a new `unsorted` cluster.
+    LassoSplit(Vec<(ClusterId, Vec<u32>)>),
+    /// Threshold split: move spikes below the threshold line out to a new
+    /// `unsorted` cluster while spikes above stay in the original cluster.
+    ThresholdSplit(Vec<(ClusterId, Vec<u32>)>),
     /// Alt+click: move the trace to this sample.
     Seek(u64),
 }
@@ -199,11 +233,13 @@ pub fn amplitude_view<P: DataProvider>(
 ) -> Option<AmpAction> {
     let theme = Theme::from_ui(ui);
     if selection.is_empty() {
+        state.pending_split = None;
+        state.want_full = false;
         ui.label("no selection");
         return None;
     }
     let raw = state.kind == AmpKind::Raw;
-    let key = AmpKey {
+    let mut key = AmpKey {
         selection: selection.to_vec(),
         version: session.version(),
         kind: state.kind,
@@ -213,12 +249,19 @@ pub fn amplitude_view<P: DataProvider>(
         cfg: if raw { cfg } else { TracePreproc::default() },
         shanks: if raw { shanks.to_vec() } else { Vec::new() },
         reorder,
-        full: if raw && state.want_full {
-            state.memo.last().and_then(|s| s.channel)
-        } else {
-            None
-        },
+        full: None,
     };
+    if state
+        .pending_split
+        .as_ref()
+        .is_some_and(|(target, _)| !target.same_axes(&key))
+    {
+        state.pending_split = None;
+        state.want_full = false;
+    }
+    if raw && state.want_full {
+        key.full = state.pending_split.as_ref().and_then(|(_, ch)| *ch);
+    }
     let job_key = key.clone();
     let current = state
         .memo
@@ -385,12 +428,18 @@ pub fn amplitude_view<P: DataProvider>(
         session.provider.sample_rate().max(1.0),
     );
     let ev = state.lasso.interact(0, &resp, to_data, to_screen);
+    if ev.changed || state.lasso.is_editing() {
+        state.pending_split = None;
+        state.want_full = false;
+    }
     if !ev.consumed {
         state.pz.interact(&resp, data);
         time_brush_gesture(&resp, brushes, data, x, true);
         if alt && resp.dragged_by(egui::PointerButton::Secondary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 state.threshold = Some(to_data(p)[1]);
+                state.pending_split = None;
+                state.want_full = false;
             }
         } else if alt && resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
@@ -494,17 +543,23 @@ pub fn amplitude_view<P: DataProvider>(
         );
     }
 
-    if state.split_requested && state.can_split() {
+    if state.pending_split.is_some() && state.can_split() {
         match current.filter(|s| s.full) {
             Some(set) => {
-                state.split_requested = false;
+                state.pending_split = None;
                 state.want_full = false;
+                let is_lasso = state.lasso.is_closed();
                 let splits = split_hits(&set, &state.lasso, state.threshold, selection);
                 state.lasso.clear();
                 state.threshold = None;
-                return Some(AmpAction::Split(splits));
+                return Some(if is_lasso {
+                    AmpAction::LassoSplit(splits)
+                } else {
+                    AmpAction::ThresholdSplit(splits)
+                });
             }
-            None => state.want_full = true,
+            None if raw => state.want_full = true,
+            None => {}
         }
     }
     action

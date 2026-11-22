@@ -55,16 +55,16 @@ sorrel open <KILOSORT_DIR> --dat recording.dat --sample-rate 30000 --channels 32
 
 Defaults on `trunk`; `Ctrl` is `Cmd` on macOS. Rebind in **Settings → Keyboard shortcuts**.
 
-| Key                                   | Action                                                                                                  |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `G`                                   | Merge the selection into the first-selected cluster                                                     |
-| `K`                                   | Split off the spikes inside the Features lasso                                                          |
-| `Alt+G` / `Alt+M` / `Alt+N` / `Alt+U` | Label the **best** clusters Good / MUA / Noise / Unsorted (`Ctrl+…` similar, `Ctrl+Alt+…` all selected) |
-| `↓` / `↑` / `Space` / `Shift+Space`   | Next / previous best cluster in table order; next / previous similar cluster                            |
-| `Alt+←` / `Alt+→`                     | Pan trace window (drag / wheel in the trace also pans; Ctrl-wheel zooms)                                |
-| `Ctrl+Z` / `Ctrl+Shift+Z`             | Undo / redo (`Ctrl+Y` also redoes)                                                                      |
-| `Ctrl+S`                              | Save `spike_clusters.npy` + `cluster_group.tsv`                                                         |
-| `H` / `?` / `F1`                      | Keyboard & mouse help overlay                                                                           |
+| Key                                   | Action                                                                                                              |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `G`                                   | Merge the selection into the first-selected cluster                                                                 |
+| `K`                                   | Keep spikes inside the lasso in their original cluster (same ID and label); move the rest to a new unsorted cluster |
+| `Alt+G` / `Alt+M` / `Alt+N` / `Alt+U` | Label the **best** clusters Good / MUA / Noise / Unsorted (`Ctrl+…` similar, `Ctrl+Alt+…` all selected)             |
+| `↓` / `↑` / `Space` / `Shift+Space`   | Next / previous best cluster in table order; next / previous similar cluster                                        |
+| `Alt+←` / `Alt+→`                     | Pan trace window (drag / wheel in the trace also pans; Ctrl-wheel zooms)                                            |
+| `Ctrl+Z` / `Ctrl+Shift+Z`             | Undo / redo (`Ctrl+Y` also redoes)                                                                                  |
+| `Ctrl+S`                              | Save `spike_clusters.npy` + `cluster_group.tsv`                                                                     |
+| `H` / `?` / `F1`                      | Keyboard & mouse help overlay                                                                                       |
 
 Views are dockable tiles: drag tabs to rearrange, `×` to close, the
 **View** menu to reopen. The complete keymap, snippets and mouse gestures are in

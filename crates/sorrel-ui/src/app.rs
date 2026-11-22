@@ -105,6 +105,33 @@ fn follow_split(cluster: ClusterId) -> Follow {
     Box::new(move |ev| [&[cluster][..], new_ids(ev, 1)].concat())
 }
 
+/// Local spike indices in `0..n_spikes` that are NOT in `keep` (sorted,
+/// deduplicated). Used when a lasso / k-means cut keeps the selected spikes
+/// in their original cluster (preserving its ID and label) and moves the
+/// cut-away remainder to a new `unsorted` cluster.
+///
+/// Returns `Ok(Vec::new())` when every spike is in `keep` (nothing to cut)
+/// and `Err` if any index in `keep` is out of range.
+fn complement_spike_idx(n_spikes: usize, keep: &[u32]) -> anyhow::Result<Vec<u32>> {
+    let mut kept = vec![false; n_spikes];
+    let mut kept_count = 0usize;
+    for &idx in keep {
+        let Some(slot) = kept.get_mut(idx as usize) else {
+            anyhow::bail!("spike index {idx} out of range for cluster of {n_spikes} spikes");
+        };
+        if !*slot {
+            *slot = true;
+            kept_count += 1;
+        }
+    }
+    if kept_count == n_spikes {
+        return Ok(Vec::new());
+    }
+    Ok((0..n_spikes as u32)
+        .filter(|&i| !kept[i as usize])
+        .collect())
+}
+
 /// Per-spike depth estimator a backend can plug in (see
 /// [`SorrelApp::set_depth_source`]).
 pub type DepthFn<P> = fn(&Session<P>) -> Option<SpikeDepths>;
@@ -1389,41 +1416,85 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         ));
     }
 
-    /// Turn lasso hits into one journal entry (a batch when several
-    /// clusters were lassoed) and select source + new halves afterwards.
-    fn apply_lasso_splits(&mut self, splits: Vec<(ClusterId, Vec<u32>)>) {
-        let mut cmds = Vec::new();
-        let mut sources = Vec::new();
-        for (cluster, spike_idx) in splits.into_iter().filter(|(_, s)| !s.is_empty()) {
-            sources.push(cluster);
-            cmds.push(CurationCommand::Split {
-                cluster,
-                spike_idx,
-                new_cluster: ClusterId(0), // schema field; ClusterIndex auto-allocates
-                by: sorrel_data::command::Method::Manual,
-            });
-        }
-        let cmd = match cmds.len() {
-            0 => {
-                self.status = toast("no spikes inside the lasso; no split made");
-                return;
-            }
-            1 => cmds.remove(0),
-            _ => match CurationCommand::batch(cmds) {
-                Some(b) => b,
-                None => return,
+    fn apply_splits(
+        &mut self,
+        expected_version: u64,
+        splits: Vec<(ClusterId, Vec<u32>)>,
+        keep_selected: bool,
+    ) {
+        let sources = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ClusterId>::new()));
+        let build_sources = std::rc::Rc::clone(&sources);
+        let mut no_split = None;
+        let ok = self.commit_built(
+            if keep_selected {
+                "lasso split"
+            } else {
+                "threshold split"
             },
-        };
-        // The new halves are the tail of the event, in command order.
-        let follow: Follow = Box::new(move |ev| {
-            let new = new_ids(ev, sources.len());
-            sources
-                .iter()
-                .zip(new)
-                .flat_map(|(&c, &n)| [c, n])
-                .collect()
-        });
-        self.commit_with_follow(cmd, follow);
+            |session| {
+                if session.version() != expected_version {
+                    anyhow::bail!("session changed before split could apply; retry the split");
+                }
+                let mut all_inside = false;
+                let mut cmds = Vec::new();
+                let mut sources = build_sources.borrow_mut();
+                for (cluster, idx) in splits.into_iter().filter(|(_, idx)| !idx.is_empty()) {
+                    if cluster.0 >= session.n_clusters() {
+                        anyhow::bail!("cluster {} does not exist", cluster.0);
+                    }
+                    let n = session.spike_times(cluster).len();
+                    let cut_idx = if keep_selected {
+                        let cut_idx = complement_spike_idx(n, &idx)?;
+                        if cut_idx.is_empty() {
+                            all_inside = true;
+                            continue;
+                        }
+                        cut_idx
+                    } else {
+                        if let Some(&i) = idx.iter().find(|&&i| i as usize >= n) {
+                            anyhow::bail!("spike index {i} out of range for cluster of {n} spikes");
+                        }
+                        idx
+                    };
+                    sources.push(cluster);
+                    cmds.push(CurationCommand::Split {
+                        cluster,
+                        spike_idx: cut_idx,
+                        new_cluster: ClusterId(0), // schema field; ClusterIndex auto-allocates
+                        by: sorrel_data::command::Method::Manual,
+                    });
+                }
+                if cmds.is_empty() {
+                    no_split = Some(if all_inside {
+                        "all spikes are inside the lasso; nothing to cut"
+                    } else if keep_selected {
+                        "no spikes inside the lasso; no split made"
+                    } else {
+                        "no spikes below the threshold; no split made"
+                    });
+                    return Ok(None);
+                }
+                let cmd = match cmds.len() {
+                    1 => cmds.remove(0),
+                    _ => CurationCommand::batch(cmds)
+                        .ok_or_else(|| anyhow::anyhow!("failed to build split batch"))?,
+                };
+                Ok(Some(cmd))
+            },
+            // The new halves are the tail of the event, in command order.
+            Box::new(move |ev| {
+                let sources = sources.borrow();
+                let new = new_ids(ev, sources.len());
+                sources
+                    .iter()
+                    .zip(new)
+                    .flat_map(|(&c, &n)| [c, n])
+                    .collect()
+            }),
+        );
+        if let (true, Some(message)) = (ok, no_split) {
+            self.status = toast(message);
+        }
     }
 
     fn save(&mut self) {
@@ -2297,7 +2368,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     .saturating_sub(self.window_len as u64);
                 self.window_start = sample.min(max);
             }
-            ViewAction::Split(splits) => self.apply_lasso_splits(splits),
+            ViewAction::Split {
+                expected_version,
+                splits,
+                keep_selected,
+            } => self.apply_splits(expected_version, splits, keep_selected),
             ViewAction::Suggest(act) => self.apply_suggest_action(act),
             ViewAction::SelectSimilar { cluster, add } => {
                 if add {
@@ -2958,6 +3033,7 @@ mod tests {
     use sorrel_data::session::ApplyPhyLabel;
     use sorrel_data::{Journal, PhyLabelOp, Session};
     use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples, TraceSlice};
+    use std::time::Duration;
 
     #[test]
     fn remapping_dialog_submit_does_not_leave_native_enter_bound() {
@@ -3051,6 +3127,12 @@ mod tests {
                 PhyLabelOp::SetMua => 2,
                 PhyLabelOp::SetNoise => 3,
             }
+        }
+    }
+
+    impl sorrel_io::HasAmplitudes for StubProvider {
+        fn spike_amplitudes(&self, cluster: ClusterId) -> &[f32] {
+            &[1.0, 2.0][..self.spike_times(cluster).len()]
         }
     }
 
@@ -3221,7 +3303,7 @@ mod tests {
     #[test]
     fn split_follow_uses_the_ids_the_apply_allocated() {
         let (mut app, _d) = make_app();
-        app.apply_lasso_splits(vec![(ClusterId(0), vec![0])]);
+        split_current(&mut app, vec![(ClusterId(0), vec![0])], true);
         assert_eq!(app.selection.as_slice(), &[ClusterId(0), ClusterId(3)]);
         // Cluster 1 still has both spikes (a split must leave one behind).
         assert!(app.commit(CurationCommand::Split {
@@ -3440,6 +3522,19 @@ mod tests {
 
     fn history_len(app: &SorrelApp<StubProvider>) -> usize {
         read(&app.session).history_len()
+    }
+
+    fn split_current(
+        app: &mut SorrelApp<StubProvider>,
+        splits: Vec<(ClusterId, Vec<u32>)>,
+        keep_selected: bool,
+    ) {
+        let expected_version = read(&app.session).version();
+        app.apply_view_action(ViewAction::Split {
+            expected_version,
+            splits,
+            keep_selected,
+        });
     }
 
     fn agent_merges_one_into_zero(app: &SorrelApp<StubProvider>) {
@@ -3853,10 +3948,64 @@ mod tests {
     }
 
     #[test]
+    fn pending_amplitude_lasso_does_not_cut_a_replacement_selection() {
+        let (mut app, _dir) = make_app();
+        write(&app.session).seed_amplitudes();
+        let mut tiles = egui_tiles::Tiles::default();
+        let root = tiles.insert_pane(Pane::Amplitudes);
+        app.tree = egui_tiles::Tree::new("pending-amplitude-cut", root, tiles);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SorrelApp<StubProvider>| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.tiles_and_popouts(&ctx, Some(ui));
+            });
+        };
+        let baseline = history_len(&app);
+        let render_until_hits = |app: &mut SorrelApp<StubProvider>, cluster| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                frame(app);
+                if history_len(app) != baseline
+                    || app
+                        .brushes
+                        .spikes
+                        .as_ref()
+                        .is_some_and(|brush| brush.of(cluster) == [0])
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "amplitude hits not ready");
+                std::thread::yield_now();
+            }
+        };
+
+        let (a, b) = (ClusterId(0), ClusterId(1));
+        app.selection.replace(a);
+        app.amplitude_state.set_test_lasso();
+        render_until_hits(&mut app, a);
+        let version = read(&app.session).version();
+        app.dispatch_intent(Intent::Split);
+        app.selection.replace(b);
+        assert_eq!(read(&app.session).version(), version);
+        render_until_hits(&mut app, b);
+
+        assert_eq!(history_len(&app), baseline);
+        assert_eq!(
+            read(&app.session).spike_times(b),
+            &[SampleIndex(40), SampleIndex(60)]
+        );
+        // The same polygon can split B, but only after a fresh K.
+        app.dispatch_intent(Intent::Split);
+        frame(&mut app);
+        assert_eq!(history_len(&app), baseline + 1);
+        assert_eq!(read(&app.session).spike_times(b), &[SampleIndex(40)]);
+    }
+
+    #[test]
     fn an_empty_lasso_reports_why_k_did_not_make_a_split() {
         let (mut app, _dir) = make_app();
         let before = read(&app.session).spike_clusters_global().to_vec();
-        app.apply_lasso_splits(vec![(ClusterId(0), Vec::new())]);
+        split_current(&mut app, vec![(ClusterId(0), Vec::new())], true);
         assert_eq!(history_len(&app), 0);
         assert_eq!(read(&app.session).spike_clusters_global(), before);
         assert!(app.status.as_ref().unwrap().0.contains("no spikes inside"));
@@ -3866,7 +4015,7 @@ mod tests {
     fn undoing_a_split_drops_the_freed_half_from_the_selection() {
         let (mut app, _dir) = make_app();
         app.selection.replace(ClusterId(0));
-        app.apply_lasso_splits(vec![(ClusterId(0), vec![0])]);
+        split_current(&mut app, vec![(ClusterId(0), vec![0])], true);
         assert_eq!(read(&app.session).n_clusters(), 4);
         assert_eq!(
             app.selection.as_slice(),
@@ -3888,7 +4037,11 @@ mod tests {
         use crate::brush::{BrushSource, SpikeBrush};
         let (mut app, _dir) = make_app();
         let before = read(&app.session).spike_clusters_global().to_vec();
-        app.apply_lasso_splits(vec![(ClusterId(0), vec![0]), (ClusterId(1), vec![0])]);
+        split_current(
+            &mut app,
+            vec![(ClusterId(0), vec![0]), (ClusterId(1), vec![0])],
+            true,
+        );
         assert_eq!(history_len(&app), 1, "a multi-cluster cut is one Undo step");
         assert_eq!(read(&app.session).n_clusters(), 5);
         app.feature_state.set_test_lasso();
@@ -4080,5 +4233,174 @@ mod tests {
         assert_eq!(read(&app.session).n_live_clusters(), 3);
         app.dispatch_intent(Intent::SelectCluster(ClusterId(0)));
         assert_eq!(app.selection.as_slice(), &[ClusterId(0)]);
+    }
+
+    #[test]
+    fn lasso_split_keeps_selected_spikes_and_original_label_and_marks_cut_unsorted() {
+        for (op, expected_label) in [
+            (PhyLabelOp::SetGood, 1u8),
+            (PhyLabelOp::SetMua, 2u8),
+            (PhyLabelOp::SetNoise, 3u8),
+            (PhyLabelOp::SetUnsorted, 0u8),
+        ] {
+            let (mut app, _dir) = make_app();
+            assert!(app.commit(CurationCommand::Relabel {
+                cluster: ClusterId(0),
+                op,
+            }));
+            // Cluster 0 has spikes at SampleIndex(10) (local 0) and SampleIndex(30) (local 1).
+            // Selecting local 0 keeps SampleIndex(10) in cluster 0 with its original label
+            // and moves the cut-away SampleIndex(30) into new cluster 3 as unsorted (0).
+            split_current(&mut app, vec![(ClusterId(0), vec![0])], true);
+            {
+                let s = read(&app.session);
+                assert_eq!(s.spike_times(ClusterId(0)), &[SampleIndex(10)]);
+                assert_eq!(s.label(ClusterId(0)), Some(expected_label));
+                assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(30)]);
+                assert_eq!(s.label(ClusterId(3)), Some(0));
+            }
+            assert_eq!(app.selection.as_slice(), &[ClusterId(0), ClusterId(3)]);
+
+            // Undo restores all spikes to cluster 0 with its original label.
+            app.dispatch_intent(Intent::Undo);
+            {
+                let s = read(&app.session);
+                assert_eq!(s.n_clusters(), 3);
+                assert_eq!(
+                    s.spike_times(ClusterId(0)),
+                    &[SampleIndex(10), SampleIndex(30)]
+                );
+                assert_eq!(s.label(ClusterId(0)), Some(expected_label));
+            }
+
+            // Redo re-applies the split with the same spike ownership and labels.
+            app.dispatch_intent(Intent::Redo);
+            {
+                let s = read(&app.session);
+                assert_eq!(s.spike_times(ClusterId(0)), &[SampleIndex(10)]);
+                assert_eq!(s.label(ClusterId(0)), Some(expected_label));
+                assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(30)]);
+                assert_eq!(s.label(ClusterId(3)), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn lasso_split_all_spikes_inside_is_a_noop_and_skips_fully_enclosed_clusters_in_batch() {
+        let (mut app, _dir) = make_app();
+        assert!(app.commit(CurationCommand::Relabel {
+            cluster: ClusterId(0),
+            op: PhyLabelOp::SetGood,
+        }));
+        assert!(app.commit(CurationCommand::Relabel {
+            cluster: ClusterId(1),
+            op: PhyLabelOp::SetNoise,
+        }));
+        let hist_before = history_len(&app);
+
+        // Selecting every spike of cluster 0 leaves nothing to cut away.
+        split_current(&mut app, vec![(ClusterId(0), vec![0, 1])], true);
+        assert_eq!(history_len(&app), hist_before);
+        assert!(app.error.is_none());
+        assert!(app
+            .status
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("all spikes are inside"));
+
+        // In a multi-cluster lasso, a fully enclosed cluster stays untouched
+        // while the partially enclosed cluster keeps its selected spikes and label.
+        split_current(
+            &mut app,
+            vec![(ClusterId(0), vec![0, 1]), (ClusterId(1), vec![1])],
+            true,
+        );
+        assert_eq!(history_len(&app), hist_before + 1);
+        let s = read(&app.session);
+        assert_eq!(s.n_clusters(), 4);
+        assert_eq!(
+            s.spike_times(ClusterId(0)),
+            &[SampleIndex(10), SampleIndex(30)]
+        );
+        assert_eq!(s.label(ClusterId(0)), Some(1));
+        assert_eq!(s.spike_times(ClusterId(1)), &[SampleIndex(60)]);
+        assert_eq!(s.label(ClusterId(1)), Some(3));
+        assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(40)]);
+        assert_eq!(s.label(ClusterId(3)), Some(0));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1), ClusterId(3)]);
+    }
+
+    #[test]
+    fn threshold_split_moves_below_line_spikes_out_as_unsorted_and_keeps_original_label() {
+        let (mut app, _dir) = make_app();
+        assert!(app.commit(CurationCommand::Relabel {
+            cluster: ClusterId(0),
+            op: PhyLabelOp::SetGood,
+        }));
+        // Threshold split lists spikes below the line (local 0 -> SampleIndex(10))
+        // to cut away as unsorted, leaving above-line spikes in cluster 0 as good.
+        split_current(&mut app, vec![(ClusterId(0), vec![0])], false);
+        let s = read(&app.session);
+        assert_eq!(s.spike_times(ClusterId(0)), &[SampleIndex(30)]);
+        assert_eq!(s.label(ClusterId(0)), Some(1));
+        assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(10)]);
+        assert_eq!(s.label(ClusterId(3)), Some(0));
+    }
+
+    #[test]
+    fn lasso_split_handles_duplicate_indices_and_rejects_out_of_range() {
+        let (mut app, _dir) = make_app();
+        assert!(app.commit(CurationCommand::Relabel {
+            cluster: ClusterId(0),
+            op: PhyLabelOp::SetGood,
+        }));
+        split_current(&mut app, vec![(ClusterId(0), vec![0, 0])], true);
+        assert!(app.error.is_none());
+        {
+            let s = read(&app.session);
+            assert_eq!(s.spike_times(ClusterId(0)), &[SampleIndex(10)]);
+            assert_eq!(s.label(ClusterId(0)), Some(1));
+            assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(30)]);
+            assert_eq!(s.label(ClusterId(3)), Some(0));
+        }
+
+        let hist_before = history_len(&app);
+        split_current(&mut app, vec![(ClusterId(1), vec![99])], true);
+        assert_eq!(history_len(&app), hist_before);
+        assert!(app.error.is_some());
+    }
+
+    #[test]
+    fn queued_splits_reject_stale_indices_after_a_host_merge() {
+        let (mut app, _dir) = make_app();
+        let cluster = ClusterId(1);
+        let (expected_version, hits) = {
+            let session = read(&app.session);
+            assert_eq!(session.spike_times(cluster)[0], SampleIndex(40));
+            (session.version(), vec![(cluster, vec![0])])
+        };
+        app.host
+            .apply(
+                Actor::Human,
+                CurationCommand::Merge {
+                    sources: vec![ClusterId(0)],
+                    target: cluster,
+                },
+            )
+            .unwrap();
+        assert_eq!(read(&app.session).spike_times(cluster)[0], SampleIndex(10));
+        let after_merge = history_len(&app);
+
+        for keep_selected in [true, false] {
+            app.error = None;
+            app.apply_view_action(ViewAction::Split {
+                expected_version,
+                splits: hits.clone(),
+                keep_selected,
+            });
+            assert_eq!(history_len(&app), after_merge);
+            assert!(app.error.as_deref().unwrap().contains("retry the split"));
+        }
     }
 }

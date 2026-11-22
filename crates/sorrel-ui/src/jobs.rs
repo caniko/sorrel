@@ -251,6 +251,11 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
         self.value.as_ref().map(|(_, v)| v)
     }
 
+    /// The key of the value returned by `last()`, even while another key loads.
+    pub fn last_key(&self) -> Option<&K> {
+        self.value.as_ref().map(|(k, _)| k)
+    }
+
     pub fn pending(&self) -> bool {
         self.job.is_some()
     }
