@@ -16,11 +16,20 @@ pub struct Settings {
     pub version: u32,
     pub appearance: Appearance,
     pub refractory: RefractoryParams,
+    #[serde(serialize_with = "serialize_recent_datasets")]
     pub recent_datasets: Vec<PathBuf>,
     pub keybindings: BTreeMap<String, Vec<String>>,
     /// Retain unrelated settings when this build edits shortcuts.
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
+}
+
+fn serialize_recent_datasets<S: serde::Serializer>(
+    paths: &[PathBuf],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // TOML strings require UTF-8; keep other paths in the live recents only.
+    serializer.collect_seq(paths.iter().filter_map(|path| path.to_str()))
 }
 
 impl Default for Settings {
@@ -567,6 +576,24 @@ mod tests {
         remember(&ctx, PathBuf::from("recording"));
         assert!(shared(&ctx).lock().unwrap().warning.is_some());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "[bad toml");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_recents_stay_available_without_blocking_settings_saves() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let ctx = Context::default();
+        install(&ctx, Ok(path.clone()), vec![]);
+        let utf8 = PathBuf::from("TT1.ntt");
+        let native = PathBuf::from(std::ffi::OsStr::from_bytes(b"TT\xff.ntt"));
+        remember(&ctx, utf8.clone());
+        remember(&ctx, native.clone());
+        assert_eq!(recent(&ctx), [native, utf8.clone()]);
+        assert!(shared(&ctx).lock().unwrap().warning.is_none());
+        assert_eq!(Settings::load(&path).unwrap().recent_datasets, [utf8]);
     }
 
     fn key(key: egui::Key) -> Event {

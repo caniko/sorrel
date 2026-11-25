@@ -10,6 +10,8 @@ use crate::serve::{
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -26,11 +28,72 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum InstanceRequest {
     /// Open a dataset as a tab. `args` are `sorrel open`'s arguments
     /// (DATA_DIR and flags), relative to `cwd`.
-    Open { cwd: PathBuf, args: Vec<String> },
+    Open {
+        #[serde(with = "wire_path")]
+        cwd: PathBuf,
+        #[serde(with = "wire_args")]
+        args: Vec<OsString>,
+    },
     /// Raise the window.
     Focus,
     /// Reply with `{"pid", "tabs": [{"dataset", "dirty", "active"}]}`.
     List,
+}
+
+/// Keep the original JSON strings for UTF-8; serde tags native strings
+/// with their platform (Unix bytes or Windows UTF-16).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireOsStr<'a> {
+    Text(Cow<'a, str>),
+    Native(Cow<'a, OsStr>),
+}
+
+impl<'a> From<&'a OsStr> for WireOsStr<'a> {
+    fn from(s: &'a OsStr) -> Self {
+        match s.to_str() {
+            Some(s) => Self::Text(Cow::Borrowed(s)),
+            None => Self::Native(Cow::Borrowed(s)),
+        }
+    }
+}
+
+impl From<WireOsStr<'_>> for OsString {
+    fn from(s: WireOsStr<'_>) -> Self {
+        match s {
+            WireOsStr::Text(s) => s.into_owned().into(),
+            WireOsStr::Native(s) => s.into_owned(),
+        }
+    }
+}
+
+mod wire_path {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        WireOsStr::from(path.as_os_str()).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        Ok(OsString::from(WireOsStr::deserialize(d)?).into())
+    }
+}
+
+mod wire_args {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(args: &[OsString], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(args.iter().map(|arg| WireOsStr::from(arg.as_os_str())))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<OsString>, D::Error> {
+        Ok(Vec::<WireOsStr<'_>>::deserialize(d)?
+            .into_iter()
+            .map(OsString::from)
+            .collect())
+    }
 }
 
 /// A request plus the channel the UI thread answers on.
@@ -179,6 +242,12 @@ mod tests {
             cwd: "/x".into(),
             args: vec!["d".into()],
         };
+        let legacy = json!({"open": {"cwd": "/x", "args": ["d"]}});
+        assert_eq!(serde_json::to_value(&open).unwrap(), legacy);
+        assert_eq!(
+            serde_json::from_value::<InstanceRequest>(legacy).unwrap(),
+            open
+        );
         let send = |r| send_instance_in(dir.path(), r).unwrap();
         assert_eq!(send(&InstanceRequest::List), Some(json!({"tabs": []})));
         assert_eq!(send(&open), Some(json!({"ok": true})));

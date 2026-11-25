@@ -24,6 +24,37 @@ fn run(user_dir: &Path, args: &[&str]) -> Output {
     )
 }
 
+#[test]
+fn neuralynx_describe_json_reports_units_only_provenance() {
+    use sorrel_io::neuralynx::{write_ntt, NttFixture};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("TT1.ntt");
+    write_ntt(
+        &path,
+        &NttFixture {
+            spikes: vec![(1_000_000, [[0; 4]; 32]), (1_001_000, [[0; 4]; 32])],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let output = sorrel(
+        dir.path(),
+        &[Path::new("describe"), path.as_path(), Path::new("--json")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["provenance"]["mode"], "units-only");
+    assert_eq!(json["session_span"]["kind"], "derived");
+    assert_eq!(json["# channels"], "4");
+    assert_eq!(json["# spikes"], "2");
+    assert_eq!(json["groups"], "unsorted 1");
+}
+
 /// `release/fixtures/tiny-phy` copied out, since `call` writes a journal.
 /// `None` when the source has no fixture: the Nix package check filters
 /// `release/` out (checks.workspace-tests keeps it).

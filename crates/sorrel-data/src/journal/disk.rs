@@ -139,7 +139,7 @@ pub(super) struct DiskJournal {
 #[error("journal {} is already open{}", .path.display(), .pid.map_or(String::new(), |p| format!(" by pid {p}")))]
 pub struct JournalBusy {
     pub path: PathBuf,
-    /// Pid recorded in `<journal>.lock` by the owner, when readable.
+    /// Pid recorded in `<journal>.lock.pid` by the owner, when readable.
     pub pid: Option<u32>,
 }
 
@@ -161,6 +161,11 @@ fn pid_path(lock: &Path) -> PathBuf {
 /// ponytail: the lock file is left behind on drop (deleting it races a
 /// concurrent opener); advisory locks, so only sorrel's own opens honour it.
 pub(crate) fn lock_journal(journal: &Path) -> Result<File> {
+    anyhow::ensure!(
+        !journal.is_dir(),
+        "journal path {} is a directory",
+        journal.display()
+    );
     let lp = lock_path(journal);
     let f = OpenOptions::new()
         .read(true)
@@ -175,7 +180,15 @@ pub(crate) fn lock_journal(journal: &Path) -> Result<File> {
             // Best effort: the pid is only for the busy message. It lives
             // beside the lock, not in it: a Windows lock is mandatory, so
             // no other process could read the locked file.
-            let _ = std::fs::write(pid_path(&lp), std::process::id().to_string());
+            // Replace the directory entry instead of truncating a linked file.
+            let pid = pid_path(&lp);
+            if let Ok((tmp, mut file)) = create_sibling_temp(&pid) {
+                let written = write!(file, "{}", std::process::id());
+                drop(file);
+                if written.is_err() || std::fs::rename(&tmp, &pid).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
             Ok(f)
         }
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -255,6 +268,21 @@ impl Journal {
     }
 }
 
+fn create_sibling_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".sorrel-journal-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 impl DiskJournal {
     fn open_locked(
         lock: File,
@@ -265,17 +293,20 @@ impl DiskJournal {
         if path.exists() {
             return Self::open_existing(lock, path, expected_baseline);
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".new");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f =
-                File::create(&tmp).with_context(|| format!("create journal {}", tmp.display()))?;
+        let (tmp, mut f) = create_sibling_temp(path)
+            .with_context(|| format!("create journal {}", path.display()))?;
+        let init = (|| -> Result<()> {
             f.write_all(&header(expected_baseline, n_clusters))?;
             f.sync_all()?;
+            drop(f);
+            sorrel_io::fsutil::replace_file(&tmp, path)
+                .with_context(|| format!("create journal {}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = init {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
-        sorrel_io::fsutil::replace_file(&tmp, path)
-            .with_context(|| format!("create journal {}", path.display()))?;
         sync_dir(path);
         Self::reopen(lock, path, expected_baseline, n_clusters, 0)
     }
@@ -604,6 +635,30 @@ mod tests {
     use super::*;
     use crate::command::PhyLabelOp;
     use sorrel_io::ClusterId;
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_pid_write_replaces_links_without_truncating_the_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("journal");
+        let recording = dir.path().join("recording.ntt");
+        let pid = pid_path(&lock_path(&journal));
+        std::fs::write(&recording, b"recording bytes")?;
+        for link in [
+            std::os::unix::fs::symlink::<&Path, &Path>,
+            std::fs::hard_link::<&Path, &Path>,
+        ] {
+            link(&recording, &pid)?;
+            drop(Journal::open(&journal)?);
+            assert_eq!(std::fs::read(&recording)?, b"recording bytes");
+            assert_eq!(
+                std::fs::read_to_string(&pid)?,
+                std::process::id().to_string()
+            );
+            std::fs::remove_file(&pid)?;
+        }
+        Ok(())
+    }
 
     fn cmd(c: u32, op: PhyLabelOp) -> CurationCommand {
         CurationCommand::Relabel {
@@ -967,23 +1022,20 @@ mod tests {
         );
     }
 
-    /// A crashed create leaves only `<journal>.new`; the real name never
-    /// holds a partial header, and the next open starts clean.
+    /// Creating a journal uses a unique exclusive sibling temp file so an
+    /// existing `<journal>.new` file is never truncated or replaced, and the
+    /// real name only appears with a complete header.
     #[test]
     fn crashed_create_never_shows_a_partial_header() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("j.sorrel");
-        let new = dir.path().join("j.sorrel.new");
-        // The header is built under the `.new` name: if that cannot be made,
-        // nothing appears under the real one.
-        std::fs::create_dir(&new).unwrap();
-        assert!(Journal::open_or_create(&p, 1, 3).is_err());
-        assert!(!p.exists());
-        std::fs::remove_dir(&new).unwrap();
-        std::fs::write(&new, &header(1, 3)[..10]).unwrap();
+        let existing_new = dir.path().join("j.sorrel.new");
+        let sentinel = &header(1, 3)[..10];
+        std::fs::write(&existing_new, sentinel).unwrap();
         assert!(!p.exists());
         let j = Journal::open_or_create(&p, 1, 3).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().len(), HEADER_SIZE);
         assert_eq!(j.n_records(), 0);
+        assert_eq!(std::fs::read(&existing_new).unwrap(), sentinel);
     }
 }

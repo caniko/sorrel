@@ -10,7 +10,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use eframe::egui_wgpu::RenderState;
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
 use sorrel_data::baseline_hash;
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::InstanceRequest;
@@ -19,15 +18,15 @@ use sorrel_data::{
     rank_split_candidates, save_session as save_dir_session, save_to_phy, serve, write_report,
     Journal, ReportFilter, RuleSet, Session, SuggestConfig,
 };
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
 use sorrel_io::detect_sorter;
 use sorrel_io::kilosort::{read_cluster_group_tsv, KilosortOpenParams, PhyLabel};
 use sorrel_io::open_ephys::OebinMeta;
 use sorrel_io::spikeglx::SpikeGlxMeta;
 use sorrel_io::{
-    DataProvider, Events, HasGeometry, HasQualityMetrics, KilosortProvider, TraceDtype,
+    DataProvider, Events, HasGeometry, HasQualityMetrics, KilosortProvider, NttProvider, TraceDtype,
 };
 use sorrel_ui::{OpenRequest, Opened, Opener, Shell, SorrelApp, Tab};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "dev")]
@@ -40,6 +39,7 @@ mod rescue;
 enum Backend {
     Kilosort,
     SortingAnalyzer,
+    Neuralynx,
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
     Nwb,
     #[cfg(feature = "hdf5")]
@@ -456,10 +456,10 @@ enum LlmBackend {
 struct OpenArgs {
     #[command(flatten)]
     refractory: RefractoryArgs,
-    /// phy / Kilosort, SortingAnalyzer, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
+    /// phy / Kilosort, SortingAnalyzer, Neuralynx .ntt, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
     #[arg(value_name = "DATA_DIR", required = true)]
     root: Option<PathBuf>,
-    /// kilosort | sorting-analyzer | nwb | rez (legacy alias: ks4-rez)
+    /// kilosort | sorting-analyzer | neuralynx | nwb | rez (legacy alias: ks4-rez)
     #[arg(long, value_name = "NAME", value_parser = parse_backend)]
     backend: Option<Backend>,
     /// Raw recording (overrides params.py:dat_path, or pairs NWB units with a raw NWB)
@@ -639,6 +639,7 @@ fn parse_backend(s: &str) -> std::result::Result<Backend, String> {
     Ok(match s {
         "kilosort" | "phy" => Backend::Kilosort,
         "sorting-analyzer" | "spikeinterface" | "si" => Backend::SortingAnalyzer,
+        "neuralynx" | "ntt" => Backend::Neuralynx,
         #[cfg(any(feature = "hdf5", feature = "zarr"))]
         "nwb" => Backend::Nwb,
         #[cfg(not(any(feature = "hdf5", feature = "zarr")))]
@@ -675,15 +676,25 @@ fn journal_opts(open: &OpenArgs) -> sorrel_data::JournalOpts {
 }
 
 /// `--journal`, else `<dir>/<stem>.journal` (see [`sorrel_data::journal_path`]).
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
-fn journal_path(open: &OpenArgs, dir: &Path, stem: &str) -> PathBuf {
+fn journal_path(open: &OpenArgs, dir: &Path, stem: impl AsRef<std::ffi::OsStr>) -> PathBuf {
     sorrel_data::journal_path(&journal_opts(open), dir, stem)
 }
 
 /// Open the journal sealed against `baseline`, honouring `--discard-journal`.
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
-fn open_journal(open: &OpenArgs, path: &Path, baseline: u64, n_clusters: u32) -> Result<Journal> {
-    sorrel_data::open_journal(&journal_opts(open), path, baseline, n_clusters).map_err(|e| {
+fn open_journal(
+    open: &OpenArgs,
+    path: &Path,
+    baseline: u64,
+    n_clusters: u32,
+    backend: sorrel_io::Backend,
+) -> Result<Journal> {
+    let opts = journal_opts(open);
+    let result = if backend == sorrel_io::Backend::Neuralynx {
+        sorrel_data::open::open_journal_with_source(&opts, path, baseline, n_clusters, ".ntt file")
+    } else {
+        sorrel_data::open_journal(&opts, path, baseline, n_clusters)
+    };
+    result.map_err(|e| {
         if open.has_remote_input() && e.is::<sorrel_data::journal::JournalBusy>() {
             anyhow::anyhow!("{e}: stop the running session or pass a different --journal")
         } else {
@@ -700,7 +711,7 @@ fn detect_backend(root: &Path) -> Result<Backend> {
         bail!("remote NWB datasets require building with --features dandi");
     }
     Ok(match sorrel_io::detect_backend(root)? {
-        sorrel_io::Backend::Neuralynx => bail!("Neuralynx is not supported by this command"),
+        sorrel_io::Backend::Neuralynx => Backend::Neuralynx,
         sorrel_io::Backend::Kilosort => Backend::Kilosort,
         sorrel_io::Backend::SortingAnalyzer => Backend::SortingAnalyzer,
         sorrel_io::Backend::Nwb => {
@@ -893,6 +904,60 @@ fn with_session_refractory<V: SessionVisitor>(
                 },
             )
         }
+        Backend::Neuralynx => {
+            let path = open.root();
+            anyhow::ensure!(
+                sorrel_io::detect::is_ntt_path(path) && !path.is_dir(),
+                "Neuralynx opens one .ntt tetrode file at a time"
+            );
+            anyhow::ensure!(
+                open.dat.is_none(),
+                ".ntt cannot be paired with a --dat recording"
+            );
+            let ignored: Vec<_> = [
+                (open.sample_rate.is_some(), "--sample-rate"),
+                (open.n_channels.is_some(), "--channels"),
+                (open.dtype.is_some(), "--dtype"),
+                (open.offset.is_some(), "--offset"),
+                (open.spikeglx_meta.is_some(), "--spikeglx-meta"),
+                (open.oebin.is_some(), "--oebin"),
+                #[cfg(any(feature = "hdf5", feature = "zarr"))]
+                (open.nwb_series.is_some(), "--nwb-series"),
+            ]
+            .into_iter()
+            .filter_map(|(given, flag)| given.then_some(flag))
+            .collect();
+            if !ignored.is_empty() {
+                log::warn!(
+                    "ignoring {} for Neuralynx: the .ntt header is authoritative",
+                    ignored.join(", ")
+                );
+            }
+            let provider = NttProvider::open(path)?;
+            let (mut session, mut ctx) =
+                open_file_backed(open, provider, path, "ntt", sorrel_io::Backend::Neuralynx)?;
+            session
+                .set_refractory(refractory)
+                .map_err(anyhow::Error::msg)?;
+            ctx.save_dir = file_artifact_dir(path);
+            let sidecar = ctx.save_dir.join(NTT_SOURCE_SIDECAR);
+            let write_source = || -> Result<()> {
+                std::fs::create_dir_all(&ctx.save_dir)
+                    .with_context(|| format!("create {}", ctx.save_dir.display()))?;
+                session.provider.write_source(&sidecar)
+            };
+            if let Err(err) = write_source() {
+                log::warn!("could not update {}: {err:#}", sidecar.display());
+            }
+            v.visit(
+                session,
+                Box::new(|s| {
+                    s.seed_amplitudes();
+                    s.replay_journal()
+                }),
+                ctx,
+            )
+        }
         #[cfg(any(feature = "hdf5", feature = "zarr"))]
         Backend::Nwb => {
             let path = open.root().to_path_buf();
@@ -963,7 +1028,6 @@ fn with_session_refractory<V: SessionVisitor>(
 }
 
 /// Wrap `Session::new` and name the sorter: `--sorter`, else the saved pin, else detected from the data.
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
 fn new_session<P: DataProvider>(
     provider: P,
     journal: Journal,
@@ -1117,8 +1181,7 @@ fn run_join(
     )
 }
 
-/// NWB and rez.mat journals and save artifacts live beside the file or store.
-#[cfg(any(feature = "hdf5", feature = "zarr"))]
+/// File-backed journals live beside the input file or store.
 fn open_file_backed<P>(
     open: &OpenArgs,
     provider: P,
@@ -1130,15 +1193,22 @@ where
     P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
 {
     let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let stem = format!(
-        "{}.sorrel",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(fallback_stem)
+    let journal_path = journal_path(
+        open,
+        &parent,
+        file_journal_stem(path, fallback_stem, backend),
     );
-    let journal_path = journal_path(open, &parent, &stem);
+    if backend == sorrel_io::Backend::Neuralynx {
+        validate_ntt_journal(path, &journal_path)?;
+    }
     let baseline = baseline_hash(&provider.identity_bytes());
-    let journal = open_journal(open, &journal_path, baseline, provider.n_clusters())?;
+    let journal = open_journal(
+        open,
+        &journal_path,
+        baseline,
+        provider.n_clusters(),
+        backend,
+    )?;
     let session = new_session(provider, journal, open, backend);
     let positions = session.provider.channel_positions().to_vec();
     let shanks = session.provider.channel_shanks().to_vec();
@@ -1155,6 +1225,15 @@ where
             depth_source: None,
         },
     ))
+}
+
+fn file_journal_stem(path: &Path, fallback: &str, backend: sorrel_io::Backend) -> OsString {
+    let name = path
+        .file_name()
+        .filter(|name| backend == sorrel_io::Backend::Neuralynx || name.to_str().is_some());
+    let mut stem = name.unwrap_or_else(|| OsStr::new(fallback)).to_os_string();
+    stem.push(".sorrel");
+    stem
 }
 
 // ---------------------------------------------------------------- commands
@@ -1754,13 +1833,29 @@ fn describe<P: DataProvider<Label = PhyLabel>>(
     rows
 }
 
-/// The save directory a host for `open` registers under: the dataset
-/// directory or a single file's parent.
+const NTT_SOURCE_SIDECAR: &str = "ntt_source.json";
+
+/// Save artifacts go next to file-backed sources, except that each .ntt
+/// gets its own directory so tetrodes in the same folder cannot collide.
+fn file_artifact_dir(root: &Path) -> PathBuf {
+    let parent = root.parent().unwrap_or(Path::new("."));
+    if let Some(name) = root
+        .file_name()
+        .filter(|_| sorrel_io::detect::is_ntt_path(root))
+    {
+        let mut name = name.to_os_string();
+        name.push(".sorrel");
+        return parent.join(name);
+    }
+    parent.to_path_buf()
+}
+
+/// The save directory a host for `open` registers under.
 fn host_dir(open: &OpenArgs) -> PathBuf {
     let root = open.root();
     match is_dataset_directory(root) {
         true => root.to_path_buf(),
-        false => root.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        false => file_artifact_dir(root),
     }
 }
 
@@ -1877,6 +1972,75 @@ fn session_path(path: &Path) -> PathBuf {
     }
 }
 
+fn ntt_output_path(path: &Path) -> Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        match path.canonicalize() {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("resolving {}", path.display())),
+        }
+        // A dangling leaf link can become valid when the journal is created.
+        match std::fs::read_link(&path) {
+            Ok(target) => path = path.with_file_name(target),
+            Err(_) => return Ok(session_path(&path)),
+        }
+    }
+    bail!("too many symlinks resolving {}", path.display())
+}
+
+fn validate_ntt_journal(source: &Path, journal: &Path) -> Result<()> {
+    let artifacts = file_artifact_dir(source);
+    let artifact_location = session_path(artifacts.parent().unwrap_or(Path::new("."))).join(
+        artifacts
+            .file_name()
+            .context("missing artifact directory name")?,
+    );
+    let artifact_target = ntt_output_path(&artifacts)?;
+    let source = source.canonicalize()?;
+    let reserved = |path: &Path| {
+        [&artifact_location, &artifact_target]
+            .into_iter()
+            .any(|dir| {
+                let mut candidate = path.components();
+                dir.components().all(|part| {
+                    candidate.next().is_some_and(|c| {
+                        let (a, b) = (c.as_os_str(), part.as_os_str());
+                        a.as_encoded_bytes()
+                            .eq_ignore_ascii_case(b.as_encoded_bytes())
+                            || matches!((a.to_str(), b.to_str()), (Some(a), Some(b))
+                                if a.to_uppercase() == b.to_uppercase())
+                    })
+                })
+            })
+    };
+    for suffix in ["", ".lock", ".lock.pid"] {
+        let mut path = journal.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = Path::new(&path);
+        // Reserve entries in the directory even if they are symlinks pointing out.
+        let resolved = ntt_output_path(path);
+        anyhow::ensure!(
+            !path.ancestors().any(|p| reserved(&session_path(p)))
+                && !resolved.as_ref().is_ok_and(|p| reserved(p)),
+            "journal path {} is in or aliases the reserved Neuralynx artifact directory {}",
+            path.display(),
+            artifacts.display(),
+        );
+        anyhow::ensure!(
+            !path.is_dir(),
+            "journal path {} is a directory",
+            path.display()
+        );
+        anyhow::ensure!(
+            !sorrel_io::fsutil::same_resolved_file(&resolved?, &source),
+            "journal path {} aliases the .ntt source file",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Only local requests may attach to a running session. Remote and mixed
 /// requests always open fresh and let the journal lock arbitrate ownership.
 fn session_key(open: &OpenArgs) -> Result<Option<String>> {
@@ -1895,7 +2059,7 @@ fn session_key(open: &OpenArgs) -> Result<Option<String>> {
     args.root = Some(if is_dataset_directory(args.root()) {
         session_path(args.root())
     } else {
-        session_path(&host_dir(&args)).join(
+        session_path(args.root().parent().unwrap_or(Path::new("."))).join(
             args.root()
                 .file_name()
                 .context("missing dataset filename")?,
@@ -2066,6 +2230,7 @@ fn mcp_open_args(open: &OpenArgs) -> Result<String> {
             match b {
                 Backend::Kilosort => "kilosort",
                 Backend::SortingAnalyzer => "sorting-analyzer",
+                Backend::Neuralynx => "neuralynx",
                 #[cfg(any(feature = "hdf5", feature = "zarr"))]
                 Backend::Nwb => "nwb",
                 #[cfg(feature = "hdf5")]
@@ -2162,6 +2327,22 @@ fn clear_cache(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "phy-export")]
+fn gui_phy_export_dir(save_dir: &Path, remote: bool) -> PathBuf {
+    let dir = save_dir
+        .canonicalize()
+        .unwrap_or_else(|_| save_dir.to_path_buf());
+    if remote {
+        return dir.join("phy");
+    }
+    let mut name = dir
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("sorrel"))
+        .to_os_string();
+    name.push("_phy");
+    dir.with_file_name(name)
+}
+
 /// One curation tab for a session: export hook, save dir, optional extras,
 /// the MCP listener and (with a render state) the GPU compute path.
 fn build_tab<P>(
@@ -2188,18 +2369,7 @@ where
     {
         // A sibling of the dataset, so `share` (which syncs everything under
         // it) never ships the export to guests.
-        let dir = ctx
-            .save_dir
-            .canonicalize()
-            .unwrap_or_else(|_| ctx.save_dir.clone());
-        let name = dir
-            .file_name()
-            .map_or("sorrel".into(), |n| n.to_string_lossy());
-        let out = if ctx.remote {
-            dir.join("phy")
-        } else {
-            dir.with_file_name(format!("{name}_phy"))
-        };
+        let out = gui_phy_export_dir(&ctx.save_dir, ctx.remote);
         app.set_phy_export(std::sync::Arc::new(move |s: &Session<P>| {
             sorrel_data::export_phy(s, &out, false, phy_label_str)?;
             Ok(out.clone())
@@ -2308,13 +2478,19 @@ fn tab_target<'a>(
     Ok(None)
 }
 
+fn parse_tab_request(req: &OpenRequest) -> Result<OpenArgs> {
+    let args =
+        std::iter::once(OsStr::new("sorrel")).chain(req.args.iter().map(OsString::as_os_str));
+    let mut open = TabCli::try_parse_from(args)?.open;
+    open.rebase(&req.cwd);
+    Ok(open)
+}
+
 /// The shell's opener: a forwarded `sorrel open`'s args become a tab, or the
 /// index of the tab that already shows the dataset.
 fn tab_opener() -> Opener {
     Box::new(|req, open_tabs, rs, refractory| {
-        let args = std::iter::once("sorrel").chain(req.args.iter().map(String::as_str));
-        let mut open = TabCli::try_parse_from(args)?.open;
-        open.rebase(&req.cwd);
+        let open = parse_tab_request(req)?;
         // Recents keep the user's locator, without any signed query.
         let display = if is_remote(open.root()) {
             PathBuf::from(open.root().to_str().unwrap().split('?').next().unwrap())
@@ -2433,12 +2609,12 @@ fn run_shell(opener: Opener, first: Option<OpenRequest>, register: bool) -> Resu
 
 /// This invocation's arguments after the subcommand, as a forwarded request.
 /// ponytail: assumes no global flags precede the subcommand (there are none);
-/// parse them out of `env::args` if one is ever added.
+/// parse them out of `env::args_os` if one is ever added.
 fn open_request() -> Result<OpenRequest> {
     Ok(OpenRequest {
         cwd: std::env::current_dir()?,
         // `run`'s own flag; the tab parser only knows the open options.
-        args: std::env::args()
+        args: std::env::args_os()
             .skip(2)
             .filter(|a| a != "--standalone")
             .collect(),
@@ -2459,7 +2635,7 @@ fn forward(req: &InstanceRequest) -> Result<bool> {
 /// Start the GUI with `run_args`: detached when a terminal would otherwise
 /// hold it, else in-process (a desktop launch, or an AppImage, which unmounts
 /// when its parent exits).
-fn start_gui(run_args: &[String], first: Option<OpenRequest>) -> Result<()> {
+fn start_gui(run_args: &[OsString], first: Option<OpenRequest>) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() || std::env::var_os("APPIMAGE").is_some() {
         return run_shell(tab_opener(), first, true);
@@ -2519,7 +2695,7 @@ fn run_open(open: &OpenArgs) -> Result<()> {
         println!("{msg}");
         return Ok(());
     }
-    let run_args = ["run".to_owned()].into_iter().chain(req.args.clone());
+    let run_args = [OsString::from("run")].into_iter().chain(req.args.clone());
     start_gui(&run_args.collect::<Vec<_>>(), Some(req))
 }
 
@@ -2559,20 +2735,22 @@ fn run_gui(open: &OpenArgs, standalone: bool) -> Result<()> {
 fn mcp_target(
     gui: Option<&serde_json::Value>,
     hosts: impl FnOnce() -> Vec<sorrel_data::serve::HostRecord>,
-) -> Result<(PathBuf, Option<String>)> {
+) -> Result<(PathBuf, String)> {
     let active = gui
         .and_then(|v| v["tabs"].as_array())
         .and_then(|t| t.iter().find(|t| t["active"] == true));
     if let Some((tab, dir)) = active.and_then(|t| Some((t, t["dataset"].as_str()?))) {
-        return Ok((
-            dir.into(),
-            tab["mcp_registry_key"].as_str().map(str::to_owned),
-        ));
+        let dir = PathBuf::from(dir);
+        let id = tab["mcp_registry_id"].as_str().map_or_else(
+            || sorrel_data::serve::mcp_registry_id(&dir, tab["mcp_registry_key"].as_str()),
+            str::to_owned,
+        );
+        return Ok((dir, id));
     }
     let alive: Vec<_> = hosts().into_iter().filter(|h| h.alive).collect();
     match alive.as_slice() {
         [] => bail!("no running sorrel host; pass DATA_DIR"),
-        [host] => Ok((host.dataset.clone(), host.registry_key.clone())),
+        [host] => Ok((host.dataset.clone(), host.registry_id.clone())),
         _ => bail!(
             "several sorrel hosts are running; select a GUI tab, stop the other hosts, \
              or pass DATA_DIR and its open options for a local session. Hosts:\n{}",
@@ -2597,16 +2775,9 @@ fn run_mcp_active(refractory: RefractoryArgs) -> Result<()> {
     let gui = sorrel_data::send_instance(&InstanceRequest::List)
         .ok()
         .flatten();
-    let (dir, key) = mcp_target(gui.as_ref(), sorrel_data::list_hosts)?;
-    refractory.configure_host(|request| {
-        sorrel_data::serve::call_once_registered(&dir, key.as_deref(), request)
-    })?;
-    if !sorrel_data::serve::attach_registered(
-        &dir,
-        key.as_deref(),
-        std::io::stdin(),
-        std::io::stdout(),
-    )? {
+    let (dir, id) = mcp_target(gui.as_ref(), sorrel_data::list_hosts)?;
+    refractory.configure_host(|request| sorrel_data::serve::call_once_by_id(&id, request))?;
+    if !sorrel_data::serve::attach_by_id(&id, std::io::stdin(), std::io::stdout())? {
         bail!("the sorrel host for {} is not reachable", dir.display());
     }
     Ok(())
@@ -2777,21 +2948,21 @@ fn run_status(dir: Option<&Path>, json: bool) -> Result<()> {
         log::warn!("GUI did not answer: {e:#}");
         None
     });
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let want = dir
         .map(|d| {
             session_host_dir(&OpenArgs {
                 root: Some(d.into()),
                 ..Default::default()
             })
-            .map(|dir| canon(&dir))
         })
         .transpose()?;
-    // `list_hosts` paths carry no `\\?\` prefix, so compare without it.
-    let canon = |p: &Path| sorrel_io::fsutil::simplified(&canon(p)).to_path_buf();
     let hosts: Vec<_> = sorrel_data::list_hosts()
         .into_iter()
-        .filter(|h| want.as_ref().is_none_or(|w| canon(&h.dataset) == *w))
+        .filter(|h| {
+            want.as_ref().is_none_or(|dir| {
+                sorrel_data::serve::mcp_registry_id(dir, h.registry_key.as_deref()) == h.registry_id
+            })
+        })
         .collect();
     let log = sorrel_data::user_dir()
         .map(|d| d.join("gui.log"))
@@ -3549,6 +3720,432 @@ mod tests {
         assert_eq!(host_dir(&open), PathBuf::from("/"));
     }
 
+    fn ntt_fixture(dir: &Path, name: impl AsRef<Path>) -> Result<OpenArgs> {
+        use sorrel_io::neuralynx::{write_ntt, NttFixture};
+        let path = dir.join(name);
+        let mut wave = [[0; 4]; 32];
+        wave[7][0] = 10;
+        write_ntt(
+            &path,
+            &NttFixture {
+                spikes: vec![(1_000_000, wave), (1_001_000, wave), (1_002_000, wave)],
+                ..Default::default()
+            },
+        )?;
+        Ok(OpenArgs {
+            root: Some(path),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn neuralynx_tabs_are_keyed_per_file_before_and_after_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = ntt_fixture(dir.path(), "TT1.NTT")?;
+        let b = ntt_fixture(dir.path(), "TT2.ntt")?;
+        let artifacts = dir.path().join("TT1.NTT.sorrel");
+        assert_eq!(host_dir(&a), artifacts);
+        assert_eq!(host_dir(&b), dir.path().join("TT2.ntt.sorrel"));
+        assert_eq!(parse_backend("ntt").unwrap(), Backend::Neuralynx);
+        assert_eq!(detect_backend(a.root())?, Backend::Neuralynx);
+
+        let key = session_key(&a)?.unwrap();
+        let tabs = || [(artifacts.as_path(), Some(key.as_str()))].into_iter();
+        assert!(!artifacts.exists());
+        assert_eq!(tab_target(&a, Some(&key), tabs())?, Some(0));
+        assert_eq!(tab_target(&b, session_key(&b)?.as_deref(), tabs())?, None);
+
+        with_session(&a, Describe { json: false })?;
+        assert_eq!(host_dir(&a), artifacts);
+        assert_eq!(session_key(&a)?.as_deref(), Some(key.as_str()));
+        assert_eq!(tab_target(&a, Some(&key), tabs())?, Some(0));
+        assert_eq!(tab_target(&b, session_key(&b)?.as_deref(), tabs())?, None);
+        assert!(dir.path().join("TT1.NTT.sorrel.journal").is_file());
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(artifacts.join("ntt_source.json"))?)?;
+        assert_eq!(json["source_file"], "TT1.NTT");
+        assert_eq!(json["record_count"], 3);
+        assert_eq!(json["t0_us"], 1_000_000);
+        assert_eq!(json["pre"], 7);
+        assert_eq!(json["post"], 24);
+        assert_eq!(json["units"], "uV");
+        assert_eq!(json["row_order"], "file");
+        assert_eq!(json["max_shift_samples"], 0);
+        assert_eq!(json["header"][0], serde_json::json!(["RecordSize", "304"]));
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_opens_when_the_source_sidecar_cannot_be_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let sidecar = file_artifact_dir(open.root()).join("ntt_source.json");
+        // A directory at the sidecar path is unwritable as a file on all platforms.
+        std::fs::create_dir_all(&sidecar)?;
+        with_session(&open, Describe { json: false })?;
+        assert!(sidecar.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_journal_seal_mismatch_names_the_ntt_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        with_session(&open, Describe { json: false })?;
+        let mut changed = std::fs::read(open.root())?;
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(open.root(), changed)?;
+        let err = with_session(&open, Describe { json: false }).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("restore the .ntt file the journal was recorded against"),
+            "{err:#}"
+        );
+        assert!(!message.contains("spike_clusters.npy"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_cannot_use_its_source_as_a_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        open.journal = open.root.clone();
+        open.discard_journal = true;
+        let err = with_session(&open, Describe { json: false }).unwrap_err();
+        assert!(err.to_string().contains("aliases the .ntt source"), "{err}");
+        assert_eq!(std::fs::read(open.root())?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_rejects_discarding_a_journal_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let recording_dir = dir.path().join("recording");
+        std::fs::create_dir(&recording_dir)?;
+        let mut open = ntt_fixture(&recording_dir, "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        open.discard_journal = true;
+        let mut verify = |journal: &Path| -> Result<()> {
+            open.journal = Some(journal.to_owned());
+            let err = with_session(&open, Describe { json: true }).unwrap_err();
+            assert!(format!("{err:#}").contains("is a directory"), "{err:#}");
+            assert!(recording_dir.is_dir());
+            assert_eq!(std::fs::read(open.root())?, original);
+            assert_eq!(std::fs::read_dir(&recording_dir)?.count(), 1);
+            Ok(())
+        };
+        verify(&recording_dir)?;
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        let journal = dir.path().join("journal");
+        for name in ["journal.lock", "journal.lock.pid"] {
+            let sidecar = dir.path().join(name);
+            std::fs::create_dir(&sidecar)?;
+            verify(&journal)?;
+            assert!(sidecar.is_dir());
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+            std::fs::remove_dir(&sidecar)?;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&recording_dir, &journal)?;
+            verify(&journal)?;
+            assert!(journal.is_symlink());
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_discard_journal_leaves_labels_json_sibling_directory_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("session.journal");
+        let recording_dir = dir.path().join("session.journal.labels.json");
+        std::fs::create_dir(&recording_dir)?;
+        let mut open = ntt_fixture(&recording_dir, "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        open.journal = Some(journal.clone());
+        with_session(&open, Describe { json: true })?;
+        assert!(journal.is_file());
+        open.discard_journal = true;
+        with_session(&open, Describe { json: true })?;
+        assert!(recording_dir.is_dir());
+        assert_eq!(std::fs::read(open.root())?, original);
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "phy-export"))]
+    #[test]
+    fn gui_phy_export_dir_preserves_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join(OsStr::from_bytes(b"TT\xfe.ntt.sorrel"));
+        let b = dir.path().join(OsStr::from_bytes(b"TT\xff.ntt.sorrel"));
+        let out_a = gui_phy_export_dir(&a, false);
+        let out_b = gui_phy_export_dir(&b, false);
+        assert_ne!(out_a, out_b);
+        assert_eq!(
+            out_a.file_name(),
+            Some(OsStr::from_bytes(b"TT\xfe.ntt.sorrel_phy"))
+        );
+        assert_eq!(
+            out_b.file_name(),
+            Some(OsStr::from_bytes(b"TT\xff.ntt.sorrel_phy"))
+        );
+    }
+
+    #[test]
+    fn neuralynx_cannot_use_its_sidecar_as_a_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        let artifacts = file_artifact_dir(open.root());
+        let sidecar = artifacts.join(NTT_SOURCE_SIDECAR);
+        open.journal = Some(sidecar.clone());
+        open.discard_journal = true;
+        let reject = |open: &OpenArgs| {
+            let result = with_session(open, Describe { json: true });
+            assert!(format!("{:#}", result.unwrap_err())
+                .contains("reserved Neuralynx artifact directory"));
+        };
+        reject(&open);
+        assert!(!artifacts.exists());
+
+        // Case-insensitive reservation protects macOS/Windows filesystems even
+        // before the sidecar exists.
+        open.journal = Some(artifacts.join("NTT_SOURCE.JSON"));
+        reject(&open);
+        assert!(!artifacts.exists());
+
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(sidecar.strip_prefix(dir.path())?, &alias)?;
+            open.journal = Some(alias);
+            reject(&open);
+            assert!(!artifacts.exists());
+        }
+
+        std::fs::create_dir(&artifacts)?;
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias-dir");
+            std::os::unix::fs::symlink(&artifacts, &alias)?;
+            open.journal = Some(alias.join(NTT_SOURCE_SIDECAR));
+            reject(&open);
+            assert!(!sidecar.exists());
+        }
+        std::fs::write(&sidecar, b"keep these bytes")?;
+        reject(&open);
+        assert_eq!(std::fs::read(&sidecar)?, b"keep these bytes");
+        assert_eq!(std::fs::read(open.root())?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_cannot_use_its_artifact_directory_or_curation_as_a_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let artifacts = file_artifact_dir(open.root());
+        let curation = artifacts.join("curation.json");
+        std::fs::create_dir(&artifacts)?;
+        std::fs::write(&curation, b"saved curation")?;
+        for journal in [
+            artifacts.clone(),
+            curation.clone(),
+            dir.path().join("tt1.ntt.SORREL/curation.json"),
+        ] {
+            open.journal = Some(journal);
+            for discard in [false, true] {
+                open.discard_journal = discard;
+                let err = with_session(&open, Describe { json: true }).unwrap_err();
+                assert!(format!("{err:#}").contains("reserved Neuralynx artifact directory"));
+                assert_eq!(std::fs::read(&curation)?, b"saved curation");
+                assert_eq!(std::fs::read_dir(&artifacts)?.count(), 1);
+                assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neuralynx_rejects_journal_and_lock_paths_linked_to_the_recording() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        open.journal = Some(dir.path().join("journal"));
+        open.discard_journal = true;
+        for suffix in ["", ".lock", ".lock.pid"] {
+            let alias = dir.path().join(format!("journal{suffix}"));
+            for link in [
+                std::os::unix::fs::symlink::<&Path, &Path>,
+                std::fs::hard_link::<&Path, &Path>,
+            ] {
+                link(open.root(), &alias)?;
+                let err = with_session(&open, Describe { json: true }).unwrap_err();
+                assert!(format!("{err:#}").contains("aliases the .ntt source file"));
+                assert_eq!(std::fs::read(open.root())?, original);
+                assert_eq!(std::fs::read(&alias)?, original);
+                assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+                std::fs::remove_file(&alias)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neuralynx_rejects_journal_lock_paths_aliasing_artifacts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let artifacts = file_artifact_dir(open.root());
+        let curation = artifacts.join("curation.json");
+        std::fs::create_dir(&artifacts)?;
+        std::fs::write(&curation, b"saved curation")?;
+        open.journal = Some(dir.path().join("journal"));
+        open.discard_journal = true;
+        for name in ["journal.lock", "journal.lock.pid"] {
+            let alias = dir.path().join(name);
+            std::os::unix::fs::symlink(&curation, &alias)?;
+            let err = with_session(&open, Describe { json: true }).unwrap_err();
+            assert!(format!("{err:#}").contains("reserved Neuralynx artifact directory"));
+            assert_eq!(std::fs::read(&curation)?, b"saved curation");
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
+            std::fs::remove_file(&alias)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neuralynx_describe_tolerates_non_directory_artifact_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let original = std::fs::read(open.root())?;
+        let artifacts = file_artifact_dir(open.root());
+        std::fs::write(&artifacts, b"existing regular file")?;
+        with_session(&open, Describe { json: true })?;
+        assert_eq!(std::fs::read(&artifacts)?, b"existing regular file");
+        assert_eq!(std::fs::read(open.root())?, original);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neuralynx_journal_creation_does_not_clobber_dot_new_recording_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT2.ntt")?;
+        let original = std::fs::read(open.root())?;
+        let dot_new = dir.path().join("TT2.ntt.sorrel.journal.new");
+        std::fs::rename(open.root(), &dot_new)?;
+        std::os::unix::fs::symlink(dot_new.file_name().unwrap(), open.root())?;
+        with_session(&open, Describe { json: true })?;
+        assert_eq!(std::fs::read(&dot_new)?, original);
+        assert_eq!(std::fs::read(open.root())?, original);
+        assert!(dir.path().join("TT2.ntt.sorrel.journal").is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neuralynx_preserves_non_utf8_output_paths() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir()?;
+        for (name, journal, artifacts) in [
+            (
+                b"TT\xfe.ntt",
+                b"TT\xfe.ntt.sorrel.journal",
+                b"TT\xfe.ntt.sorrel",
+            ),
+            (
+                b"TT\xff.ntt",
+                b"TT\xff.ntt.sorrel.journal",
+                b"TT\xff.ntt.sorrel",
+            ),
+        ] {
+            let open = ntt_fixture(dir.path(), OsStr::from_bytes(name))?;
+            assert_eq!(
+                host_dir(&open),
+                dir.path().join(OsStr::from_bytes(artifacts))
+            );
+            with_session(&open, Describe { json: true })?;
+            assert!(dir.path().join(OsStr::from_bytes(journal)).is_file());
+            assert!(host_dir(&open).join(NTT_SOURCE_SIDECAR).is_file());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_nwb_keeps_its_legacy_journal_stem() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"session\xff.nwb"));
+        assert_eq!(
+            file_journal_stem(path, "nwb", sorrel_io::Backend::Nwb),
+            "nwb.sorrel"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_open_request_round_trips_through_instance_and_clap() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path().join(OsStr::from_bytes(b"session\xfe"));
+        std::fs::create_dir(&cwd)?;
+        let name = OsStr::from_bytes(b"TT\xff.ntt");
+        let open = ntt_fixture(&cwd, name)?;
+        let req = OpenRequest {
+            cwd,
+            args: vec![name.to_os_string(), "--discard-journal".into()],
+        };
+        let wire = serde_json::to_string(&InstanceRequest::Open {
+            cwd: req.cwd.clone(),
+            args: req.args.clone(),
+        })?;
+        let InstanceRequest::Open { cwd, args } = serde_json::from_str(&wire)? else {
+            panic!("expected an open request");
+        };
+        let received = OpenRequest { cwd, args };
+        assert_eq!(received, req);
+        let parsed = parse_tab_request(&received)?;
+        assert_eq!(parsed.root(), open.root());
+        assert!(parsed.discard_journal);
+        Ok(())
+    }
+
+    #[cfg(feature = "phy-export")]
+    #[test]
+    fn neuralynx_phy_export_omits_the_raw_stream_and_zeros_the_templates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let out = dir.path().join("phy");
+        with_session(
+            &open,
+            ExportPhy {
+                out: Some(out.clone()),
+                copy_raw: true,
+            },
+        )?;
+        assert!(!out.join("recording.dat").exists());
+        let params = std::fs::read_to_string(out.join("params.py"))?;
+        assert!(params.contains("dat_path = []"));
+        assert_eq!(
+            sorrel_io::npy::read_1d_u32(&out.join("spike_clusters.npy"))?,
+            [0, 0, 0]
+        );
+        let (templates, shape) = sorrel_io::npy::read_npy_f32_flat(&out.join("templates.npy"))?;
+        assert_eq!(shape, [1, 96, 4]);
+        assert!(templates.iter().all(|&x| x == 0.0));
+        Ok(())
+    }
+
     #[test]
     #[cfg(feature = "dandi")]
     fn remote_session_paths_survive_rebasing() -> Result<()> {
@@ -3595,8 +4192,10 @@ mod tests {
         );
 
         let dataset = PathBuf::from("save-dir");
+        let id = |key: &str| sorrel_data::serve::mcp_registry_id(&dataset, Some(key));
         let host = |port, key: &str| sorrel_data::serve::HostRecord {
             dataset: dataset.clone(),
+            registry_id: id(key),
             registry_key: Some(key.to_owned()),
             port,
             pid: 123,
@@ -3605,7 +4204,7 @@ mod tests {
         };
         assert_eq!(
             mcp_target(None, || vec![host(101, &first)])?,
-            (dataset.clone(), Some(first.clone()))
+            (dataset.clone(), id(&first))
         );
         let both = || vec![host(101, &first), host(102, &second)];
         let err = mcp_target(None, both).unwrap_err().to_string();
@@ -3617,7 +4216,36 @@ mod tests {
             {"active": false, "dataset": dataset, "mcp_registry_key": first},
             {"active": true, "dataset": dataset, "mcp_registry_key": second},
         ]});
-        assert_eq!(mcp_target(Some(&gui), both)?, (dataset, Some(second)));
+        assert_eq!(
+            mcp_target(Some(&gui), both)?,
+            (dataset.clone(), id(&second))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_mcp_preserves_non_utf8_active_tab_registry_id() -> Result<()> {
+        use sorrel_data::serve::mcp_registry_id;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = |name: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(name));
+        let a = path(b"TT\xfe.ntt.sorrel");
+        let b = path(b"TT\xff.ntt.sorrel");
+        let display = a.to_string_lossy();
+        assert_eq!(display, b.to_string_lossy());
+        let ids = [mcp_registry_id(&a, None), mcp_registry_id(&b, None)];
+        assert_ne!(ids[0], ids[1]);
+        for (active, id) in ids.iter().enumerate() {
+            let gui = serde_json::json!({"tabs": [
+                {"active": active == 0, "dataset": display, "mcp_registry_id": ids[0]},
+                {"active": active == 1, "dataset": display, "mcp_registry_id": ids[1]},
+            ]});
+            assert_eq!(
+                mcp_target(Some(&gui), || panic!("active GUI tab already selected"))?,
+                (PathBuf::from(display.as_ref()), id.clone())
+            );
+        }
         Ok(())
     }
 
@@ -3691,16 +4319,25 @@ mod tests {
             ..Default::default()
         };
         let path = journal_path(&open, dir.path(), "nwb.sorrel");
-        let owner = open_journal(&open, &path, 23, 1)?;
+        let owner = open_journal(&open, &path, 23, 1, sorrel_io::Backend::Nwb)?;
         open.discard_journal = true;
-        let err = open_journal(&open, &path, 23, 1).err().unwrap().to_string();
+        let err = open_journal(&open, &path, 23, 1, sorrel_io::Backend::Nwb)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("already open"), "{err}");
         assert!(
             err.contains("stop the running session or pass a different --journal"),
             "{err}"
         );
         open.journal = Some(dir.path().join("another.journal"));
-        let _other = open_journal(&open, &journal_path(&open, dir.path(), "nwb.sorrel"), 23, 1)?;
+        let _other = open_journal(
+            &open,
+            &journal_path(&open, dir.path(), "nwb.sorrel"),
+            23,
+            1,
+            sorrel_io::Backend::Nwb,
+        )?;
         drop(owner);
         Ok(())
     }

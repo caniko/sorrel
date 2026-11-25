@@ -19,6 +19,8 @@ use sorrel_io::kilosort::{KilosortOpenParams, KilosortProvider, ROOT_DIR, ROOT_M
 use sorrel_io::{detect_sorter, Backend, DataProvider, RootView, SortingAnalyzerProvider};
 use std::path::{Path, PathBuf};
 
+const DEFAULT_JOURNAL_SOURCE: &str = "spike_clusters.npy";
+
 /// Where the journal lives and whether to throw an existing one away.
 #[derive(Debug, Clone, Default)]
 pub struct JournalOpts {
@@ -33,12 +35,17 @@ pub struct JournalOpts {
 /// Resolve the journal path: explicit, else `<dir>/<stem>.journal`, falling
 /// back to the legacy `<stem>.sqlite` name when only that file exists (the
 /// format was never SQLite; the name was historical).
-pub fn journal_path(opts: &JournalOpts, dir: &Path, stem: &str) -> PathBuf {
+pub fn journal_path(opts: &JournalOpts, dir: &Path, stem: impl AsRef<std::ffi::OsStr>) -> PathBuf {
     if let Some(p) = &opts.path {
         return p.clone();
     }
-    let current = dir.join(format!("{stem}.journal"));
-    let legacy = dir.join(format!("{stem}.sqlite"));
+    let with_suffix = |suffix| {
+        let mut name = stem.as_ref().to_os_string();
+        name.push(suffix);
+        dir.join(name)
+    };
+    let current = with_suffix(".journal");
+    let legacy = with_suffix(".sqlite");
     if !current.exists() && legacy.exists() {
         log::warn!(
             "using legacy journal {}; rename it to {} at your convenience",
@@ -59,9 +66,20 @@ pub fn open_journal(
     baseline: u64,
     n_clusters: u32,
 ) -> Result<Journal> {
+    open_journal_with_source(opts, path, baseline, n_clusters, DEFAULT_JOURNAL_SOURCE)
+}
+
+/// Like [`open_journal`], with the source to name in recovery instructions.
+pub fn open_journal_with_source(
+    opts: &JournalOpts,
+    path: &Path,
+    baseline: u64,
+    n_clusters: u32,
+    source: &str,
+) -> Result<Journal> {
     // Locked first, so a live writer's journal is never set aside under it.
     let lock = lock_journal(path)?;
-    open_journal_locked(lock, opts, path, baseline, n_clusters)
+    open_journal_locked(lock, opts, path, baseline, n_clusters, source)
 }
 
 fn open_journal_locked(
@@ -70,13 +88,14 @@ fn open_journal_locked(
     path: &Path,
     baseline: u64,
     n_clusters: u32,
+    source: &str,
 ) -> Result<Journal> {
-    discard_journal(opts, path)?;
+    discard_journal(opts, path, false)?;
     Journal::open_locked(lock, path, baseline, n_clusters).with_context(|| {
         format!(
             "journal {} was sealed against different data (or by an older sorrel without a \
              seal). If that curation is already saved, discard the journal (--discard-journal); to \
-             keep unsaved edits, restore the spike_clusters.npy the journal was recorded against.",
+             keep unsaved edits, restore the {source} the journal was recorded against.",
             path.display()
         )
     })
@@ -95,7 +114,7 @@ pub fn open_phy(
     let path = journal_path(opts, root, "sorrel");
     // Held from here (before anything is set aside) until the session drops.
     let lock = lock_journal(&path)?;
-    discard_journal(opts, &path)?;
+    discard_journal(opts, &path, false)?;
     let snap = root.join(ROOT_DIR);
     if snap.exists() {
         // ponytail: the snapshot does not record its journal, so any alternate
@@ -127,7 +146,14 @@ pub fn open_phy(
         &std::fs::read(&clusters_path)
             .with_context(|| format!("read {}", clusters_path.display()))?,
     );
-    let journal = open_journal_locked(lock, opts, &path, baseline, provider.n_clusters())?;
+    let journal = open_journal_locked(
+        lock,
+        opts,
+        &path,
+        baseline,
+        provider.n_clusters(),
+        DEFAULT_JOURNAL_SOURCE,
+    )?;
     // Every cluster_*.tsv counts: a phy edit to a custom label file is as
     // real as one to cluster_group.tsv.
     let names = artifact_names(root, &view, &[])?;
@@ -179,14 +205,22 @@ fn set_aside(path: &Path) -> Result<()> {
 }
 
 /// `--discard-journal`: set the journal aside (it holds the whole action
-/// tree, so it is renamed, not deleted). A SortingAnalyzer's label snapshot
-/// belongs to that journal and follows it.
-fn discard_journal(opts: &JournalOpts, path: &Path) -> Result<()> {
+/// tree, so it is renamed, not deleted). Only SortingAnalyzer owns a
+/// `<journal>.labels.json` snapshot; `discard_labels` moves it aside only
+/// for that backend and never touches a directory.
+fn discard_journal(opts: &JournalOpts, path: &Path, discard_labels: bool) -> Result<()> {
+    anyhow::ensure!(
+        !path.is_dir(),
+        "journal path {} is a directory",
+        path.display()
+    );
     if opts.discard && path.exists() {
         set_aside(path)?;
-        let labels = labels_snapshot_path(path);
-        if labels.exists() {
-            set_aside(&labels)?;
+        if discard_labels {
+            let labels = labels_snapshot_path(path);
+            if labels.exists() && !labels.is_dir() {
+                set_aside(&labels)?;
+            }
         }
     }
     Ok(())
@@ -248,7 +282,7 @@ pub fn open_sorting_analyzer(
     // Held from here (before the journal or its snapshot is touched) until
     // the session drops; `--discard-journal` sets both aside.
     let lock = lock_journal(&path)?;
-    discard_journal(opts, &path)?;
+    discard_journal(opts, &path, true)?;
     let snapshot = labels_snapshot_path(&path);
     if !path.exists() {
         // A snapshot whose journal is gone must not seed a new one.
@@ -261,7 +295,14 @@ pub fn open_sorting_analyzer(
     let unsnapshotted = path.exists() && labels.is_none();
     let provider = SortingAnalyzerProvider::open_with_labels(root, labels)?;
     let baseline = baseline_hash(&provider.identity_bytes());
-    let journal = open_journal_locked(lock, opts, &path, baseline, provider.n_clusters())?;
+    let journal = open_journal_locked(
+        lock,
+        opts,
+        &path,
+        baseline,
+        provider.n_clusters(),
+        DEFAULT_JOURNAL_SOURCE,
+    )?;
     if unsnapshotted && journal.n_records() > 0 {
         log::warn!(
             "{} predates label snapshots: it replays onto the labels last saved \
