@@ -19,6 +19,8 @@ pub mod ks4_rez;
 #[cfg(feature = "native-io")]
 pub mod mda;
 #[cfg(feature = "native-io")]
+pub mod neuralynx;
+#[cfg(feature = "native-io")]
 pub mod npy;
 #[cfg(feature = "native-io")]
 pub mod nwb;
@@ -53,6 +55,8 @@ pub use kilosort::PhyLabel;
 pub use kilosort::{KilosortProvider, RootView};
 #[cfg(feature = "native-io")]
 pub use mda::MdaHeader;
+#[cfg(feature = "native-io")]
+pub use neuralynx::NttProvider;
 #[cfg(feature = "native-io")]
 pub use open_ephys::{OebinMeta, OebinStream};
 #[cfg(feature = "native-io")]
