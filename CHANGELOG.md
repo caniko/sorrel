@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- Chocolatey packaging uses a Simit revision that understands the release configuration's ARM64 Winget field.
+
 ## [0.5.1] - 2026-11-28
 
 ### Fixed
