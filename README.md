@@ -2,7 +2,7 @@
 
 <!-- simit:badges:start -->
 
-[![CI](https://img.shields.io/badge/CI-managed-2088ff)](.github/workflows/ci.yaml) [![Nix](https://img.shields.io/badge/Nix-managed-5277c3)](flake.nix) [![docs](https://img.shields.io/badge/docs-enabled-6f42c1)](docs) [![crates.io](https://img.shields.io/badge/crates.io-publishable-f46623)](https://crates.io/crates/sorrel) [![artifacts](https://img.shields.io/badge/artifacts-configured-2ea44f)](.github/workflows/release.yml) [![Chocolatey](https://img.shields.io/badge/Chocolatey-configured-7b3f99)](https://community.chocolatey.org/) [![winget](https://img.shields.io/badge/winget-configured-0078d4)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/c/Caniko/Sorrel)
+[![CI](https://img.shields.io/badge/CI-drift-2088ff)](.github/workflows/ci.yaml) [![Nix](https://img.shields.io/badge/Nix-managed-5277c3)](flake.nix) [![docs](https://img.shields.io/badge/docs-enabled-6f42c1)](docs) [![crates.io](https://img.shields.io/badge/crates.io-publishable-f46623)](https://crates.io/crates/sorrel) [![artifacts](https://img.shields.io/badge/artifacts-configured-2ea44f)](.github/workflows/release.yml) [![Chocolatey](https://img.shields.io/badge/Chocolatey-configured-7b3f99)](https://community.chocolatey.org/) [![winget](https://img.shields.io/badge/winget-configured-0078d4)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/c/Caniko/Sorrel)
 
 <!-- simit:badges:end -->
 
@@ -10,20 +10,17 @@
 
 Native, high-performance GUI for manual curation of spike-sorted electrophysiology data. More views in the [gallery](https://sorrel.beloda.co/#gallery).
 
-## Released (`0.4.0`)
+## Released (`0.5.1`)
 
-[Download `0.4.0`](https://github.com/caniko/sorrel/releases/tag/0.4.0) for
-Kilosort / phy2 curation. Prebuilt binaries are available for Linux (x86_64 and
-aarch64), macOS (Apple silicon) and Windows (x64 only).
-
-## On `trunk` (unreleased)
-
-These changes are available when building from source, not in the `0.4.0` downloads:
+[Download `0.5.1`](https://github.com/caniko/sorrel/releases/tag/0.5.1) for
+Linux (x86_64 and ARM64), macOS (Apple silicon), or Windows (x64 and ARM64).
+The release supports Kilosort / phy2 curation and adds:
 
 - Expanded NWB/HDF5 reader that preserves unit IDs, electrode mappings, signal scaling and the sample clock; also reads local NWB-Zarr v2 stores.
 - Read-only HTTPS streaming for DANDI NWB and NWB-Zarr assets, with trace windows fetched on demand and curation journals stored locally.
 - Curated NWB Units export through PyNWB or NeuroConv, plus round-trip tests for SpikeInterface `curation.json`.
 - Askama-based HTML reports via `sorrel report`.
+- A reader for legacy MATLAB v7.3 `rez.mat` files and MClust-inspired curation tools.
 
 Default CLI builds bundle HDF5 and enable `hdf5`, `zarr`, `dandi` and
 `phy-export`. See the [integration guide](docs/src/usage/integrations.md).

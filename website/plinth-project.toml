@@ -140,7 +140,7 @@ subtitle = ""
 preview_src = "/showcase/workspace.webp"
 preview_mobile_src = "/showcase/workspace-mobile.webp"
 preview_alt = "Sorrel's native curation workspace, with linked views for inspecting clusters, waveforms and spike timing."
-note = "phy · Kilosort · SpikeInterface · NWB (trunk)"
+note = "phy · Kilosort · SpikeInterface · NWB"
 
 [[pages.sections.ctas]]
 label = "Download"
@@ -174,7 +174,6 @@ id = "windows-downloads"
 html = '''
 <div class="windows-options" data-windows-downloads hidden>
   <a href="/download/#downloads">Install on Windows</a>
-  <code>choco install sorrel</code><a href="https://github.com/microsoft/winget-pkgs/pull/469698">Winget pending</a>
 </div>
 <script src="/platform.js" defer></script>
 '''
@@ -277,7 +276,7 @@ html = '''
 </details>
 <details>
   <summary>NWB &amp; legacy MATLAB rez <span>*.nwb · rez.mat</span></summary>
-  <p><code>*.nwb</code> via <code>/units/spike_times</code> and the electrodes table; MATLAB v7.3 <code>rez.mat</code> from Kilosort 2, 2.5, and 3 via <code>rez/st3</code> and <code>rez/ops</code>. Both readers are enabled by default on trunk, but not in the stable 0.4.0 binaries. Open Kilosort 4 results as a Phy directory.</p>
+  <p><code>*.nwb</code> via <code>/units/spike_times</code> and the electrodes table; MATLAB v7.3 <code>rez.mat</code> from Kilosort 2, 2.5, and 3 via <code>rez/st3</code> and <code>rez/ops</code>. Both readers ship in 0.5.1. Open Kilosort 4 results as a Phy directory.</p>
 </details>
 <details>
   <summary>Raw recording sources <span>SpikeGLX · Open Ephys · MDA</span></summary>
@@ -333,14 +332,14 @@ description = "Download Sorrel for Linux, macOS or Windows, or install through P
 
 [[pages.sections]]
 type = "hero"
-eyebrow = "Stable release"
+eyebrow = "Stable release · 0.5.1"
 title = "Download Sorrel"
 tagline = "Native spike-sorting curation for Linux, macOS, and Windows."
 subtitle = ""
 
 [[pages.sections.ctas]]
 label = "Release notes"
-href = "https://github.com/caniko/sorrel/releases"
+href = "https://github.com/caniko/sorrel/releases/tag/0.5.1"
 
 [[pages.sections]]
 type = "content"
@@ -362,7 +361,7 @@ platforms = ["linux", "macos", "windows"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-x86_64.AppImage"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64.AppImage"
 link_label = "Download AppImage"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -370,7 +369,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "ARM64"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-aarch64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-linux.tar.gz"
 link_label = "Download Linux ARM64 .tar.gz"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -378,7 +377,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "macOS"
 audience = "Apple silicon"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-aarch64-darwin.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-darwin.tar.gz"
 link_label = "Download macOS .tar.gz"
 note = "For Apple silicon only, not Intel Macs."
 platforms = ["macos"]
@@ -386,15 +385,23 @@ platforms = ["macos"]
 [[pages.sections.primary_routes]]
 label = "Windows"
 audience = "x64"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-x86_64-windows.zip"
-link_label = "Download Windows .zip"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows.zip"
+link_label = "Download Windows x64 .zip"
+note = "Includes both the CLI and GUI launcher."
+platforms = ["windows"]
+
+[[pages.sections.secondary_routes]]
+label = "Windows"
+audience = "ARM64"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows.zip"
+link_label = "Download Windows ARM64 .zip"
 note = "Includes both the CLI and GUI launcher."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
 label = "Linux tarball"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-x86_64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-linux.tar.gz"
 link_label = "Download Linux x86_64 .tar.gz"
 note = "An alternative to the AppImage."
 platforms = ["linux"]
@@ -404,30 +411,38 @@ label = "Windows · Chocolatey"
 audience = "PowerShell · x64"
 href = "/docs/getting-started/installation.html#windows-package-managers"
 link_label = "Package manager notes"
-command = "choco install sorrel"
-platforms = ["windows"]
-
-[[pages.sections.secondary_routes]]
-label = "Windows · Winget pending"
-audience = "Not yet available"
-href = "https://github.com/microsoft/winget-pkgs/pull/469698"
-link_label = "Track the submission"
-note = "Use Chocolatey or the Windows ZIP for now."
+note = "Use the Windows ZIP for 0.5.1."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
 label = "Windows CLI executable"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-x86_64-windows.exe"
-link_label = "Download CLI .exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows.exe"
+link_label = "Download x64 CLI .exe"
 note = "Rename to sorrel.exe to use with the GUI launcher."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
 label = "Windows GUI launcher"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.4.0/sorrel-0.4.0-x86_64-windows-gui.exe"
-link_label = "Download GUI .exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows-gui.exe"
+link_label = "Download x64 GUI .exe"
+note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
+platforms = ["windows"]
+
+[[pages.sections.secondary_routes]]
+label = "Windows CLI executable"
+audience = "ARM64 · Standalone"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows.exe"
+link_label = "Download ARM64 CLI .exe"
+note = "Rename to sorrel.exe to use with the GUI launcher."
+platforms = ["windows"]
+
+[[pages.sections.secondary_routes]]
+label = "Windows GUI launcher"
+audience = "ARM64 · Standalone"
+href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows-gui.exe"
+link_label = "Download ARM64 GUI .exe"
 note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
 platforms = ["windows"]
 

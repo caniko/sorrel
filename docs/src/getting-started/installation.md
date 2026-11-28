@@ -1,7 +1,7 @@
 # Installation
 
 Desktop users should [download the native build for their OS](/download/).
-The stable 0.4.0 release ships these builds:
+The stable 0.5.1 release ships these builds:
 
 | OS      | CPU           | Download                          |
 | ------- | ------------- | --------------------------------- |
@@ -9,11 +9,11 @@ The stable 0.4.0 release ships these builds:
 | Linux   | ARM64         | `.tar.gz`                         |
 | macOS   | Apple silicon | `.tar.gz`                         |
 | Windows | x64           | `.zip` or standalone `.exe` files |
+| Windows | ARM64         | `.zip` or standalone `.exe` files |
 
 Release binaries follow the [code signing policy](../project/code-signing.md).
-The 0.4.0 binaries include phy export but not HDF5, so they cannot read NWB
-or legacy MATLAB `rez.mat`. For those readers, build from `trunk`
-[with Cargo](#with-cargo) or [with Nix](#with-nix).
+The 0.5.1 binaries include phy export and bundle HDF5 for reading NWB
+and legacy MATLAB `rez.mat`.
 
 ## Python
 
@@ -39,15 +39,15 @@ wheel.
 
 ### Windows package managers
 
-Chocolatey puts `sorrel` and `sorrelw` on your `PATH`:
+For 0.5.1, [download the ZIP for Windows x64 or ARM64](/download/#downloads).
+The 0.5.1 release is not yet available through Chocolatey or Winget.
+
+On x64, Chocolatey installs the version currently available in its catalog
+and puts `sorrel` and `sorrelw` on your `PATH`:
 
 ```powershell
 choco install sorrel
 ```
-
-Alternatively, [download the Windows x64 ZIP](/download/#downloads). The
-0.4.0 release has no native Windows ARM64 build. Winget is not yet available;
-track the [pending submission](https://github.com/microsoft/winget-pkgs/pull/469698).
 
 ### Windows launchers and shortcuts
 
@@ -81,9 +81,9 @@ PowerShell completion in every session:
 sorrel completions powershell | Out-String | Invoke-Expression
 ```
 
-**Standalone files.** The release also lists x64 executables for use without
-a package manager: `sorrel-<VERSION>-x86_64-windows.exe` and
-`sorrel-<VERSION>-x86_64-windows-gui.exe`.
+**Standalone files.** The release also lists `sorrel-<VERSION>-<ARCH>-windows.exe`
+and `sorrel-<VERSION>-<ARCH>-windows-gui.exe` for use without a package manager.
+Use `x86_64` for x64 or `aarch64` for ARM64.
 `sorrelw.exe` looks for `sorrel.exe` next to itself, so rename the downloads
 back to `sorrel.exe` and `sorrelw.exe` and keep them in one folder.
 
@@ -129,12 +129,9 @@ to the CPU on its own when a backend rejects the compute kernels.
 
 ## With Cargo
 
-`cargo install sorrel` at version 0.4.0 enables `phy-export` by default,
-not `hdf5`, just like the 0.4.0 release binaries.
-
-A source build from `trunk` enables both `phy-export` and `hdf5` by default.
-It reads NWB and MATLAB v7.3 `rez.mat` and bundles HDF5 at build time. Use a
-C compiler and CMake 3.26 or newer; no system HDF5 library is needed.
+Sorrel 0.5.1 enables both `phy-export` and `hdf5` by default when built with
+Cargo. It reads NWB and MATLAB v7.3 `rez.mat` and bundles HDF5 at build time.
+Use a C compiler and CMake 3.26 or newer; no system HDF5 library is needed.
 
 ```bash
 cargo build --release -p sorrel
@@ -160,8 +157,7 @@ cargo build --release -p sorrel --no-default-features
 nix build .#sorrel        # includes HDF5
 ```
 
-From `trunk`, `nix build` builds the default `sorrel` package with HDF5
-bundled. The flake also exposes:
+The default `sorrel` package bundles HDF5. The flake also exposes:
 
 - `.#website` — the Plinth landing and download pages.
 - `.#docs` — this mdBook documentation.

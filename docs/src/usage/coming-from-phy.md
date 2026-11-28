@@ -10,9 +10,8 @@ Start on a copy if you plan to keep curating the same sort in phy. Sorrel
 journals edits as you make them; saving writes back to the opened phy
 directory. Sorrel checks for external changes before replaying that history.
 
-This guide describes `trunk`. See [Installation](../getting-started/installation.md)
-for differences from 0.4.0. The keys below are defaults; **Primary** means
-`Ctrl` on Linux and Windows and `Cmd` on macOS.
+The keys below are defaults; **Primary** means `Ctrl` on Linux and Windows
+and `Cmd` on macOS.
 
 | In phy                  | In Sorrel                                                                                                                                                                                                                                                                                     |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
