@@ -1,6 +1,7 @@
 //! End-to-end integration tests: open a synthetic phy directory, run a
 //! full curation sequence, save back to disk, reopen, and verify the
 //! reopened state matches the saved state.
+#![cfg(feature = "native")]
 
 use sorrel_data::{
     open_phy, save_and_seal, save_to_phy, seed_phy, CurationCommand, Journal, JournalOpts,

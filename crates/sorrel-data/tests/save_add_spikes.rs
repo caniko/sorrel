@@ -2,6 +2,7 @@
 //! rewritten aligned and time-sorted, the root versions are captured into
 //! `sorrel_original/`, unknown per-spike files block the save, a crash at any
 //! point of the save reopens cleanly, and an external edit fails closed.
+#![cfg(feature = "native")]
 
 use sorrel_data::command::SpikeBatch;
 use sorrel_data::{

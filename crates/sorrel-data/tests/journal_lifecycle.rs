@@ -20,6 +20,7 @@
 //!
 //! - **Save-and-seal** → a save exports the head and journals a `Seal`;
 //!   the history and the baseline (the root) are untouched.
+#![cfg(feature = "native")]
 
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{

@@ -2,6 +2,7 @@
 //! `save`, and after a reopen. The new id had no label slot, so `list_clusters`
 //! (which skips clusters without a label) dropped it and `cluster_group.tsv`
 //! could not carry its label either.
+#![cfg(feature = "native")]
 
 use serde_json::Value;
 use sorrel_data::{open_phy, seed_phy, serve::serve, JournalOpts, SessionHost};

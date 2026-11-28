@@ -152,6 +152,23 @@ label = "Documentation"
 href = "/docs/"
 
 [[pages.sections]]
+type = "widget"
+id = "curation-sandbox"
+eyebrow = "INTERACTIVE CURATION SANDBOX"
+heading = "Same neuron or two?"
+intro = "Inspect real synthetic spike waveforms and cross-correlograms, preview refractory violations before committing, and explore branching curation history—running Sorrel's real Rust compute and session core in WebAssembly."
+bundle_dir = "widgets/sorrel-curation"
+entry = "index.js"
+wasm = "sorrel_wasm_demo_bg.wasm"
+mount_mode = "click"
+min_height = "560px"
+poster_src = "/showcase/workspace.webp"
+poster_mobile_src = "/showcase/workspace-mobile.webp"
+poster_alt = "Sorrel interactive spike-sort curation sandbox showing overlaid spike waveforms, cross-correlogram refractory window, merge preview, and NWB Units preview."
+cta_label = "Launch Curation Sandbox"
+max_wasm_kb = 1200
+
+[[pages.sections]]
 type = "content"
 id = "windows-downloads"
 html = '''
@@ -267,6 +284,19 @@ html = '''
   <p>SpikeGLX <code>.bin</code> + <code>.meta</code>, Open Ephys <code>continuous.dat</code> + <code>structure.oebin</code>, and Mountainsort MDA plug in via <code>--dat</code>, <code>--spikeglx-meta</code> and <code>--oebin</code>.</p>
 </details>
 '''
+
+[[pages.sections]]
+type = "nexus_highlights"
+id = "nexus-sorrel"
+eyebrow = "PUBLIC EVIDENCE"
+heading = "Sorrel on Nexus"
+endpoint = "https://nexus.beloda.co/api/public/v1/highlights"
+ws_endpoint = "wss://nexus.beloda.co/api/public/v1/highlights/ws"
+track = "sorrel"
+max_items = 4
+fallback_href = "https://nexus.beloda.co/sorrel"
+fallback_label = "Browse Sorrel reviews on Nexus →"
+pending_note = "DANDI neurophysiology curation reviews are currently in verification and responsible-disclosure review on Nexus. Confirmed public records appear here automatically upon publication."
 
 [[pages.sections]]
 type = "install"

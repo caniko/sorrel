@@ -11,8 +11,8 @@ name = "sorrel-relay"
 path = "src/bin/sorrel-relay.rs"
 
 [dependencies]
-sorrel-io.workspace = true
-sorrel-data.workspace = true
+sorrel-io = { workspace = true, features = ["native-io"] }
+sorrel-data = { workspace = true, features = ["native"] }
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true

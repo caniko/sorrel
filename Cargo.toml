@@ -9,6 +9,7 @@ members = [
   "crates/sorrel-render",
   "crates/sorrel-ui",
   "crates/sorrel-remote",
+  "crates/sorrel-wasm-demo",
   "crates/sorrel",
 ]
 # `crates/sorrel-py` is intentionally excluded — it requires PyO3/maturin
@@ -27,9 +28,9 @@ repository = "https://github.com/caniko/sorrel"
 name = "sorrel"
 
 [workspace.dependencies]
-sorrel-io = { version = "0.5.1", path = "crates/sorrel-io" }
+sorrel-io = { version = "0.5.1", path = "crates/sorrel-io", default-features = false }
 sorrel-cache = { version = "0.5.1", path = "crates/sorrel-cache" }
-sorrel-compute = { version = "0.5.1", path = "crates/sorrel-compute" }
+sorrel-compute = { version = "0.5.1", path = "crates/sorrel-compute", default-features = false }
 sorrel-gpu = { version = "0.5.1", path = "crates/sorrel-gpu" }
 # Default features off so `sorrel --no-default-features` really drops `phy-export`.
 sorrel-data = { version = "0.5.1", path = "crates/sorrel-data", default-features = false }

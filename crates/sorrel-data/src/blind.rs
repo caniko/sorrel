@@ -3,18 +3,28 @@
 //! becomes ground truth.
 
 use crate::command::{Actor, CurationCommand, Method};
+#[cfg(feature = "native")]
 use crate::journal::baseline_hash;
 use crate::session::Session;
-use anyhow::{ensure, Context, Result};
+#[cfg(feature = "native")]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use serde::Serialize;
+#[cfg(feature = "native")]
 use sorrel_io::npy::read_1d_u32;
-use sorrel_io::{DataProvider, PhyParams, RootView};
-use std::collections::{BTreeMap, HashSet};
+use sorrel_io::DataProvider;
+#[cfg(feature = "native")]
+use sorrel_io::{PhyParams, RootView};
+use std::collections::BTreeMap;
+#[cfg(feature = "native")]
+use std::collections::HashSet;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
 /// The sorter's own files a blind input may hold, copied verbatim. The
 /// export skill's allowlist minus the human's `cluster_group.tsv`;
 /// `spike_clusters.npy` and `params.py` are written separately.
+#[cfg(feature = "native")]
 const SORTER_FILES: [&str; 14] = [
     "spike_times.npy",
     "spike_templates.npy",
@@ -45,6 +55,7 @@ const SORTER_TSVS: [&str; 3] = [
 /// Files of at least this size are hard-linked into a blind input, smaller
 /// ones copied: a link shares the inode, so an in-place write through either
 /// name would reach the other.
+#[cfg(feature = "native")]
 const LINK_MIN: u64 = 64 << 20;
 
 /// Names a blind input never holds: the journals, every other `cluster_*`
@@ -82,6 +93,7 @@ pub fn is_denied(name: &str) -> bool {
 /// `dat` is the `--dat` override of the open. `clusters_from` names the root
 /// file written as `spike_clusters.npy`: itself for a sorrel session,
 /// `spike_templates.npy` for a phy-curated sort. Returns the file names written.
+#[cfg(feature = "native")]
 pub fn write_blind_input(
     dir: &Path,
     dat: Option<&Path>,
@@ -208,6 +220,7 @@ pub fn write_blind_input(
 /// an uncurated Kilosort export, where it equals `spike_clusters.npy`); the
 /// top-level `spike_clusters.npy` and `cluster_group.tsv` are the human's.
 /// Reads `dir` only: no session is opened, so nothing is written beside it.
+#[cfg(feature = "native")]
 pub fn write_phy_curated_pair(
     dir: &Path,
     dat: Option<&Path>,
@@ -263,6 +276,7 @@ pub fn write_phy_curated_pair(
     Ok(files)
 }
 
+#[cfg(feature = "native")]
 fn create_empty(dir: &Path) -> Result<()> {
     if dir.exists() {
         ensure!(
@@ -274,6 +288,7 @@ fn create_empty(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))
 }
 
+#[cfg(feature = "native")]
 pub fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
     // A link to a symlink would be one (and leads back into the source): link
     // what it names.
@@ -375,14 +390,12 @@ pub fn provenance<P: DataProvider>(session: &Session<P>) -> Result<Provenance> {
         anchored |= matches!(actor, Actor::Agent { .. } | Actor::Algo { .. })
             || methods.iter().any(|m| *m != "manual");
     }
-    let journal = std::fs::read(session.journal_path())
-        .with_context(|| format!("read {}", session.journal_path().display()))?;
     Ok(Provenance {
         by_actor,
         by_method,
         pure_manual,
         anchored,
-        journal_xxh3: format!("{:016x}", baseline_hash(&journal)),
+        journal_xxh3: session.journal().digest()?,
         n_nodes: session.n_nodes(),
         n_applied: applied.len(),
         head: session.head(),

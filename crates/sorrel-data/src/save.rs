@@ -348,6 +348,11 @@ where
     P: DataProvider + ApplyPhyLabel,
     F: Fn(&P::Label) -> &'static str,
 {
+    anyhow::ensure!(
+        session.journal().disk_path().is_some(),
+        "{}: cannot save and seal a session backed by an in-memory journal",
+        root.display()
+    );
     let view = RootView::open(root)?;
     // The files must still be what this session opened (or last saved): a
     // phy edit since would otherwise be captured as the root and overwritten.
@@ -1242,5 +1247,32 @@ mod tests {
         save_to_phy(&s, dir.path(), label_str).unwrap();
         let second = std::fs::read(dir.path().join("spike_clusters.npy")).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn save_and_seal_rejects_in_memory_journal() {
+        let (seed, dir) = fresh_session();
+        save_to_phy(&seed, dir.path(), label_str).unwrap();
+        let before = std::fs::read(dir.path().join("spike_clusters.npy")).unwrap();
+        let mut s = Session::in_memory(MockProvider {
+            spikes: vec![
+                vec![SampleIndex(10), SampleIndex(30), SampleIndex(150)],
+                vec![SampleIndex(20), SampleIndex(200)],
+                vec![SampleIndex(100)],
+            ],
+            labels: vec![MockLabel::Unsorted; 3],
+        });
+        s.dispatch(CurationCommand::Merge {
+            sources: vec![ClusterId(1)],
+            target: ClusterId(0),
+        })
+        .unwrap();
+        let err = save_and_seal(&mut s, dir.path(), label_str).unwrap_err();
+        assert!(err.to_string().contains("in-memory journal"));
+        assert_eq!(
+            std::fs::read(dir.path().join("spike_clusters.npy")).unwrap(),
+            before
+        );
+        assert!(!dir.path().join("sorrel_original").exists());
     }
 }

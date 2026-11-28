@@ -11,17 +11,23 @@
 //! Both row formats use the same quality + isolation pipeline so even 1k+
 //! cluster sessions export in a few seconds.
 
+#[cfg(feature = "native")]
 use crate::cache::correlograms::acg_or_compute;
 use crate::quality_ext::cluster_quality_with;
 use crate::refractory::RefractoryWindows;
 use crate::session::Session;
+#[cfg(feature = "native")]
 use anyhow::{Context, Result};
 use sorrel_compute::epochs::{stable_epochs, Epoch};
 use sorrel_compute::QualityBreakdown;
 use sorrel_io::{ClusterId, DataProvider};
+#[cfg(feature = "native")]
 use std::collections::BTreeMap;
+#[cfg(feature = "native")]
 use std::fs::File;
+#[cfg(feature = "native")]
 use std::io::{BufWriter, Write};
+#[cfg(feature = "native")]
 use std::path::Path;
 
 /// One cluster's exported row. Field names mirror SpikeInterface where
@@ -259,10 +265,12 @@ impl QcRow {
         })
     }
 
+    #[cfg(feature = "native")]
     fn tsv_header() -> String {
         format!("cluster_id\t{}\n", Self::METRICS.join("\t"))
     }
 
+    #[cfg(feature = "native")]
     fn export_value(&self, name: &str, missing: &str) -> String {
         match name {
             // Do not round integer counts through the f32 metric lookup.
@@ -276,6 +284,7 @@ impl QcRow {
         }
     }
 
+    #[cfg(feature = "native")]
     fn write_tsv(&self, w: &mut impl Write) -> std::io::Result<()> {
         write!(w, "{}", self.cluster_id)?;
         for name in Self::METRICS {
@@ -284,6 +293,7 @@ impl QcRow {
         writeln!(w)
     }
 
+    #[cfg(feature = "native")]
     fn write_json(&self, w: &mut impl Write, leading_comma: bool) -> std::io::Result<()> {
         let prefix = if leading_comma { ",\n" } else { "\n" };
         write!(w, r#"{prefix}  {{"cluster_id": {}"#, self.cluster_id)?;
@@ -296,6 +306,7 @@ impl QcRow {
 
 /// Six decimals, except tiny non-zero values (posterior bounds of long clean
 /// units) print in full so they do not round to 0.
+#[cfg(feature = "native")]
 fn num(v: f32) -> String {
     match v != 0.0 && v.abs() < 1e-3 {
         true => format!("{v}"),
@@ -399,13 +410,22 @@ fn collect_qc<P: DataProvider>(
                     )
                 }
                 // These are public QC metrics, not versioned model features.
+                #[cfg(feature = "native")]
                 RefractoryWindows::Learn => (nan, nan, nan, nan, nan),
             };
         let epochs = match windows {
             RefractoryWindows::Session(_) => stable_epochs(times, amps, span, sample_rate),
+            #[cfg(feature = "native")]
             RefractoryWindows::Learn => Vec::new(), // not a versioned model feature
         };
+        #[cfg(feature = "native")]
         let acg = acg_or_compute(session, c, acg_bin, acg_window);
+        #[cfg(not(feature = "native"))]
+        let acg = sorrel_compute::auto_correlogram(
+            times,
+            acg_window as u64,
+            (2 * u64::from(acg_window)).div_ceil(u64::from(acg_bin)) as usize,
+        );
         // ponytail: evenly strided to <= 5000 points to bound the O(n log n)
         // sort per cluster; a rare second mode in a huge cluster can thin out.
         let dip_amps: Vec<f32> = amps
@@ -492,6 +512,7 @@ fn epoch_ratio(epochs: &[Epoch], level: impl Fn(&Epoch) -> f32) -> f32 {
 }
 
 /// Write QC rows to a tab-separated file.
+#[cfg(feature = "native")]
 pub fn write_qc_tsv<P: AsRef<Path>>(rows: &[QcRow], path: P) -> Result<()> {
     let f = File::create(path.as_ref()).context("creating QC TSV file")?;
     let mut w = BufWriter::new(f);
@@ -505,6 +526,7 @@ pub fn write_qc_tsv<P: AsRef<Path>>(rows: &[QcRow], path: P) -> Result<()> {
 
 /// Write QC rows to a JSON file (`[{...}, {...}]`). Streaming so we don't
 /// build a giant in-memory string for large recordings.
+#[cfg(feature = "native")]
 pub fn write_qc_json<P: AsRef<Path>>(rows: &[QcRow], path: P) -> Result<()> {
     let f = File::create(path).context("creating QC JSON file")?;
     let mut w = BufWriter::new(f);
@@ -519,6 +541,7 @@ pub fn write_qc_json<P: AsRef<Path>>(rows: &[QcRow], path: P) -> Result<()> {
 
 /// Write `cluster_qc.tsv`, `cluster_qc.json`, and `cluster_qc.provenance.json`.
 /// `positions` as for [`collect_qc_rows_with`].
+#[cfg(feature = "native")]
 pub fn export_qc<P: DataProvider>(
     session: &Session<P>,
     out_dir: impl AsRef<Path>,
@@ -578,7 +601,7 @@ pub fn export_qc<P: DataProvider>(
     Ok(rows.len())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 pub(crate) mod tests {
     use super::*;
     use crate::journal::Journal;

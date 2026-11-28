@@ -1,6 +1,7 @@
 {
   pkgs,
-  plinthProject,
+  mkProjectSite,
+  landingWidget,
   root,
 }: let
   inherit ((builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).workspace.package) version;
@@ -108,28 +109,26 @@
     else if compareReleaseVersions (builtins.head versions) version > 0
     then releaseError "Sorrel release links target ${builtins.head versions}, newer than workspace version ${version}."
     else version;
-  website = pkgs.stdenv.mkDerivation {
+  domain = "sorrel.beloda.co";
+  website = mkProjectSite {
     pname = "sorrel-website";
+    inherit domain;
     version = websiteVersion;
-    src = pkgs.lib.fileset.toSource {
-      inherit root;
-      fileset = pkgs.lib.fileset.unions [
-        (root + "/website/plinth-project.toml")
-        (root + "/website/site.css")
-        (root + "/website/platform.js")
-        (root + "/website/fonts")
-        (root + "/assets/showcase")
-        (root + "/assets/icon/sorrel.svg")
+    configPath = root + "/website/plinth-project.toml";
+    staticPaths =
+      map (target: {
+        source = root + "/${target}";
+        inherit target;
+      }) [
+        "website/site.css"
+        "website/platform.js"
+        "website/fonts"
+        "assets/showcase"
+        "assets/icon/sorrel.svg"
       ];
+    widgets = {
+      "sorrel-curation" = landingWidget;
     };
-    nativeBuildInputs = [plinthProject];
-    phases = ["buildPhase" "installPhase"];
-    buildPhase = ''
-      plinth-project build --config $src/website/plinth-project.toml --out public
-    '';
-    installPhase = ''
-      cp -r public $out
-    '';
   };
 
   docs = pkgs.stdenv.mkDerivation {
@@ -150,10 +149,9 @@
 
   site = pkgs.runCommand "sorrel-site" {} ''
     mkdir -p $out
-    cp -r ${website}/* $out/
+    cp -r ${website}/. $out/
     mkdir -p $out/docs
     cp -r ${docs}/* $out/docs/
-    printf '%s\n' sorrel.beloda.co > $out/.domains
   '';
 in {
   inherit website docs site;

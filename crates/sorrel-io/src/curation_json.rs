@@ -1,7 +1,7 @@
 //! Reader for SpikeInterface's manual-curation JSON (`curation.json`).
 //!
-//! [`read_curation_labels`] seeds a session's baseline labels and reads the
-//! label side only. [`read_curation`] is the explicit import behind
+//! With `native-io`, `read_curation_labels` seeds a session's baseline labels
+//! and reads the label side only. `read_curation` is the explicit import behind
 //! `sorrel apply --curation`: labels, `tags` and merges, which the caller
 //! replays through its own journal. The writer lives in `sorrel-data`
 //! because it needs the live session.
@@ -15,6 +15,7 @@
 //! session's own journal.
 
 use crate::kilosort::PhyLabel;
+#[cfg(feature = "native-io")]
 use std::path::Path;
 
 /// The label key sorrel writes and reads. SpikeInterface's examples use the
@@ -30,6 +31,7 @@ pub const QUALITY_KEY: &str = "quality";
 /// units untouched by structure keep their ids, so the dense mapping
 /// resolves them. Ids the history created are skipped (the journal that
 /// made them also replays their labels).
+#[cfg(feature = "native-io")]
 pub fn read_curation_labels(
     path: &Path,
     n_clusters: usize,
@@ -86,6 +88,7 @@ pub struct CurationImport {
 /// it needs the edits in order, which only sorrel's own journal has.
 /// Splits and `removed` units are rejected: the auto pipeline never emits
 /// them and silently dropping them would misrepresent the document.
+#[cfg(feature = "native-io")]
 pub fn read_curation(path: &Path) -> anyhow::Result<CurationImport> {
     use anyhow::{bail, Context};
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -172,7 +175,7 @@ pub fn unit_id_text(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-io"))]
 mod tests {
     use super::*;
 

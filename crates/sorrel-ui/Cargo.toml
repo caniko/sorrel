@@ -9,9 +9,9 @@ description = "egui widgets and views for the Sorrel spike-sorting curation GUI.
 exclude = ["tests/snapshots/"]
 
 [dependencies]
-sorrel-io.workspace = true
-sorrel-data.workspace = true
-sorrel-compute.workspace = true
+sorrel-io = { workspace = true, features = ["native-io"] }
+sorrel-data = { workspace = true, features = ["native"] }
+sorrel-compute = { workspace = true, features = ["parallel"] }
 sorrel-render.workspace = true
 sorrel-gpu.workspace = true
 egui.workspace = true

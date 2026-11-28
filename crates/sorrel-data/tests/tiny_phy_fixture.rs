@@ -5,6 +5,7 @@
 //! committed bytes can be checked:
 //! `SORREL_WRITE_FIXTURE=1 cargo test -p sorrel-data --test tiny_phy_fixture`
 //! rewrites them after an intended change.
+#![cfg(feature = "native")]
 
 use sorrel_io::kilosort::{KilosortOpenParams, KilosortProvider};
 use sorrel_io::{ClusterId, DataProvider};

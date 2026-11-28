@@ -9,39 +9,53 @@ description = "Generic curation session, journal, persistence, and analysis stat
 [dependencies]
 sorrel-io.workspace = true
 sorrel-compute.workspace = true
-sorrel-cache.workspace = true
-rayon.workspace = true
+sorrel-cache = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 anyhow.workspace = true
-thiserror.workspace = true
-blake3.workspace = true
-flate2.workspace = true
+thiserror = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 serde.workspace = true
-rkyv.workspace = true
+rkyv = { workspace = true, optional = true }
 rmp-serde.workspace = true
 serde_json.workspace = true
-askama.workspace = true
-toml.workspace = true
+askama = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 xxhash-rust.workspace = true
 log.workspace = true
 rusqlite = { workspace = true, optional = true }
 
 [features]
-default = ["phy-export"]
+default = ["native", "phy-export"]
+native = [
+  "sorrel-io/native-io",
+  "sorrel-compute/parallel",
+  "dep:askama",
+  "dep:blake3",
+  "dep:flate2",
+  "dep:rayon",
+  "dep:rkyv",
+  "dep:sorrel-cache",
+  "dep:thiserror",
+  "dep:toml",
+]
 # Write a complete phy template-gui directory from any backend (`export_phy`).
-phy-export = []
+phy-export = ["native"]
 # Forwarded to sorrel-io: enables HDF5-backed NWB and legacy MATLAB rez.mat readers.
-hdf5 = ["sorrel-io/hdf5"]
-zarr = ["sorrel-io/zarr"]
+hdf5 = ["native", "sorrel-io/hdf5"]
+zarr = ["native", "sorrel-io/zarr"]
 # Results DB for the double-blind bench (`devdb`); off by default so release builds carry no SQLite.
-dev = ["dep:rusqlite"]
+dev = ["native", "dep:rusqlite"]
 
 [[bench]]
 name = "seed_amplitudes_cache"
 harness = false
+required-features = ["native"]
 
 [[bench]]
 name = "suggest_incremental"
 harness = false
+required-features = ["native"]
 
 [dev-dependencies]
 tempfile.workspace = true

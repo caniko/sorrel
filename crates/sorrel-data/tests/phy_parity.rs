@@ -13,6 +13,7 @@
 //!   - phylib/io/tests/test_traces.py
 //!   - phylib/io/tests/test_array.py
 //!   - phylib/io/tests/test_model.py
+#![cfg(feature = "native")]
 
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{ClusterIndex, CurationCommand, Journal, PhyLabelOp, Session};

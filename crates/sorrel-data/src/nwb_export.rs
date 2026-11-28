@@ -230,6 +230,45 @@ fn counts(map: &BTreeMap<String, u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{synthetic::build_demo_sandbox, CurationCommand, PhyLabelOp};
+
+    #[test]
+    fn collects_units_from_a_memory_session_before_and_after_edits() -> Result<()> {
+        let mut session = Session::in_memory(build_demo_sandbox());
+        session.seed_amplitudes();
+        session.seed_templates();
+        session.seed_template_waveforms();
+        let collect = |s: &Session<_>| collect_units(s, 30_000.0, 0.0, None);
+        let before = collect(&session)?;
+        assert_eq!(before.id, [14, 19, 27, 31]);
+        assert!(matches!(&before.columns[1].data, Values::Text(v) if v == &["unsorted"; 4]));
+        let before_offsets = before.columns[0].index.as_ref().unwrap();
+        let root_digest = session.journal().digest()?;
+        assert!(before.description.contains(&root_digest));
+
+        session.dispatch(CurationCommand::Merge {
+            sources: vec![ClusterId(1)],
+            target: ClusterId(0),
+        })?;
+        session.dispatch(CurationCommand::Relabel {
+            cluster: ClusterId(0),
+            op: PhyLabelOp::SetGood,
+        })?;
+        let after = collect(&session)?;
+        assert_eq!(after.id, [14, 27, 31]);
+        assert!(
+            matches!(&after.columns[1].data, Values::Text(v) if v == &["good", "unsorted", "unsorted"])
+        );
+        assert_eq!(
+            after.columns[0].index.as_deref(),
+            Some(&before_offsets[1..])
+        );
+        assert!(matches!(&after.columns[3].data, Values::Int(v) if v == &[19]));
+        let digest = session.journal().digest()?;
+        assert_ne!(digest, root_digest);
+        assert!(after.description.contains(&digest));
+        Ok(())
+    }
 
     #[test]
     fn nwb_duplicate_spike_count_does_not_round_through_f32() {

@@ -1,5 +1,6 @@
 //! `spike_depths` with Kilosort 4 `spike_positions.npy`: y is the depth, x
 //! rides along, and both land on the right (cluster, local) spike.
+#![cfg(feature = "native")]
 
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{spike_depths, DepthSource, Journal, PhyLabelOp, Session};

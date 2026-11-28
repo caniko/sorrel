@@ -29,7 +29,7 @@
 
     # Static project-site generator for the landing page (built via crane below).
     plinth = {
-      url = "git+https://github.com/caniko/plinth.git?ref=trunk&rev=520efdcdb4dbd09568865bfe586ef7df1e2e1ce2";
+      url = "git+https://github.com/caniko/plinth.git?ref=trunk&rev=b7f83d23b3962de1a398997211438277c9511752";
       flake = false;
     };
   };
@@ -339,6 +339,7 @@
         || pkgs.lib.hasSuffix "crates/sorrel/src/agent_guide.md" path
         # NWB export's embedded metric definitions and cached schemas.
         || pkgs.lib.hasSuffix "crates/sorrel-data/src/nwb_metrics.tsv" path
+        || pkgs.lib.hasSuffix "crates/sorrel-wasm-demo/web/index.js" path
         || pkgs.lib.hasInfix "/crates/sorrel-io/src/nwb_schema/" path;
       src = pkgs.lib.cleanSourceWith {
         src = ./.;
@@ -510,7 +511,11 @@
 
       plinthProjectArgs = {
         pname = "sorrel-plinth-project";
-        src = plinth;
+        src = pkgs.lib.cleanSourceWith {
+          src = pkgs.lib.cleanSource plinth;
+          # A local override can contain a Cargo target symlink that Crane cannot reuse.
+          filter = path: _: path != "${plinth}/target";
+        };
         strictDeps = true;
         cargoExtraArgs = "--locked --package plinth-project --bin plinth-project";
         doCheck = false;
@@ -520,8 +525,14 @@
           cargoArtifacts = craneLib.buildDepsOnly plinthProjectArgs;
         });
 
-      siteOutputs = import ./nix/site.nix {
+      landingWidget = import ./nix/landing-widget.nix {inherit pkgs harbor-rs src;};
+      plinthSites = import "${plinth}/nix/project-site.nix" {
         inherit pkgs plinthProject;
+        inherit (pkgs) lib;
+      };
+      siteOutputs = import ./nix/site.nix {
+        inherit pkgs landingWidget;
+        inherit (plinthSites) mkProjectSite;
         root = ./.;
       };
       inherit (siteOutputs) website docs site;
@@ -531,6 +542,7 @@
         {
           default = sorrel;
           inherit sorrel website docs site;
+          landing-widget = landingWidget;
           sorrel-relay = sorrelRelay;
           cargo-config = cargoConfig.configPath;
           release-smoke = releaseSmoke;

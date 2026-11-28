@@ -10,11 +10,14 @@
 //!
 //! An NWB file or store contributes `/intervals/trials/start_time`,
 //! labelled by the first of `trial_type`, `stimulus`, `condition` that is a
-//! string column. It is read by [`Events::read`] only, never auto-detected.
+//! string column. It is read explicitly, never auto-detected.
 
+#[cfg(feature = "native-io")]
 use crate::npy::read_1d_f64;
 use crate::provider::SampleIndex;
+#[cfg(feature = "native-io")]
 use anyhow::{bail, Context, Result};
+#[cfg(feature = "native-io")]
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,6 +49,7 @@ impl Events {
     }
 
     /// `<root>/events.csv` or `<root>/events.npy`, if either exists.
+    #[cfg(feature = "native-io")]
     pub fn detect(root: &Path) -> Result<Option<Self>> {
         for name in ["events.csv", "events.npy"] {
             let p = root.join(name);
@@ -56,6 +60,7 @@ impl Events {
         Ok(None)
     }
 
+    #[cfg(feature = "native-io")]
     pub fn read(path: &Path) -> Result<Self> {
         let ext = path
             .extension()
@@ -87,6 +92,7 @@ impl Events {
         Ok(ev)
     }
 
+    #[cfg(feature = "native-io")]
     pub(crate) fn sort_by_time(&mut self) {
         let mut order: Vec<usize> = (0..self.len()).collect();
         order.sort_by(|&a, &b| self.times_s[a].total_cmp(&self.times_s[b]));
@@ -94,6 +100,7 @@ impl Events {
         self.label = order.iter().map(|&i| self.label[i]).collect();
     }
 
+    #[cfg(feature = "native-io")]
     fn parse_csv(text: &str) -> Result<Self> {
         let mut lines = text.lines().filter(|l| !l.trim().is_empty());
         let header = lines.next().context("events file is empty")?;
@@ -122,6 +129,7 @@ impl Events {
         Ok(ev)
     }
 
+    #[cfg(feature = "native-io")]
     pub(crate) fn push(&mut self, t: f64, name: &str) {
         let idx = match self.names.iter().position(|x| x == name) {
             Some(i) => i,
@@ -135,7 +143,7 @@ impl Events {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-io"))]
 mod tests {
     use super::*;
 

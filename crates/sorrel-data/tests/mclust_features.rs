@@ -1,4 +1,5 @@
 //! MClust behavior across the real phy reader, journal, metrics, and rules.
+#![cfg(feature = "native")]
 #[path = "support/mclust_phy.rs"]
 mod mclust_phy;
 

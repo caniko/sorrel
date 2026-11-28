@@ -311,7 +311,6 @@ impl MergePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::Journal;
     use sorrel_io::{
         ClusterId, DataProvider, HasAmplitudes, SampleIndex, TraceSamples, TraceSlice,
     };
@@ -361,12 +360,10 @@ mod tests {
         }
     }
 
-    fn make_session(prov: MockProvider) -> (Session<MockProvider>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&dir.path().join("j.sqlite")).unwrap();
-        let mut s = Session::new(prov, journal);
+    fn make_session(prov: MockProvider) -> Session<MockProvider> {
+        let mut s = Session::in_memory(prov);
         s.seed_amplitudes();
-        (s, dir)
+        s
     }
 
     #[test]
@@ -380,7 +377,7 @@ mod tests {
             amps: vec![vec![1.0, 2.0, 3.0], vec![1.0, 1.0], vec![5.0]],
             n_samples: SampleIndex(500),
         };
-        let (s, _d) = make_session(prov);
+        let s = make_session(prov);
         let pre_target = s.spike_times(ClusterId(2)).to_vec();
         let pre_n = s.n_clusters();
         let _ = preview_merge(&s, &[ClusterId(0), ClusterId(1)], ClusterId(2));
@@ -399,7 +396,7 @@ mod tests {
             amps: vec![vec![1.0, 2.0, 3.0], vec![1.0, 1.0], vec![5.0]],
             n_samples: SampleIndex(500),
         };
-        let (s, _d) = make_session(prov);
+        let s = make_session(prov);
         let p = preview_merge(&s, &[ClusterId(0), ClusterId(1)], ClusterId(2));
         // Union has 6 spikes — post.n_spikes should reflect that.
         assert_eq!(p.post.n_spikes, 6);
@@ -424,7 +421,7 @@ mod tests {
             amps: vec![vec![5.0; 10], vec![5.0; 10]],
             n_samples: SampleIndex(10_000),
         };
-        let (s, _d) = make_session(prov);
+        let s = make_session(prov);
         let p = preview_merge(&s, &[ClusterId(1)], ClusterId(0));
         assert!(
             p.contamination_delta() > 0.0,
@@ -443,7 +440,7 @@ mod tests {
             amps: vec![vec![1.0, 2.0], vec![1.0, 1.0]],
             n_samples: SampleIndex(500),
         };
-        let (s, _d) = make_session(prov);
+        let s = make_session(prov);
         let p = preview_merge(&s, &[ClusterId(1)], ClusterId(0));
         assert!(p.post.isolation.is_none());
     }
@@ -464,13 +461,13 @@ mod tests {
             }
         };
         let inside: Vec<u32> = (0..60).step_by(3).collect();
-        let (s, _d) = make_session(make());
+        let s = make_session(make());
         let before = s.spike_times(ClusterId(0)).to_vec();
         let p = preview_split(&s, ClusterId(0), &inside);
         assert_eq!(s.spike_times(ClusterId(0)), &before[..], "borrow-only");
         assert_eq!((p.inside_times.len(), p.outside_times.len()), (20, 40));
 
-        let (mut real, _d2) = make_session(make());
+        let mut real = make_session(make());
         real.dispatch(CurationCommand::Split {
             cluster: ClusterId(0),
             spike_idx: inside,

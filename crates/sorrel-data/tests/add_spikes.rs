@@ -1,5 +1,6 @@
 //! `CurationCommand::AddSpikes`: stable insertion, LIFO undo, journal replay
 //! and the fail-closed gate, on a tiny phy-like provider.
+#![cfg(feature = "native")]
 
 use sorrel_data::command::SpikeBatch;
 use sorrel_data::session::ApplyPhyLabel;

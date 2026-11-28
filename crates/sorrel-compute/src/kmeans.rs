@@ -8,6 +8,7 @@
 //! runs on rayon; the centroid sums stay sequential in f64, so results are
 //! identical whatever the thread count.
 
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 /// Fixed seed for the k-means++ draws.
@@ -55,8 +56,11 @@ pub fn assign(data: &[f32], d: usize, centroids: &[f32]) -> Vec<u32> {
     if d == 0 || centroids.is_empty() {
         return Vec::new();
     }
-    data.par_chunks_exact(d)
-        .map(|row| nearest(row, centroids, d).0 as u32)
+    #[cfg(feature = "parallel")]
+    let rows = data.par_chunks_exact(d);
+    #[cfg(not(feature = "parallel"))]
+    let rows = data.chunks_exact(d);
+    rows.map(|row| nearest(row, centroids, d).0 as u32)
         .collect()
 }
 
@@ -78,10 +82,11 @@ pub fn kmeans(data: &[f32], d: usize, k: usize, max_iter: usize) -> KMeans {
     // k-means++: each next centre is drawn with probability ∝ squared
     // distance to the nearest centre chosen so far.
     let mut centroids: Vec<f32> = row(next_u64(&mut rng) as usize % n).to_vec();
-    let mut near: Vec<f64> = (0..n)
-        .into_par_iter()
-        .map(|i| dist2(row(i), &centroids) as f64)
-        .collect();
+    #[cfg(feature = "parallel")]
+    let indices = (0..n).into_par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let indices = 0..n;
+    let mut near: Vec<f64> = indices.map(|i| dist2(row(i), &centroids) as f64).collect();
     while centroids.len() < k * d {
         let total: f64 = near.iter().sum();
         let pick = if total > 0.0 {
@@ -96,7 +101,11 @@ pub fn kmeans(data: &[f32], d: usize, k: usize, max_iter: usize) -> KMeans {
             next_u64(&mut rng) as usize % n // all rows identical
         };
         let c = row(pick).to_vec();
-        near.par_iter_mut()
+        #[cfg(feature = "parallel")]
+        let distances = near.par_iter_mut();
+        #[cfg(not(feature = "parallel"))]
+        let distances = near.iter_mut();
+        distances
             .enumerate()
             .for_each(|(i, w)| *w = w.min(dist2(row(i), &c) as f64));
         centroids.extend(c);
@@ -215,6 +224,7 @@ mod tests {
         assert_eq!(kmeans(&data, 2, 3, 50).labels, km.labels);
     }
 
+    #[cfg(feature = "parallel")]
     #[test]
     fn parallel_runs_are_identical_on_large_inputs() {
         // 20k rows, so rayon actually splits the work.
