@@ -1,26 +1,48 @@
+#[cfg(feature = "native")]
 use crate::cache::amplitudes::{
     CachedAmplitudes, ALGO_VERSION as AMPLITUDES_ALGO_VERSION, KIND as AMPLITUDES_KIND,
 };
+#[cfg(feature = "native")]
 use crate::cache::{isolation, pc_subspace};
 use crate::cluster_index::{AddRecord, ClusterIndex, MergeRecord, SplitRecord};
 use crate::command::{Actor, CurationCommand, Method, PhyLabelOp, UnitOrigin};
+#[cfg(feature = "native")]
 use crate::feature_subspace::{DEFAULT_CHANNEL_IDX, DEFAULT_D, DEFAULT_MAX_BACKGROUND};
-use crate::journal::{record_hash, Journal, Record};
+use crate::journal::{baseline_hash, record_hash, Journal, Record};
+#[cfg(feature = "native")]
 use crate::quality_ext::DEFAULT_K_NN;
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 use anyhow::ensure;
 use anyhow::{bail, Result};
+#[cfg(feature = "native")]
 use sorrel_cache::{CacheKey, CacheStore, Fingerprint};
 use sorrel_compute::RefractoryParams;
 use sorrel_io::{
     ClusterId, DataProvider, HasAmplitudes, HasPcFeatures, HasSpikeTemplates, HasTemplateWaveforms,
     SampleIndex, SessionSpan,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "native")]
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
+#[cfg(feature = "native")]
 const MAX_CACHE_INVALIDATIONS: usize = 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Tags the session sets on an Auto unit that absorbed a merge / lost spikes
 /// to a split. A split child does not inherit them.
@@ -132,6 +154,7 @@ struct IdCheck {
     sizes: HashMap<ClusterId, usize>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone, Debug)]
 struct CacheClusterIdentity {
     cluster: ClusterId,
@@ -139,6 +162,7 @@ struct CacheClusterIdentity {
     cluster_spike_fingerprint: [u8; 32],
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone, Debug)]
 struct CacheInvalidation {
     prev_head: u64,
@@ -193,6 +217,7 @@ pub struct Session<P: DataProvider> {
     /// Artifacts hash of the files on disk at open (phy directories), used
     /// by replay to find which seal they are; `None` = clean at open.
     top_artifacts: Option<u64>,
+    #[cfg(feature = "native")]
     cache_invalidations: VecDeque<CacheInvalidation>,
     /// Observer called once per journaled record, right after the append is
     /// durable and before the in-memory state moves. Used to stream records
@@ -204,11 +229,20 @@ pub struct Session<P: DataProvider> {
     /// reproducible. `None` (the variable unset or not a number) = real time.
     fixed_clock_ms: Option<u64>,
     /// Test seam: make every forward apply fail.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native"))]
     fail_apply: bool,
 }
 
 impl<P: DataProvider> Session<P> {
+    /// Start an empty curation history for this provider, without opening files.
+    pub fn in_memory(provider: P) -> Self {
+        let journal = Journal::in_memory(
+            baseline_hash(&provider.identity_bytes()),
+            provider.n_clusters(),
+        );
+        Self::new(provider, journal)
+    }
+
     pub fn new(provider: P, journal: Journal) -> Self {
         let labels = provider.initial_labels();
         let tags = provider.initial_tags();
@@ -249,12 +283,16 @@ impl<P: DataProvider> Session<P> {
             seals: Vec::new(),
             saved: None,
             top_artifacts: None,
+            #[cfg(feature = "native")]
             cache_invalidations: VecDeque::new(),
             record_sink: None,
+            #[cfg(not(target_arch = "wasm32"))]
             fixed_clock_ms: std::env::var("SORREL_FIXED_CLOCK_MS")
                 .ok()
                 .and_then(|v| v.parse().ok()),
-            #[cfg(test)]
+            #[cfg(target_arch = "wasm32")]
+            fixed_clock_ms: None,
+            #[cfg(all(test, feature = "native"))]
             fail_apply: false,
         }
     }
@@ -267,16 +305,26 @@ impl<P: DataProvider> Session<P> {
 
     /// Pull per-spike amplitudes from the provider into the cluster index.
     /// Backends opt in via [`HasAmplitudes`].
+    #[cfg(not(feature = "native"))]
     pub fn seed_amplitudes(&mut self)
     where
         P: HasAmplitudes,
     {
-        let key = self.amplitudes_cache_key();
-        let Some(dataset_dir) = self.journal.path().parent() else {
+        self.cluster_index.seed_amplitudes(&self.provider);
+    }
+
+    /// Pull per-spike amplitudes into the cluster index, using a disk cache if available.
+    #[cfg(feature = "native")]
+    pub fn seed_amplitudes(&mut self)
+    where
+        P: HasAmplitudes,
+    {
+        let Some(dataset_dir) = self.cache_dataset_dir() else {
             self.cluster_index.seed_amplitudes(&self.provider);
             return;
         };
 
+        let key = self.amplitudes_cache_key();
         match CacheStore::open(dataset_dir) {
             Ok(store) => {
                 match store.get::<CachedAmplitudes>(&key) {
@@ -337,6 +385,7 @@ impl<P: DataProvider> Session<P> {
 
     /// The buckets are the provider's (the root's), which no edit changes,
     /// so the key is the root and edits never evict it.
+    #[cfg(feature = "native")]
     fn amplitudes_cache_key(&self) -> CacheKey {
         let fingerprint = Fingerprint::builder()
             .add_provider_identity(&self.provider.identity_bytes())
@@ -346,8 +395,9 @@ impl<P: DataProvider> Session<P> {
         CacheKey::new(AMPLITUDES_KIND, AMPLITUDES_ALGO_VERSION, fingerprint)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn cache_dataset_dir(&self) -> Option<&Path> {
-        self.journal.path().parent()
+        self.journal.disk_path().and_then(Path::parent)
     }
 
     /// Identity of the replay-visible curation state: the chain hash of the
@@ -384,7 +434,7 @@ impl<P: DataProvider> Session<P> {
         node.map_or(self.journal.baseline(), |n| self.nodes[n as usize].key)
     }
 
-    /// Where the curation journal lives on disk.
+    /// Where the curation journal lives on disk, or an empty path for memory.
     pub fn journal_path(&self) -> &Path {
         self.journal.path()
     }
@@ -408,6 +458,11 @@ impl<P: DataProvider> Session<P> {
     pub fn node(&self, node: u64) -> Option<(Option<u64>, &Actor, u64, &CurationCommand)> {
         let n = self.nodes.get(node as usize)?;
         Some((n.parent, &n.actor, n.ts_ms, &n.cmd))
+    }
+
+    /// Chain hash of `node`, matching [`Self::version`] while `node` is the head.
+    pub fn node_key(&self, node: u64) -> Option<u64> {
+        self.nodes.get(node as usize).map(|n| n.key)
     }
 
     /// Journal a save of the head whose files hash to `artifacts` (see
@@ -453,6 +508,7 @@ impl<P: DataProvider> Session<P> {
     /// Evict cache entries known to have been derived from pre-edit journal
     /// heads. This is intentionally called at save/quit boundaries, not after
     /// each command, so a running session keeps its warm in-memory state.
+    #[cfg(feature = "native")]
     pub fn invalidate_caches(
         &self,
         store: &CacheStore,
@@ -485,6 +541,7 @@ impl<P: DataProvider> Session<P> {
 
     /// Open the dataset-local cache and apply pending invalidations. Missing
     /// cache directories are not errors: the cache is derivable.
+    #[cfg(feature = "native")]
     pub fn invalidate_dataset_caches(&self) -> std::result::Result<(), sorrel_cache::CacheError> {
         let Some(dataset_dir) = self.cache_dataset_dir() else {
             return Ok(());
@@ -611,6 +668,7 @@ impl<P: DataProvider> Session<P> {
         reference: ClusterId,
         exclude: &[ClusterId],
     ) -> Vec<(ClusterId, f32)> {
+        #[cfg(feature = "native")]
         use rayon::prelude::*;
         let templates_of = |c: ClusterId| {
             let mut t = self.spike_templates(c).to_vec();
@@ -647,8 +705,11 @@ impl<P: DataProvider> Session<P> {
                 .filter_map(|(a, b)| pair(a, b))
                 .reduce(f32::max)
         };
-        let mut out: Vec<(ClusterId, f32)> = (0..self.n_clusters())
-            .into_par_iter()
+        #[cfg(feature = "native")]
+        let clusters = (0..self.n_clusters()).into_par_iter();
+        #[cfg(not(feature = "native"))]
+        let clusters = 0..self.n_clusters();
+        let mut out: Vec<(ClusterId, f32)> = clusters
             .map(ClusterId)
             .filter(|&c| c != reference && !exclude.contains(&c) && !self.spike_times(c).is_empty())
             .filter_map(|c| score(c).filter(|v| v.is_finite()).map(|v| (c, v)))
@@ -1376,18 +1437,26 @@ impl<P: DataProvider> Session<P> {
         if target == self.head {
             return Ok(());
         }
-        let prev = self.version();
-        let n_before = self.cluster_index.n_spikes() as u64;
-        let affected = (0..self.n_clusters())
-            .map(|c| self.cache_identity(ClusterId(c)))
-            .collect();
+        #[cfg(feature = "native")]
+        let cache_state = self.cache_dataset_dir().map(|_| {
+            (
+                self.version(),
+                self.cluster_index.n_spikes() as u64,
+                (0..self.n_clusters())
+                    .map(|c| self.cache_identity(ClusterId(c)))
+                    .collect(),
+            )
+        });
         self.journal.append(&Record::Head { node: target })?;
         if let (Some(sink), Some(cmd)) = (&mut self.record_sink, forwarded) {
             sink(cmd);
         }
         let moved = self.move_to(target);
         let moved = moved.map_err(|e| self.fix_journal_head(e));
-        self.record_cache_invalidation(prev, self.version(), n_before, affected);
+        #[cfg(feature = "native")]
+        if let Some((prev, n_before, affected)) = cache_state {
+            self.record_cache_invalidation(prev, self.version(), n_before, affected);
+        }
         moved
     }
 
@@ -1436,19 +1505,20 @@ impl<P: DataProvider> Session<P> {
         }
         // Fail closed before anything reaches the journal.
         self.check_gate(&cmd)?;
-        let prev = self.version();
-        let affected = self.cache_identities_for_command(&cmd);
-        let n_before = self.cluster_index.n_spikes() as u64;
+        #[cfg(feature = "native")]
+        let cache_state = self.cache_dataset_dir().map(|_| {
+            (
+                self.version(),
+                self.cluster_index.n_spikes() as u64,
+                self.cache_identities_for_command(&cmd),
+            )
+        });
         let id = self.nodes.len() as u64;
         let rec = Record::Node {
             id,
             parent: self.head,
             actor,
-            ts_ms: self.fixed_clock_ms.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64)
-            }),
+            ts_ms: self.fixed_clock_ms.unwrap_or_else(now_ms),
             cmd,
         };
         self.journal.append(&rec)?;
@@ -1470,7 +1540,10 @@ impl<P: DataProvider> Session<P> {
             }
         }
         self.head = Some(id);
-        self.record_cache_invalidation(prev, self.version(), n_before, affected);
+        #[cfg(feature = "native")]
+        if let Some((prev, n_before, affected)) = cache_state {
+            self.record_cache_invalidation(prev, self.version(), n_before, affected);
+        }
         Ok(())
     }
 
@@ -1482,7 +1555,7 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "native"))]
         ensure!(!self.fail_apply, "injected apply failure");
         match cmd {
             CurationCommand::AddSpikes(batch) => {
@@ -1840,6 +1913,7 @@ impl<P: DataProvider> Session<P> {
         }
     }
 
+    #[cfg(feature = "native")]
     fn record_cache_invalidation(
         &mut self,
         prev_head: u64,
@@ -1861,6 +1935,7 @@ impl<P: DataProvider> Session<P> {
         });
     }
 
+    #[cfg(feature = "native")]
     fn cache_identities_for_command(&self, cmd: &CurationCommand) -> Vec<CacheClusterIdentity> {
         let clusters = match cmd {
             c if touches_all(c) => (0..self.n_clusters()).map(ClusterId).collect(),
@@ -1873,6 +1948,7 @@ impl<P: DataProvider> Session<P> {
             .collect()
     }
 
+    #[cfg(feature = "native")]
     fn cache_identity(&self, cluster: ClusterId) -> CacheClusterIdentity {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"sorrel-pc-subspace-cluster-spikes-v1");
@@ -1891,6 +1967,7 @@ impl<P: DataProvider> Session<P> {
 }
 
 /// Review-queue ordering (see [`crate::proposers::attention_with`]).
+#[cfg(feature = "native")]
 impl<P: DataProvider> Session<P> {
     /// `(score, reasons)` of how much `cluster` needs a human. Ranks every
     /// merge/split to find this cluster's share, so use
@@ -1929,6 +2006,7 @@ impl<P: DataProvider> Session<P> {
 }
 
 /// Commands whose cache effect is not confined to named clusters.
+#[cfg(feature = "native")]
 fn touches_all(cmd: &CurationCommand) -> bool {
     match cmd {
         CurationCommand::Undo | CurationCommand::Redo | CurationCommand::AddSpikes(_) => true,
@@ -1937,6 +2015,7 @@ fn touches_all(cmd: &CurationCommand) -> bool {
     }
 }
 
+#[cfg(feature = "native")]
 fn affected_clusters(cmd: &CurationCommand) -> Vec<ClusterId> {
     let mut out = Vec::new();
     collect_affected_clusters(cmd, &mut out);
@@ -1945,6 +2024,7 @@ fn affected_clusters(cmd: &CurationCommand) -> Vec<ClusterId> {
     out
 }
 
+#[cfg(feature = "native")]
 fn collect_affected_clusters(cmd: &CurationCommand, out: &mut Vec<ClusterId>) {
     match cmd {
         CurationCommand::Relabel { cluster, .. } | CurationCommand::Note { cluster, .. } => {
@@ -1973,6 +2053,7 @@ fn collect_affected_clusters(cmd: &CurationCommand, out: &mut Vec<ClusterId>) {
 /// borrow `&Session` across worker threads, so this needs to stay true.
 /// Regressions (e.g. adding a non-Send field to Session) will surface as
 /// a compile error here instead of a runtime failure in the UI.
+#[cfg(feature = "native")]
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Session<sorrel_io::KilosortProvider>>();
@@ -1983,6 +2064,7 @@ pub trait ApplyPhyLabel: DataProvider {
     fn label_from_op(op: PhyLabelOp) -> Self::Label;
 }
 
+#[cfg(feature = "native")]
 impl ApplyPhyLabel for sorrel_io::KilosortProvider {
     #[inline]
     fn label_from_op(op: PhyLabelOp) -> Self::Label {
@@ -1996,6 +2078,7 @@ impl ApplyPhyLabel for sorrel_io::KilosortProvider {
     }
 }
 
+#[cfg(feature = "native")]
 impl ApplyPhyLabel for sorrel_io::SortingAnalyzerProvider {
     #[inline]
     fn label_from_op(op: PhyLabelOp) -> Self::Label {
@@ -2037,7 +2120,7 @@ impl ApplyPhyLabel for sorrel_io::Ks4RezProvider {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples, TraceSlice};
@@ -3037,7 +3120,7 @@ mod tests {
 
         // Same failure with a journal that rejects the fixup append.
         s.fail_apply = true;
-        s.journal.fail_after = Some(1);
+        s.journal.inject_write_failure(1);
         let err = s.dispatch(relabel(1, PhyLabelOp::SetNoise)).unwrap_err();
         assert!(format!("{err:#}").contains("journal head could not be corrected"));
         s.fail_apply = false;

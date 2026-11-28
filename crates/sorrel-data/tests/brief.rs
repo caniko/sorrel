@@ -1,4 +1,5 @@
 //! `brief` on the committed tiny phy fixture: size bound for L0+L1.
+#![cfg(feature = "native")]
 
 use sorrel_data::{
     collect_qc_rows_with, open_phy, rank_merge_candidates, rank_split_candidates, render_brief,

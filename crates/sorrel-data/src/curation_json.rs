@@ -44,12 +44,16 @@
 //! models ignore unknown fields.
 
 use crate::command::{describe_command, CurationCommand, Method, UnitOrigin};
-use crate::session::{Session, TAG_SPLIT, TAG_TUNED};
+use crate::session::Session;
+#[cfg(feature = "native")]
+use crate::session::{TAG_SPLIT, TAG_TUNED};
+#[cfg(feature = "native")]
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sorrel_io::curation_json::{QUALITY_KEY, TAGS_KEY};
 use sorrel_io::{ClusterId, DataProvider};
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "native")]
 use std::path::Path;
 
 /// Exclusive label holding each unit's origin (`Auto[ks4]`, `Sorrel[Manual]`).
@@ -60,6 +64,7 @@ const ORIGIN_KEY: &str = "origin";
 const UNREPRESENTABLE_KEY: &str = "sorrel_unrepresentable";
 
 /// Write `curation.json` describing `session` to `path` (atomically).
+#[cfg(feature = "native")]
 pub fn write_curation_json<P, F>(session: &Session<P>, path: &Path, label_str: F) -> Result<()>
 where
     P: DataProvider,
@@ -520,6 +525,7 @@ where
 /// `current` maps a cluster to its present label string (`"good"`, ...).
 /// Unknown unit ids, invalid tags and units in two merge groups are errors:
 /// a partially applied import would be worse than none.
+#[cfg(feature = "native")]
 pub fn import_commands<P: DataProvider>(
     session: &Session<P>,
     doc: &sorrel_io::CurationImport,
@@ -607,7 +613,7 @@ pub fn import_commands<P: DataProvider>(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use crate::command::PhyLabelOp;

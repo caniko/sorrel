@@ -1,5 +1,6 @@
 //! End-to-end test for the Kilosort backend: writes a minimal phy2 fixture
 //! to a tempdir and exercises `DataProvider` through `KilosortProvider`.
+#![cfg(feature = "native-io")]
 
 use sorrel_io::kilosort::{KilosortOpenParams, KilosortProvider, PhyLabel};
 use sorrel_io::{

@@ -7,7 +7,7 @@ repository.workspace = true
 description = "wgpu compute pipelines for Sorrel's hot-path signal processing kernels."
 
 [dependencies]
-sorrel-compute.workspace = true
+sorrel-compute = { workspace = true, features = ["parallel"] }
 bytemuck.workspace = true
 wgpu.workspace = true
 pollster.workspace = true

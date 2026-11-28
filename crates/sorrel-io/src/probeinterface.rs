@@ -24,6 +24,7 @@
 
 use crate::provider::ChannelId;
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(feature = "native-io")]
 use std::path::Path;
 
 /// Parsed probe geometry, in the shape [`HasGeometry`](crate::extras::HasGeometry)
@@ -37,6 +38,7 @@ pub struct ProbeGeometry {
 }
 
 impl ProbeGeometry {
+    #[cfg(feature = "native-io")]
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let text =

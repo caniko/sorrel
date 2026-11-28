@@ -168,7 +168,7 @@ pub fn measure<P: DataProvider>(session: &Session<P>, c: ClusterId) -> Result<Ra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CurationCommand, Journal, Method};
+    use crate::{CurationCommand, Method};
     use sorrel_io::{TraceSamples, TraceSlice};
 
     struct Raw {
@@ -250,8 +250,7 @@ mod tests {
 
     #[test]
     fn waveform_follows_membership_after_split_not_the_parent_template() {
-        let t = tempfile::tempdir().unwrap();
-        let mut s = Session::new(raw(), Journal::open(&t.path().join("journal")).unwrap());
+        let mut s = Session::in_memory(raw());
         s.dispatch(CurationCommand::Split {
             cluster: ClusterId(0),
             spike_idx: (1..20).step_by(2).collect(),
@@ -273,12 +272,11 @@ mod tests {
 
     #[test]
     fn failed_in_bounds_waveform_read_is_not_skipped() {
-        let t = tempfile::tempdir().unwrap();
         let mut p = raw();
         p.failed_start = Some(SampleIndex(480)); // Plenty of other valid windows.
         p.times.insert(0, SampleIndex(0)); // Outside the recording, not a read failure.
         p.times.push(p.n_samples());
-        let s = Session::new(p, Journal::open(&t.path().join("journal")).unwrap());
+        let s = Session::in_memory(p);
         assert_eq!(
             measure(&s, ClusterId(0)).err().as_deref(),
             Some("remote range read failed")
@@ -298,10 +296,9 @@ mod tests {
 
     #[test]
     fn unavailable_raw_never_silently_becomes_template_evidence() {
-        let t = tempfile::tempdir().unwrap();
         let mut p = raw();
         p.missing = true;
-        let s = Session::new(p, Journal::open(&t.path().join("journal")).unwrap());
+        let s = Session::in_memory(p);
         assert!(measure(&s, ClusterId(0))
             .err()
             .unwrap()

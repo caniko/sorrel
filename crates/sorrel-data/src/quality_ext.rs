@@ -3,6 +3,7 @@
 //! Lives here (not in `sorrel-compute`) because pulling the per-spike PC
 //! subspace requires the live `Session` state.
 
+#[cfg(feature = "native")]
 use crate::cache::{
     isolation::{self, archived_to_metrics, CachedIsolationMetrics, KIND as ISOLATION_KIND},
     pc_subspace,
@@ -11,6 +12,7 @@ use crate::feature_subspace::{
     collect_pc_subspace, DEFAULT_CHANNEL_IDX, DEFAULT_D, DEFAULT_MAX_BACKGROUND,
 };
 use crate::session::Session;
+#[cfg(feature = "native")]
 use sorrel_cache::{CacheKey, CacheStore};
 use sorrel_compute::{isolation_metrics, quality_breakdown, IsolationMetrics, QualityBreakdown};
 use sorrel_io::{ClusterId, DataProvider};
@@ -52,19 +54,21 @@ pub fn compute_isolation<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
 ) -> Option<IsolationMetrics> {
-    let cache_key = isolation_cache_key(
-        session,
-        cluster,
-        DEFAULT_D,
-        DEFAULT_CHANNEL_IDX,
-        DEFAULT_MAX_BACKGROUND,
-        DEFAULT_K_NN,
-    );
-    if let (Some(dataset_dir), Some(cache_key)) = (session.cache_dataset_dir(), cache_key.as_ref())
-    {
+    #[cfg(feature = "native")]
+    if let Some((dataset_dir, cache_key)) = session.cache_dataset_dir().and_then(|dir| {
+        isolation_cache_key(
+            session,
+            cluster,
+            DEFAULT_D,
+            DEFAULT_CHANNEL_IDX,
+            DEFAULT_MAX_BACKGROUND,
+            DEFAULT_K_NN,
+        )
+        .map(|key| (dir, key))
+    }) {
         match CacheStore::open(dataset_dir) {
             Ok(store) => {
-                match store.get::<CachedIsolationMetrics>(cache_key) {
+                match store.get::<CachedIsolationMetrics>(&cache_key) {
                     Ok(Some(cached)) => {
                         if let Some(metrics) = archived_to_metrics(&cached) {
                             log::debug!(
@@ -98,7 +102,7 @@ pub fn compute_isolation<P: DataProvider>(
 
                 let metrics = compute_isolation_uncached(session, cluster)?;
                 let value = CachedIsolationMetrics::from_metrics(metrics);
-                if let Err(err) = store.put(cache_key, &value) {
+                if let Err(err) = store.put(&cache_key, &value) {
                     log::debug!(
                         "failed to write cache {}/{}: {err}",
                         ISOLATION_KIND,
@@ -135,6 +139,7 @@ fn compute_isolation_uncached<P: DataProvider>(
     Some(m)
 }
 
+#[cfg(feature = "native")]
 fn isolation_cache_key<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
@@ -163,6 +168,7 @@ fn isolation_cache_key<P: DataProvider>(
     Some(isolation::key(&subspace_key, k_nn))
 }
 
+#[cfg(feature = "native")]
 fn cluster_spike_fingerprint<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,

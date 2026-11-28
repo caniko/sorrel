@@ -370,7 +370,7 @@
           "nixpkgs"
         ],
         "rust-overlay": "rust-overlay_3",
-        "treefmt-nix": "treefmt-nix_5"
+        "treefmt-nix": "treefmt-nix_3"
       },
       "locked": {
         "lastModified": 1795247143,
@@ -671,17 +671,17 @@
     "plinth": {
       "flake": false,
       "locked": {
-        "lastModified": 1795662360,
-        "narHash": "sha256-nE9h7XqnWETXZMTX3YEHVLzPVRC0/AE05ZmdZLB8oxU=",
+        "lastModified": 1795893019,
+        "narHash": "sha256-+OknWhAmJJVapqNf5++l6KYvYvtGYnVi+1PhdHkrlZE=",
         "ref": "trunk",
-        "rev": "520efdcdb4dbd09568865bfe586ef7df1e2e1ce2",
-        "revCount": 506,
+        "rev": "b7f83d23b3962de1a398997211438277c9511752",
+        "revCount": 508,
         "type": "git",
         "url": "https://github.com/caniko/plinth.git"
       },
       "original": {
         "ref": "trunk",
-        "rev": "520efdcdb4dbd09568865bfe586ef7df1e2e1ce2",
+        "rev": "b7f83d23b3962de1a398997211438277c9511752",
         "type": "git",
         "url": "https://github.com/caniko/plinth.git"
       }
@@ -757,7 +757,7 @@
           "rust-overlay"
         ],
         "spikeinterface": "spikeinterface",
-        "treefmt-nix": "treefmt-nix_3"
+        "treefmt-nix": "treefmt-nix_5"
       }
     },
     "rust-overlay": {
@@ -968,6 +968,9 @@
     "treefmt-nix_3": {
       "inputs": {
         "nixpkgs": [
+          "spikeinterface",
+          "harbor-py",
+          "harbor-meta",
           "nixpkgs"
         ]
       },
@@ -1010,9 +1013,6 @@
     "treefmt-nix_5": {
       "inputs": {
         "nixpkgs": [
-          "spikeinterface",
-          "harbor-py",
-          "harbor-meta",
           "nixpkgs"
         ]
       },

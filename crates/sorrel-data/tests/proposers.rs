@@ -7,6 +7,7 @@
 //! parent is heavily contaminated and each unit is clean), clusters 1 and 2
 //! = one neuron split in two (perfect refractory dip, similar templates),
 //! cluster 3 = one clean unit, template-wise unrelated.
+#![cfg(feature = "native")]
 
 use sorrel_data::{
     journal::Journal, rank_merge_candidates, rank_split_candidates, Session, SuggestConfig,

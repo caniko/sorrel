@@ -1,5 +1,6 @@
 //! The double-blind bench pair: `write_blind_input` / `provenance` / `diff_dirs`
 //! on a session with a known set of human edits.
+#![cfg(feature = "native")]
 
 use sorrel_data::command::Method;
 use sorrel_data::diff::{diff_dirs, SpikeDiffOpts};

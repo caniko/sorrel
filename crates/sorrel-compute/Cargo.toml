@@ -8,5 +8,9 @@ description = "Generic CPU kernels for Sorrel spike-sorting analysis."
 
 [dependencies]
 sorrel-io.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]

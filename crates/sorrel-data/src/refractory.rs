@@ -1,4 +1,6 @@
-use sorrel_compute::{sliding_refractory_argmin, RefractoryParams};
+#[cfg(feature = "native")]
+use sorrel_compute::sliding_refractory_argmin;
+use sorrel_compute::RefractoryParams;
 use sorrel_io::{SampleIndex, SessionSpan};
 
 /// Versioned model features (including QC, evaluations and proposer inputs)
@@ -7,20 +9,24 @@ use sorrel_io::{SampleIndex, SessionSpan};
 #[derive(Clone, Copy)]
 pub(crate) enum RefractoryWindows<'a> {
     Session(&'a RefractoryParams),
+    #[cfg(feature = "native")]
     Learn,
 }
 
 impl RefractoryWindows<'_> {
+    #[cfg(feature = "native")]
     pub(crate) const LEARN_FIXED_MS: f32 = 1.5;
 
     pub(crate) fn fixed_samples(self, sr: f32) -> u64 {
         match self {
             Self::Session(params) => params.fixed_samples(sr),
+            #[cfg(feature = "native")]
             Self::Learn => (sr * (Self::LEARN_FIXED_MS / 1000.0)).round() as u64,
         }
     }
 
     /// Refractory half-width of the 1 ms-bin CCG dip score.
+    #[cfg(feature = "native")]
     pub(crate) fn ccg_dip_bins(self) -> usize {
         match self {
             Self::Session(params) => ccg_refractory_bins(params.fixed_ms, 1.0),
@@ -32,6 +38,7 @@ impl RefractoryWindows<'_> {
 /// CCG bins covering a refractory half-width of `fixed_ms`, shared by merge
 /// ranking and eval/probe so x.5 ratios round alike: the epsilon absorbs f32
 /// roundoff in a bin width such as `2 * 0.05 s / 100`.
+#[cfg(any(feature = "native", test))]
 pub(crate) fn ccg_refractory_bins(fixed_ms: f32, bin_ms: f64) -> usize {
     ((f64::from(fixed_ms) / bin_ms.max(1e-9) + 1e-6).round() as usize).max(1)
 }
@@ -50,6 +57,7 @@ impl RefractoryWindows<'_> {
     pub(crate) fn sweep(self, times: &[SampleIndex], span: &SessionSpan, sr: f32) -> (f32, u64) {
         match self {
             Self::Session(params) => params.sweep(times, span, sr),
+            #[cfg(feature = "native")]
             Self::Learn => sliding_refractory_argmin(
                 times,
                 (sr * 0.0005) as u64,

@@ -6319,6 +6319,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorrel-wasm-demo"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sorrel-compute",
+ "sorrel-data",
+ "sorrel-io",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

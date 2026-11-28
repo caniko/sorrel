@@ -7,10 +7,12 @@
 //! in `sorrel-data` lets `sorrel-compute` stay metrics-only and
 //! Session-agnostic.
 
+#[cfg(feature = "native")]
 use crate::cache::pc_subspace::{
     self, CachedPcSubspace, ALGO_VERSION as PC_SUBSPACE_ALGO_VERSION, KIND as PC_SUBSPACE_KIND,
 };
 use crate::session::Session;
+#[cfg(feature = "native")]
 use sorrel_cache::CacheStore;
 use sorrel_io::{ClusterId, DataProvider};
 
@@ -152,8 +154,10 @@ pub fn collect_pc_subspace<P: DataProvider>(
     if spike_clusters.is_empty() {
         return None;
     }
+    #[cfg(feature = "native")]
     let (cluster_spike_count, cluster_spike_fingerprint) =
         cluster_spike_fingerprint(session, cluster);
+    #[cfg(feature = "native")]
     let cache_key = pc_subspace::key(pc_subspace::KeyParts {
         session_identity: &session.provider.identity_bytes(),
         n_spikes_total: session.spike_clusters_global().len() as u64,
@@ -164,6 +168,7 @@ pub fn collect_pc_subspace<P: DataProvider>(
         channel_idx,
         max_background,
     });
+    #[cfg(feature = "native")]
     if let Some(dataset_dir) = session.cache_dataset_dir() {
         if let Ok(store) = CacheStore::open(dataset_dir) {
             match store.get::<CachedPcSubspace>(&cache_key) {
@@ -273,6 +278,7 @@ pub fn collect_pc_subspace<P: DataProvider>(
         is_in_cluster: is_in,
         d: d_pcs,
     };
+    #[cfg(feature = "native")]
     if let Some(dataset_dir) = session.cache_dataset_dir() {
         match CacheStore::open(dataset_dir) {
             Ok(store) => {
@@ -302,6 +308,7 @@ pub fn collect_pc_subspace<P: DataProvider>(
     Some(subspace)
 }
 
+#[cfg(feature = "native")]
 fn cluster_spike_fingerprint<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
@@ -318,7 +325,7 @@ fn cluster_spike_fingerprint<P: DataProvider>(
     (count, *hasher.finalize().as_bytes())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 pub(crate) mod tests {
     use super::*;
     use crate::{journal::Journal, qc_export::tests::MockProvider};

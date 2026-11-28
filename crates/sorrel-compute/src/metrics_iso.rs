@@ -374,40 +374,47 @@ pub fn nn_isolation_metric(features: &[f32], is_in_cluster: &[bool], d: usize, k
     if queries.is_empty() {
         return f32::NAN;
     }
+    #[cfg(feature = "parallel")]
     use rayon::prelude::*;
-    let (own, total) = queries
-        .par_iter()
-        .map(|&i| {
-            let xi = &features[i * d..(i + 1) * d];
-            let mut topk: Vec<(f32, bool)> = Vec::with_capacity(k_eff + 1);
-            for &j in &pool {
-                if j == i {
-                    continue;
-                }
-                let xj = &features[j * d..(j + 1) * d];
-                let mut d2 = 0.0_f32;
-                for r in 0..d {
-                    let diff = xi[r] - xj[r];
-                    d2 += diff * diff;
-                }
-                if topk.len() < k_eff {
-                    topk.push((d2, is_in_cluster[j]));
-                    topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                } else if d2 < topk[k_eff - 1].0 {
-                    topk[k_eff - 1] = (d2, is_in_cluster[j]);
-                    topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                }
+    #[cfg(feature = "parallel")]
+    let queries_iter = queries.par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let queries_iter = queries.iter();
+    let votes = queries_iter.map(|&i| {
+        let xi = &features[i * d..(i + 1) * d];
+        let mut topk: Vec<(f32, bool)> = Vec::with_capacity(k_eff + 1);
+        for &j in &pool {
+            if j == i {
+                continue;
             }
-            let mut own = 0u32;
-            let total = topk.len() as u32;
-            for &(_, is_in_other) in &topk {
-                if is_in_other {
-                    own += 1;
-                }
+            let xj = &features[j * d..(j + 1) * d];
+            let mut d2 = 0.0_f32;
+            for r in 0..d {
+                let diff = xi[r] - xj[r];
+                d2 += diff * diff;
             }
-            (own, total)
-        })
-        .reduce(|| (0u32, 0u32), |(o1, t1), (o2, t2)| (o1 + o2, t1 + t2));
+            if topk.len() < k_eff {
+                topk.push((d2, is_in_cluster[j]));
+                topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            } else if d2 < topk[k_eff - 1].0 {
+                topk[k_eff - 1] = (d2, is_in_cluster[j]);
+                topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            }
+        }
+        let mut own = 0u32;
+        let total = topk.len() as u32;
+        for &(_, is_in_other) in &topk {
+            if is_in_other {
+                own += 1;
+            }
+        }
+        (own, total)
+    });
+    let add = |(o1, t1), (o2, t2)| (o1 + o2, t1 + t2);
+    #[cfg(feature = "parallel")]
+    let (own, total) = votes.reduce(|| (0, 0), add);
+    #[cfg(not(feature = "parallel"))]
+    let (own, total) = votes.fold((0, 0), add);
     if total == 0 {
         return f32::NAN;
     }

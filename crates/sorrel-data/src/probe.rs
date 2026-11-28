@@ -1,24 +1,35 @@
 //! `probe`: a closed grammar of read-only computations for hypotheses the
 //! precomputed brief did not anticipate (the `probe` MCP tool). No arbitrary
-//! code: [`parse`] turns one query line into a [`Query`], [`run`] answers it
+//! code: [`parse`] turns one query line into a [`Query`], `run` answers it
 //! in one or a few compact, quantised lines. `split` registers a new split
 //! handle (`s<C>.<k>`) so `split {candidate}`, `decide` and `eval` act on it
 //! like on a ranker handle.
 
+#[cfg(feature = "native")]
 use crate::brief::ACG_EDGES;
+#[cfg(feature = "native")]
 use crate::cache::correlograms::{acg_or_compute, ccg_or_compute};
+#[cfg(feature = "native")]
 use crate::evaluate::{
     ccg_z, eval_merge, merge_edges, qm, qn, render_merge, unit_stats_with, Handles, UnitStats,
 };
+#[cfg(feature = "native")]
 use crate::proposers::{cluster_feature_space, cluster_globals, core_split, kmeans_split};
+#[cfg(feature = "native")]
 use crate::refractory::RefractoryWindows;
+#[cfg(feature = "native")]
 use crate::session::Session;
+#[cfg(feature = "native")]
 use crate::suggest::MergeCandidate;
+#[cfg(feature = "native")]
 use sorrel_compute::epochs::stable_epochs;
+#[cfg(feature = "native")]
 use sorrel_compute::{
-    burst_index, gmm_split_proposal, log_bins, mean_amplitude, peak_channel, sax,
-    waveform_landmarks, RefractoryExposure, RefractoryParams,
+    burst_index, gmm_split_proposal, log_bins, mean_amplitude, sax, RefractoryExposure,
+    RefractoryParams,
 };
+use sorrel_compute::{peak_channel, waveform_landmarks};
+#[cfg(feature = "native")]
 use sorrel_io::{ClusterId, DataProvider, SampleIndex, SessionSpan, SpanSource};
 
 pub const GRAMMAR: &str = "probe grammar (ms for acg/ccg, seconds for window/epochs/split; [..] optional):
@@ -197,6 +208,7 @@ pub fn parse(q: &str) -> Result<Query, String> {
     }
 }
 
+#[cfg(feature = "native")]
 fn cl<P: DataProvider>(s: &Session<P>, c: u32) -> Result<ClusterId, String> {
     match c < s.n_clusters() && !s.spike_times(ClusterId(c)).is_empty() {
         true => Ok(ClusterId(c)),
@@ -205,6 +217,7 @@ fn cl<P: DataProvider>(s: &Session<P>, c: u32) -> Result<ClusterId, String> {
 }
 
 /// The `eval` of a merge of `ids` (the `eval {merge}` tool line).
+#[cfg(feature = "native")]
 pub fn merge_line<P: DataProvider>(
     session: &Session<P>,
     merges: &[MergeCandidate],
@@ -231,6 +244,7 @@ pub fn merge_line<P: DataProvider>(
 }
 
 /// Answer `q`. `split` adds a handle to `handles`.
+#[cfg(feature = "native")]
 pub fn run<P: DataProvider>(
     session: &Session<P>,
     handles: &mut Handles,
@@ -385,6 +399,7 @@ pub fn run<P: DataProvider>(
     }
 }
 
+#[cfg(feature = "native")]
 fn rates(counts: &[u32], n: usize, bin_ms: f32) -> String {
     let k = n as f32 * bin_ms / 1000.0;
     counts
@@ -394,6 +409,7 @@ fn rates(counts: &[u32], n: usize, bin_ms: f32) -> String {
         .join(",")
 }
 
+#[cfg(feature = "native")]
 fn axis_handles<P: DataProvider>(
     session: &Session<P>,
     c: ClusterId,
@@ -441,6 +457,7 @@ fn axis_handles<P: DataProvider>(
 
 /// ACG detail from the centred two-sided histogram `h`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native")]
 pub fn acg_text<'a>(
     c: u32,
     times: &[SampleIndex],
@@ -480,6 +497,7 @@ pub fn acg_text<'a>(
 
 /// CCG z-scores (always on the standard 1 ms, +-50 ms CCG), the +/- lag
 /// asymmetry and the SAX of the centred histogram `h`. Lag = t_b - t_a.
+#[cfg(feature = "native")]
 pub fn ccg_text(
     ids: (u32, u32),
     trains: (&[SampleIndex], &[SampleIndex]),
@@ -503,6 +521,7 @@ pub fn ccg_text(
 }
 
 /// Slice `[t0, t1)` s of a train against the whole unit.
+#[cfg(feature = "native")]
 pub fn window_text(
     c: u32,
     times: &[SampleIndex],
@@ -578,6 +597,7 @@ pub struct Compare {
     pub shared_ch: usize,
 }
 
+#[cfg(feature = "native")]
 impl Compare {
     fn line(&self) -> String {
         let d = |p: (f32, f32)| qn(p.1 - p.0);
@@ -663,6 +683,7 @@ pub fn compare_templates(
 
 /// First principal axis of row-major whitened `feats` (`d` columns) by power
 /// iteration (d <= 9, so 50 sweeps are exact enough).
+#[cfg(feature = "native")]
 fn pc1(feats: &[f32], d: usize) -> Vec<f32> {
     let mut cov = vec![0.0f32; d * d];
     for r in feats.chunks_exact(d) {
@@ -687,6 +708,7 @@ fn pc1(feats: &[f32], d: usize) -> Vec<f32> {
 }
 
 /// Local indices of spikes with `key > at`, ascending.
+#[cfg(feature = "native")]
 fn above(keys: &[f32], at: f32) -> Vec<u32> {
     (0..keys.len() as u32)
         .filter(|&i| keys[i as usize] > at)
@@ -696,6 +718,7 @@ fn above(keys: &[f32], at: f32) -> Vec<u32> {
 /// First spike at or after `at` seconds. Recognise sample-aligned times in
 /// the same precision as `epochs`, even when multiplying back would land a
 /// fraction of an ulp above the sample and naïve rounding up would skip it.
+#[cfg(feature = "native")]
 fn time_split_index(times: &[SampleIndex], at: f64, sr: f64) -> usize {
     let nearest = (at * sr).round() as u64;
     let cutoff = nearest.saturating_add(u64::from((nearest as f64 / sr) < at));
@@ -707,6 +730,7 @@ fn time_split_index(times: &[SampleIndex], at: f64, sr: f64) -> usize {
 /// the spikes, at least 10) for the largest mean-amplitude jump; a change-point
 /// test would be sharper.
 #[allow(clippy::type_complexity)]
+#[cfg(feature = "native")]
 fn split_minor<P: DataProvider>(
     session: &Session<P>,
     c: ClusterId,
@@ -808,7 +832,7 @@ fn split_minor<P: DataProvider>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
 
