@@ -6,6 +6,21 @@ use std::path::Path;
 
 pub use dunce::simplified;
 
+/// Compare resolved paths, including hard links on Unix.
+pub fn same_resolved_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    false
+}
+
 /// `path` for a human or a JSON document: a verbatim `\\?\C:\x` prefix
 /// (what `canonicalize` returns on Windows) is dropped when the plain path
 /// means the same (dunce keeps it when stripping would change the path).

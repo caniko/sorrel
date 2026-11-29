@@ -8,7 +8,7 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui};
 use sorrel_data::Session;
 use sorrel_io::{ClusterId, DataProvider, SampleIndex};
-use sorrel_render::{extract_snippet, snippet_window, TracePreproc};
+use sorrel_render::{extract_snippet, prefetch_snippets, spike_window, TracePreproc};
 
 use crate::brush::{BrushSource, TimeBrush};
 use crate::feature_view::{ChannelEdit, FeatureLink};
@@ -40,6 +40,11 @@ const MAX_TIME_BRUSH_SPIKES: usize = 800;
 /// Window-around-spike used by `WaveformCache`. Picks ±1 ms by default.
 pub(crate) fn waveform_window_samples(sr: f32) -> u32 {
     (sr.max(1.0) * 0.001).round() as u32
+}
+
+/// Shared by the Waveforms, Trace and Probe callers of `WaveformCache::ensure`.
+pub(crate) fn waveform_window<P: DataProvider>(provider: &P) -> (u32, u32) {
+    spike_window(provider, waveform_window_samples(provider.sample_rate()))
 }
 
 /// phy v2.1 baseline: subtract each channel's median over the snippet
@@ -265,7 +270,17 @@ impl WaveformCache {
     }
 
     /// Preprocess snippets like the trace pane; re-extracts on change.
-    pub(crate) fn set_preproc(&mut self, cfg: TracePreproc, shanks: &[u32]) {
+    pub(crate) fn set_preproc<P: DataProvider>(
+        &mut self,
+        provider: &P,
+        cfg: TracePreproc,
+        shanks: &[u32],
+    ) {
+        let (cfg, shanks) = if provider.stored_snippet_window().is_some() {
+            (TracePreproc::Off, &[][..])
+        } else {
+            (cfg, shanks)
+        };
         let preproc_changed = self.cfg != cfg;
         if self.shanks != shanks || preproc_changed {
             self.shanks = shanks.to_vec();
@@ -619,16 +634,12 @@ impl WaveformCache {
                     .collect()
             })
             .collect();
-        let sr = session.provider.sample_rate();
-        let windows: Vec<(SampleIndex, u32)> = spikes
-            .iter()
-            .flatten()
-            .map(|&t| {
-                let (start, len, _) = snippet_window(sr, t, pre, post, key.cfg);
-                (start, len)
-            })
-            .collect();
-        session.provider.prefetch(&windows);
+        prefetch_snippets(
+            &session.provider,
+            spikes.iter().flatten().copied(),
+            (pre, post),
+            key.cfg,
+        );
 
         let mut snippets: Vec<Vec<Vec<f32>>> = Vec::with_capacity(selection.len());
         for cluster_spikes in &spikes {
@@ -776,15 +787,7 @@ impl WaveformCache {
                     .filter_map(move |i| bucket.get(i as usize).copied())
             })
             .collect();
-        let sr = session.provider.sample_rate();
-        let windows: Vec<(SampleIndex, u32)> = times
-            .iter()
-            .map(|&t| {
-                let (start, len, _) = snippet_window(sr, t, pre, post, cfg);
-                (start, len)
-            })
-            .collect();
-        session.provider.prefetch(&windows);
+        prefetch_snippets(&session.provider, times.iter().copied(), (pre, post), cfg);
         let snips = times
             .iter()
             .filter_map(|&t| {
@@ -1326,14 +1329,7 @@ fn compute_time_brush_means<P: DataProvider>(
         let chosen: Vec<SampleIndex> = (0..take)
             .map(|i| in_range[i * total_in_range / take])
             .collect();
-        let windows: Vec<(SampleIndex, u32)> = chosen
-            .iter()
-            .map(|&t| {
-                let (start, len, _) = snippet_window(sr, t, pre, post, cfg);
-                (start, len)
-            })
-            .collect();
-        session.provider.prefetch(&windows);
+        prefetch_snippets(&session.provider, chosen.iter().copied(), (pre, post), cfg);
 
         let mut sum = vec![vec![0.0f64; snippet_len]; nc];
         let mut extracted = 0usize;
@@ -1463,8 +1459,8 @@ fn waveform_view_impl<P: DataProvider>(
     }
 
     let sr = session.provider.sample_rate().max(1.0);
-    let pre = waveform_window_samples(sr);
-    let post = pre;
+    let (pre, post) = waveform_window(&session.provider);
+    let stored = session.provider.stored_snippet_window().is_some();
     let snippet_len = (pre + post + 1) as usize;
     let nc = session.provider.n_channels() as usize;
     if nc == 0 || snippet_len < 3 {
@@ -1637,8 +1633,14 @@ fn waveform_view_impl<P: DataProvider>(
         "raw"
     };
     let ms = pre as f32 / sr * 1000.0;
+    let window = if stored {
+        let after = post as f32 / sr * 1000.0;
+        format!("−{ms:.2}/+{after:.2} ms")
+    } else {
+        format!("±{ms:.1} ms")
+    };
     let head = format!(
-        "{} ch · ±{ms:.1} ms{}",
+        "{} ch · {window}{}",
         chans.len(),
         if geometry_available {
             ""
@@ -1695,7 +1697,11 @@ fn waveform_view_impl<P: DataProvider>(
             }
         },
         |ui| {
-            ui.weak(format!("source: {hp} (follows the trace pane)"));
+            if stored {
+                ui.weak("source: stored snippets");
+            } else {
+                ui.weak(format!("source: {hp} (follows the trace pane)"));
+            }
             if compact {
                 ui.checkbox(&mut overlap, "overlap");
                 ui.checkbox(&mut pc_shapes, "PC shapes");
@@ -1916,6 +1922,7 @@ fn waveform_view_impl<P: DataProvider>(
         accent: ui.visuals().hyperlink_color,
         mode,
         nc,
+        pre,
         snippet_len,
         sr,
     };
@@ -1947,6 +1954,7 @@ struct Ctx<'a, P: DataProvider> {
     accent: Color32,
     mode: WaveformMode,
     nc: usize,
+    pre: u32,
     snippet_len: usize,
     sr: f32,
 }
@@ -2238,7 +2246,7 @@ impl<P: DataProvider> Ctx<'_, P> {
         };
 
         // 1 ms ticks along the baseline of every slot.
-        let pre = self.snippet_len / 2;
+        let pre = self.pre;
         let per_ms = self.sr * 0.001;
         let last = (self.snippet_len as f32 - 1.0).max(1.0);
         for k in 0..n.max(1) {
@@ -2630,6 +2638,112 @@ fn all_signed_range(all: &AllResult, chans: &[usize], snips: bool) -> (f32, f32)
         }
     }
     pad_range(lo, hi, 0.08)
+}
+
+#[cfg(test)]
+pub(crate) mod stored_test {
+    use super::*;
+    use sorrel_data::Journal;
+    use sorrel_io::TraceSlice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) struct Stored {
+        pub(crate) trace_samples: u64,
+        times: Vec<SampleIndex>,
+        reads: AtomicUsize,
+    }
+
+    impl Stored {
+        pub(crate) fn read_count(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl DataProvider for Stored {
+        type Label = u8;
+        fn sample_rate(&self) -> f32 {
+            32_000.
+        }
+        fn n_channels(&self) -> u32 {
+            2
+        }
+        fn n_samples(&self) -> SampleIndex {
+            SampleIndex(self.trace_samples)
+        }
+        fn n_clusters(&self) -> u32 {
+            1
+        }
+        fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+            if c.0 == 0 {
+                &self.times
+            } else {
+                &[]
+            }
+        }
+        fn trace(&self, _: SampleIndex, _: u32) -> TraceSlice<'_> {
+            panic!("stored spikes must not read a trace")
+        }
+        fn prefetch(&self, _: &[(SampleIndex, u32)]) {
+            panic!("stored spikes must not prefetch a trace")
+        }
+        fn initial_labels(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn stored_snippet_window(&self) -> Option<(u32, u32)> {
+            Some((7, 24))
+        }
+        fn stored_snippet(&self, t: SampleIndex, out: &mut [f32]) -> bool {
+            assert_eq!(out.len(), 64);
+            let Ok(i) = self.times.binary_search(&t) else {
+                return false;
+            };
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            out.fill(0.0);
+            out[14] = -(i as f32 + 1.0);
+            out[16] = (i % 4) as f32;
+            true
+        }
+    }
+
+    pub(crate) fn session(n: usize) -> (Session<Stored>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open_or_create(&dir.path().join("journal"), 0, 1).unwrap();
+        let provider = Stored {
+            trace_samples: (40 * n as u64).saturating_sub(8),
+            times: (0..n as u64).map(|i| SampleIndex(7 + 40 * i)).collect(),
+            reads: AtomicUsize::new(0),
+        };
+        (Session::new(provider, journal), dir)
+    }
+
+    #[test]
+    fn shared_waveform_cache_keeps_its_key_across_panes_and_trace_filters() {
+        let (session, _dir) = session(10);
+        let p = &session.provider;
+        let selection = [ClusterId(0)];
+        let mut cache = WaveformCache::new();
+        // Waveforms and Trace use this same window selector; Probe below
+        // drives its actual pane entry point, even with no geometry.
+        for cfg in [TracePreproc::Off, TracePreproc::HpAndCmr(300.0)] {
+            cache.set_preproc(p, cfg, &[0, 1]);
+            let (pre, post) = waveform_window(p);
+            assert_eq!((pre, post), (7, 24));
+            cache.ensure(&session, &selection, pre, post);
+        }
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::views::probe_view(
+                ui,
+                &session,
+                &selection,
+                &[],
+                &mut cache,
+                &FeatureLink::default(),
+            );
+        });
+        assert_eq!(p.reads.load(Ordering::Relaxed), 10);
+        assert!(cache.cfg.is_off() && cache.shanks.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -3025,6 +3139,31 @@ mod tests {
             std_for_channel(&snips[..1], &[0.0, 10.0, 0.0], 0, 2, 3),
             vec![0.0; 3]
         );
+    }
+
+    #[test]
+    fn stored_time_brush_averages_only_in_range_without_a_trace() {
+        let (session, _dir) = stored_test::session(4);
+        let (pre, post) = waveform_window(&session.provider);
+        let (mean, count) = compute_time_brush_means(
+            &session,
+            &[ClusterId(0)],
+            pre,
+            post,
+            TracePreproc::HpAndCmr(300.0),
+            &[0, 1],
+            TimeBrush::new(47.0 / 32_000.0, 87.0 / 32_000.0).unwrap(),
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .pop()
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(session.provider.read_count(), 2);
+        assert_eq!(mean[0].len(), 32);
+        assert_eq!(mean[0][7], -2.5);
+        assert_eq!(mean[0][8], 1.5);
+        assert!(mean[1].iter().all(|&v| v == 0.0));
     }
 
     #[test]

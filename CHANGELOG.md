@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- **Neuralynx tetrode cutting.** Open or drop a `.ntt` file to cut units from one `unsorted` pool using stored waveforms and computed PCs. Sorrel calibrates waveforms to µV and keeps per-tetrode journals and artifacts beside the untouched source. There is no continuous trace.
+
 ### Fixed
 
 - Chocolatey packaging uses a Simit revision that understands the release configuration's ARM64 Winget field.

@@ -6,6 +6,7 @@
 use crate::{RasterPipeline, ScatterPipeline, TracePipeline};
 use eframe::egui;
 use sorrel_data::{InstanceRequest, Pending};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -55,7 +56,7 @@ pub trait Tab {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenRequest {
     pub cwd: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
 }
 
 pub enum Opened {
@@ -178,7 +179,7 @@ impl Shell {
     fn open_path(&mut self, path: &Path) {
         self.open(OpenRequest {
             cwd: std::env::current_dir().unwrap_or_default(),
-            args: vec![path.to_string_lossy().into_owned()],
+            args: vec![path.as_os_str().to_os_string()],
         });
     }
 
@@ -212,6 +213,7 @@ impl Shell {
                         "tabs": self.tabs.iter().enumerate().map(|(i, t)| serde_json::json!({
                             "dataset": sorrel_io::fsutil::display_path(t.dataset()).to_string(),
                             "mcp_registry_key": t.mcp_registry_key(),
+                            "mcp_registry_id": sorrel_data::serve::mcp_registry_id(t.dataset(), t.mcp_registry_key()),
                             "label": t.label(),
                             "dirty": t.dirty(),
                             "active": i == self.active,
@@ -362,13 +364,14 @@ impl Shell {
         }
     }
 
-    /// A dropped `.nwb` / `.mat` opens itself; any other file opens its folder.
+    /// A dropped `.nwb`, `.mat` or `.ntt` opens itself; other files open their folder.
     fn drops(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for path in dropped.into_iter().filter_map(|f| f.path) {
-            let leaf = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("nwb") || e.eq_ignore_ascii_case("mat"));
+            let leaf = sorrel_io::detect::is_ntt_path(&path)
+                || path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("nwb") || e.eq_ignore_ascii_case("mat")
+                });
             let target = if path.is_file() && !leaf {
                 path.parent().map(Path::to_path_buf)
             } else {

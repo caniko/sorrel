@@ -1786,29 +1786,38 @@ fn canonical(save_dir: &Path) -> PathBuf {
         .unwrap_or_else(|_| save_dir.to_owned())
 }
 
-/// Where the listener file for `save_dir` lives; `attach` and the listener
-/// both go through here: `<user_dir>/mcp/<hash>.json`, named by a hash of the
-/// canonical dataset path (lowercased on Windows, where paths are
-/// case-insensitive) and, for remote inputs, the request digest. Off the
-/// dataset directory so another account that can
-/// read the dataset cannot read the token, and so [`list_hosts`] finds every
-/// running host in one place.
-fn mcp_json_path(save_dir: &Path, registry_key: Option<&str>) -> std::io::Result<PathBuf> {
-    let canon = canonical(save_dir).to_string_lossy().into_owned();
-    let canon = if cfg!(windows) {
-        canon.to_lowercase()
-    } else {
-        canon
-    };
+/// Registry identifier for the canonical save directory and optional remote request digest.
+pub fn mcp_registry_id(save_dir: &Path, registry_key: Option<&str>) -> String {
+    let canon = canonical(save_dir);
     let mut hasher = blake3::Hasher::new();
-    hasher.update(canon.as_bytes());
+    if cfg!(windows) {
+        hasher.update(canon.to_string_lossy().to_lowercase().as_bytes());
+    } else {
+        hasher.update(canon.as_os_str().as_encoded_bytes());
+    }
     if let Some(key) = registry_key {
         hasher.update(b"\0").update(key.as_bytes());
     }
-    let key = hasher.finalize();
-    Ok(user_dir()?
-        .join("mcp")
-        .join(format!("{}.json", &key.to_hex()[..32])))
+    hasher.finalize().to_hex()[..32].to_owned()
+}
+
+fn valid_registry_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Keep listener tokens outside the dataset, in a single per-user registry.
+fn mcp_json_path(save_dir: &Path, registry_key: Option<&str>) -> std::io::Result<PathBuf> {
+    mcp_json_path_by_id(&mcp_registry_id(save_dir, registry_key))
+}
+
+fn mcp_json_path_by_id(id: &str) -> std::io::Result<PathBuf> {
+    if !valid_registry_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid MCP registry ID",
+        ));
+    }
+    Ok(user_dir()?.join("mcp").join(format!("{id}.json")))
 }
 
 /// Write the listener's endpoint and selection keys (see [`mcp_json_path`]).
@@ -2054,6 +2063,8 @@ pub fn read_mcp_json(save_dir: &Path) -> Option<(u16, String)> {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HostRecord {
     pub dataset: PathBuf,
+    /// Lossless lookup key even when `dataset` is a lossy display path.
+    pub registry_id: String,
     /// Distinguishes remote hosts that share a save directory.
     #[serde(skip)]
     pub registry_key: Option<String>,
@@ -2084,13 +2095,18 @@ fn list_hosts_in(dir: &Path) -> Vec<HostRecord> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+            let registry_id = p.file_stem()?.to_str()?.to_owned();
+            if !valid_registry_id(&registry_id) {
+                return None;
+            }
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
             let port = u16::try_from(v["port"].as_u64()?).ok()?;
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
             Some(HostRecord {
                 // Older listener files may still hold a `\\?\` path.
                 dataset: sorrel_io::fsutil::simplified(Path::new(v["dataset"].as_str()?))
                     .to_path_buf(),
+                registry_id,
                 registry_key: v["registry_key"].as_str().map(str::to_owned),
                 port,
                 pid: u32::try_from(v["pid"].as_u64()?).ok()?,
@@ -2163,7 +2179,13 @@ pub fn attach_for_session(
     input: impl Read + Send + 'static,
     output: impl Write,
 ) -> Result<bool> {
-    attach_at(save_dir, None, session_key, discard_journal, input, output)
+    attach_at(
+        &mcp_registry_id(save_dir, None),
+        session_key,
+        discard_journal,
+        input,
+        output,
+    )
 }
 
 /// Bridge to the exact registry entry chosen by bare `sorrel mcp`.
@@ -2173,21 +2195,31 @@ pub fn attach_registered(
     input: impl Read + Send + 'static,
     output: impl Write,
 ) -> Result<bool> {
-    attach_at(save_dir, registry_key, None, false, input, output)
+    attach_by_id(&mcp_registry_id(save_dir, registry_key), input, output)
+}
+
+/// Bridge to a host selected by its registry ID without reconstructing its path.
+pub fn attach_by_id(
+    registry_id: &str,
+    input: impl Read + Send + 'static,
+    output: impl Write,
+) -> Result<bool> {
+    attach_at(registry_id, None, false, input, output)
 }
 
 fn attach_at(
-    save_dir: &Path,
-    registry_key: Option<&str>,
+    registry_id: &str,
     session_key: Option<&str>,
     discard_journal: bool,
     input: impl Read + Send + 'static,
     mut output: impl Write,
 ) -> Result<bool> {
-    let Some((port, token, running_key)) = mcp_json_path(save_dir, registry_key)
-        .ok()
-        .and_then(|p| read_endpoint(&p))
-    else {
+    let path = match mcp_json_path_by_id(registry_id) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(e.into()),
+        Err(_) => return Ok(false),
+    };
+    let Some((port, token, running_key)) = read_endpoint(&path) else {
         return Ok(false);
     };
     let Some((stream, mut reader)) = connect_authed(port, &token)? else {
@@ -2246,7 +2278,12 @@ pub fn call_once_for_session(
     discard_journal: bool,
     request: &Value,
 ) -> Result<Option<Value>> {
-    call_once_at(save_dir, None, session_key, discard_journal, request)
+    call_once_at(
+        &mcp_registry_id(save_dir, None),
+        session_key,
+        discard_journal,
+        request,
+    )
 }
 
 /// Send one JSON-RPC request to the exact registry entry selected by bare `sorrel mcp`.
@@ -2255,34 +2292,28 @@ pub fn call_once_registered(
     registry_key: Option<&str>,
     request: &Value,
 ) -> Result<Option<Value>> {
-    call_once_at(save_dir, registry_key, None, false, request)
+    call_once_by_id(&mcp_registry_id(save_dir, registry_key), request)
+}
+
+/// Send one JSON-RPC request to a host selected by its registry ID.
+pub fn call_once_by_id(registry_id: &str, request: &Value) -> Result<Option<Value>> {
+    call_once_at(registry_id, None, false, request)
 }
 
 fn call_once_at(
-    save_dir: &Path,
-    registry_key: Option<&str>,
+    registry_id: &str,
     session_key: Option<&str>,
     discard_journal: bool,
     request: &Value,
 ) -> Result<Option<Value>> {
     let mut out = Vec::new();
     let input = std::io::Cursor::new(format!("{request}\n"));
-    if !attach_at(
-        save_dir,
-        registry_key,
-        session_key,
-        discard_journal,
-        input,
-        &mut out,
-    )? {
+    if !attach_at(registry_id, session_key, discard_journal, input, &mut out)? {
         return Ok(None);
     }
     let line = out.split(|&b| b == b'\n').next().unwrap_or_default();
     if line.is_empty() {
-        bail!(
-            "sorrel host in {} closed without a reply",
-            save_dir.display()
-        );
+        bail!("sorrel host {registry_id} closed without a reply");
     }
     Ok(Some(serde_json::from_slice(line)?))
 }
@@ -3565,6 +3596,58 @@ mod tests {
         assert!(read_mcp_json(dir.path()).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mcp_non_utf8_registrations_route_to_distinct_hosts() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _u = scoped_user_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let start = |name: &[u8]| {
+            let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&path).unwrap();
+            let host = Arc::new(SessionHost::new(mock_session(&path)));
+            let listener = spawn_listener(host.clone(), &path, false, label, None).unwrap();
+            (host, listener, mcp_registry_id(&path, None))
+        };
+        let (a, listener_a, id_a) = start(b"TT\xfe.ntt.sorrel");
+        let (b, listener_b, id_b) = start(b"TT\xff.ntt.sorrel");
+        assert_ne!(id_a, id_b);
+        assert_ne!(listener_a.mcp_json, listener_b.mcp_json);
+        let hosts = list_hosts();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].dataset, hosts[1].dataset);
+
+        let relabel = |label| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "relabel", "arguments": {"cluster": 0, "label": label}}})
+        };
+        for (host, listener, id) in [(&a, &listener_a, &id_a), (&b, &listener_b, &id_b)] {
+            assert!(hosts
+                .iter()
+                .any(|h| h.alive && h.port == listener.port() && h.registry_id == *id));
+            let request = relabel("good");
+            let mut out = Vec::new();
+            assert!(attach_by_id(id, Cursor::new(format!("{request}\n")), &mut out).unwrap());
+            assert_eq!(host.read().label(ClusterId(0)), Some(1));
+            let response = call_once_by_id(id, &relabel("mua")).unwrap().unwrap();
+            assert_eq!(response["result"]["isError"], false);
+            assert_eq!(host.read().label(ClusterId(0)), Some(2));
+        }
+    }
+
+    #[test]
+    fn mcp_lookup_rejects_invalid_registry_ids() {
+        for id in [
+            "../listener",
+            "0000000000000000000000000000000/",
+            "é".repeat(16).as_str(),
+        ] {
+            assert!(attach_by_id(id, Cursor::new(""), Vec::new()).is_err());
+            assert!(call_once_by_id(id, &json!({})).is_err());
+        }
+    }
+
     /// Live port, dead port and garbage: only the first is alive, the
     /// garbage is skipped, nothing is deleted.
     #[test]
@@ -3579,16 +3662,21 @@ mod tests {
                               "dataset": dataset, "kind": "headless"});
             std::fs::write(dir.path().join(name), body.to_string()).unwrap();
         };
-        rec("b.json", "/b", live.local_addr().unwrap().port());
-        rec("a.json", "/a", dead_port);
-        std::fs::write(dir.path().join("c.json"), "not json").unwrap();
+        rec(
+            &format!("{:032x}.json", 2),
+            "/b",
+            live.local_addr().unwrap().port(),
+        );
+        rec(&format!("{:032x}.json", 1), "/a", dead_port);
+        std::fs::write(dir.path().join(format!("{:032x}.json", 3)), "not json").unwrap();
+        rec("invalid.json", "/invalid", dead_port);
         let hosts = list_hosts_in(dir.path());
         let got: Vec<_> = hosts
             .iter()
             .map(|h| (h.dataset.to_str().unwrap(), h.alive))
             .collect();
         assert_eq!(got, [("/a", false), ("/b", true)]);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     /// A symlink pre-placed at the tmp path is replaced, not written through.

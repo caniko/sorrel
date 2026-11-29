@@ -16,6 +16,7 @@ Native, high-performance GUI for manual curation of spike-sorted electrophysiolo
 Linux (x86_64 and ARM64), macOS (Apple silicon), or Windows (x64 and ARM64).
 The release supports Kilosort / phy2 curation and adds:
 
+- [Neuralynx `.ntt` tetrodes](docs/src/usage/backends.md#neuralynx-tetrode-files): run `sorrel open TT1.ntt` or drop the file onto Sorrel. Select cluster `0`, lasso spikes in Features and press `K` to cut a unit from the unsorted pool.
 - Expanded NWB/HDF5 reader that preserves unit IDs, electrode mappings, signal scaling and the sample clock; also reads local NWB-Zarr v2 stores.
 - Read-only HTTPS streaming for DANDI NWB and NWB-Zarr assets, with trace windows fetched on demand and curation journals stored locally.
 - Curated NWB Units export through PyNWB or NeuroConv, plus round-trip tests for SpikeInterface `curation.json`.
