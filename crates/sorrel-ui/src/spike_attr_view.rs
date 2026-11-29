@@ -42,7 +42,7 @@ pub struct SpikeAttrState {
     /// The attribute shown; the first one when `None`.
     pub name: Option<String>,
     lasso: Lasso,
-    split_requested: bool,
+    pending_split: Option<AttrKey>,
     pz: crate::panzoom::PanZoom,
     memo: Memo<AttrKey, Arc<AttrSet>>,
     /// `(set generation, dark, time brush)`, the upload generation, vertices.
@@ -59,12 +59,16 @@ impl SpikeAttrState {
         self.lasso.is_closed()
     }
     pub fn request_split(&mut self) {
-        self.split_requested = self.lasso.is_closed();
+        self.pending_split = self
+            .memo
+            .last_key()
+            .filter(|_| self.lasso_closed())
+            .cloned();
     }
     pub fn cancel_lasso(&mut self) -> bool {
         let had = self.lasso.is_active();
         self.lasso.clear();
-        self.split_requested = false;
+        self.pending_split = None;
         had
     }
     pub fn cancel(&mut self) {
@@ -141,10 +145,12 @@ pub fn spike_attr_view<P: DataProvider>(
         .map(|(n, k)| (n.to_string(), k))
         .collect();
     if names.is_empty() {
+        state.pending_split = None;
         ui.label("no spike_<name>.npy attributes in this dataset");
         return None;
     }
     if selection.is_empty() {
+        state.pending_split = None;
         ui.label("no selection");
         return None;
     }
@@ -161,7 +167,7 @@ pub fn spike_attr_view<P: DataProvider>(
                     let label = format!("spike_{n} ({}-D)", k);
                     if ui.selectable_label(*n == name, label).clicked() {
                         state.name = Some(n.clone());
-                        state.lasso.clear();
+                        state.cancel_lasso();
                     }
                 }
             });
@@ -172,6 +178,13 @@ pub fn spike_attr_view<P: DataProvider>(
         });
     });
     let key: AttrKey = (selection.to_vec(), session.version(), name.clone(), reorder);
+    if state
+        .pending_split
+        .as_ref()
+        .is_some_and(|target| target != &key)
+    {
+        state.pending_split = None;
+    }
     let job_key = key.clone();
     let current = state
         .memo
@@ -266,14 +279,18 @@ pub fn spike_attr_view<P: DataProvider>(
             y.0 + (data.bottom() - p.y) / data.height() * (y.1 - y.0),
         ]
     };
-    if !state.lasso.interact(0, &resp, to_data, to_screen).consumed {
+    let ev = state.lasso.interact(0, &resp, to_data, to_screen);
+    if ev.changed || state.lasso.is_editing() {
+        state.pending_split = None;
+    }
+    if !ev.consumed {
         state.pz.interact(&resp, data);
         if !set.two_d {
             time_brush_gesture(&resp, brushes, data, x, true);
         }
     }
     state.lasso.paint(&painter, to_screen, theme.text);
-    // A1: the lasso is the spike brush (once the set is current).
+    // A1/A2: brush, ink, and hover only apply once the set matches `selection`.
     if current.is_some() {
         sync_spike_brush(
             brushes,
@@ -288,60 +305,65 @@ pub fn spike_attr_view<P: DataProvider>(
                 SpikeBrush::new(BrushSource::SpikeDataLasso, session.version(), hits)
             },
         );
-    }
-    // Brushed spikes on top in ink.
-    let ink = ink_packed(dark);
-    let sb = brushes.spikes.as_ref();
-    state.ink.paint(
-        ui,
-        data,
-        "spike-attr-ink",
-        ink_key(set.generation, dark, brushes),
-        x,
-        y,
-        || {
-            let Some(sb) = sb else { return Vec::new() };
-            set.points
-                .iter()
-                .filter(|p| p.1 != BACKGROUND && sb.contains(selection[p.1 as usize], p.0))
-                .filter(|p| set.two_d || time_alpha(time, p.2, 255).is_some())
-                .map(|p| ScatterVertex {
-                    pos: [p.2, p.3],
-                    color: ink,
-                })
-                .collect()
-        },
-    );
-    // A2: hovering a spike writes the hover; one from elsewhere gets a ring.
-    if let Some(p) = resp.hover_pos().filter(|p| data.contains(*p)) {
-        // ponytail: O(n) scan of the loaded points per hovered frame.
-        let hit = nearest_within(
-            set.points
-                .iter()
-                .filter(|q| q.1 != BACKGROUND && time_alpha(time, q.2, 255).is_some())
-                .map(|q| (q, to_screen([q.2, q.3]))),
-            p,
-            6.0,
+        // Brushed spikes on top in ink.
+        let ink = ink_packed(dark);
+        let sb = brushes.spikes.as_ref();
+        state.ink.paint(
+            ui,
+            data,
+            "spike-attr-ink",
+            ink_key(set.generation, dark, brushes),
+            x,
+            y,
+            || {
+                let Some(sb) = sb else { return Vec::new() };
+                set.points
+                    .iter()
+                    .filter(|p| {
+                        p.1 != BACKGROUND
+                            && selection
+                                .get(p.1 as usize)
+                                .is_some_and(|&c| sb.contains(c, p.0))
+                    })
+                    .filter(|p| set.two_d || time_alpha(time, p.2, 255).is_some())
+                    .map(|p| ScatterVertex {
+                        pos: [p.2, p.3],
+                        color: ink,
+                    })
+                    .collect()
+            },
         );
-        if let Some(q) = hit {
-            let c = selection[q.1 as usize];
-            brushes.hover_next = session
-                .spike_times(c)
-                .get(q.0 as usize)
-                .map(|t| HoverSpike {
-                    cluster: c,
-                    local: q.0,
-                    sample: t.0,
-                });
+        // A2: hovering a spike writes the hover; one from elsewhere gets a ring.
+        if let Some(p) = resp.hover_pos().filter(|p| data.contains(*p)) {
+            // ponytail: O(n) scan of the loaded points per hovered frame.
+            let hit = nearest_within(
+                set.points
+                    .iter()
+                    .filter(|q| q.1 != BACKGROUND && time_alpha(time, q.2, 255).is_some())
+                    .map(|q| (q, to_screen([q.2, q.3]))),
+                p,
+                6.0,
+            );
+            if let Some((q, &c)) = hit.and_then(|q| Some((q, selection.get(q.1 as usize)?))) {
+                brushes.hover_next = session
+                    .spike_times(c)
+                    .get(q.0 as usize)
+                    .map(|t| HoverSpike {
+                        cluster: c,
+                        local: q.0,
+                        sample: t.0,
+                    });
+            }
         }
-    }
-    if let Some(h) = brushes.hover {
-        let ringed = set
-            .points
-            .iter()
-            .find(|p| p.1 != BACKGROUND && p.0 == h.local && selection[p.1 as usize] == h.cluster);
-        if let Some(q) = ringed {
-            ring(&painter, ui, to_screen([q.2, q.3]));
+        if let Some(h) = brushes.hover {
+            let ringed = set.points.iter().find(|p| {
+                p.1 != BACKGROUND
+                    && p.0 == h.local
+                    && selection.get(p.1 as usize) == Some(&h.cluster)
+            });
+            if let Some(q) = ringed {
+                ring(&painter, ui, to_screen([q.2, q.3]));
+            }
         }
     }
     if !set.two_d {
@@ -349,8 +371,8 @@ pub fn spike_attr_view<P: DataProvider>(
         time_overlays(ui, &painter.with_clip_rect(data), data, x, brushes, sr);
     }
 
-    if state.split_requested && state.lasso.is_closed() && current.is_some() {
-        state.split_requested = false;
+    if state.pending_split.is_some() && state.lasso.is_closed() && current.is_some() {
+        state.pending_split = None;
         let hits = split_hits(&set, &state.lasso, selection);
         state.lasso.clear();
         return Some(hits);

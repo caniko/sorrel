@@ -2546,7 +2546,7 @@ pub fn quality_view<P: DataProvider>(
                                         .color(theme.caption),
                                 )
                                 .on_hover_text(
-                                    "Composite score of this part if the brushed spikes were split off",
+                                    "Composite score of this part if the cluster is split into brushed and unbrushed spikes",
                                 );
                             });
                             // Score and delta share the composite column (the

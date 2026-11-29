@@ -8,7 +8,7 @@
 //!   double-click on an edge to insert a node, right-click a node to delete
 //!   it (never below three). Hovering shows the node, or a ghost "+" where a
 //!   double-click would insert.
-//! - `k` splits every spike inside.
+//! - `k` keeps the spikes inside and cuts away the rest.
 //!
 //! Nodes are stored in data coordinates so pan/zoom keeps them on the
 //! points they were drawn around. [`Lasso::interact`] reports whether it

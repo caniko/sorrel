@@ -1919,10 +1919,12 @@ impl FeatureViewState {
         }
     }
 
-    /// phy `split` (`k`): the next frame splits off the lassoed spikes.
+    /// phy `split` (`k`): the next frame keeps the lassoed spikes and cuts away the rest.
     pub fn request_split(&mut self) {
         self.limits.active.finish_polygon();
         self.settle_lasso();
+        // The request belongs to the rendered `membership`: sync_membership
+        // clears it before any hits can be computed for a different target.
         self.split_requested = self.can_split();
         self.cell_jobs.cancel();
         log::info!(
@@ -2409,7 +2411,7 @@ fn help_text(ctx: &egui::Context) -> String {
         .map(|(k, v)| format!("{k}: {v}\n"))
         .collect();
     s.push_str(&format!(
-        "{}: split the lassoed spikes\n{}: clear\n",
+        "{}: keep lassoed spikes (same ID and label); cut away the rest\n{}: clear\n",
         crate::settings::hint(ctx, "curation.split"),
         crate::settings::hint(ctx, "app.cancel")
     ));
@@ -2902,7 +2904,7 @@ fn take_ready_split(
     // Computed PCs wait for the full set (`want_full`) to split.
     if (set.full || !set.computed) && state.split_requested && state.can_split() {
         // The previewed part's members while the lasso is its auto lasso,
-        // else the polygon's hits. A part fitted on the sample is refitted on
+        // else the hits across all active and committed limits. A part fitted on the sample is refitted on
         // the full set first (the fit is in flight unless it failed).
         let fit_pending = state.km.previewing
             && state.km.lasso_auto
@@ -2917,7 +2919,7 @@ fn take_ready_split(
         };
         state.split_requested = false;
         log::info!(
-            "lasso K: membership ready, moving {} spikes",
+            "lasso K: membership ready, keeping {} selected spikes",
             splits.iter().map(|(_, v)| v.len()).sum::<usize>()
         );
         state.clear_all_limits();
@@ -4719,7 +4721,7 @@ fn kmeans_row<P: DataProvider>(
         if ui
             .button("k-means")
             .on_hover_text(format!(
-                "Cluster c{anchor}'s spikes in PC space and lasso the smallest part; {} splits it",
+                "Cluster c{anchor}'s spikes in PC space and lasso the smallest part; {} keeps it in c{anchor} and moves the rest to a new unsorted cluster",
                 crate::settings::hint(ui.ctx(), "curation.split")
             ))
             .clicked()
