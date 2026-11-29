@@ -1335,7 +1335,7 @@ impl SessionVisitor for ExportPhy {
             .with_context(|| format!("exporting phy to {}", out.display()))?;
         println!(
             "exported {} clusters as phy into {}",
-            session.n_clusters(),
+            session.n_live_clusters(),
             out.display()
         );
         Ok(())

@@ -439,12 +439,18 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// Called once the session is seeded: initial selection, clean-state
     /// snapshot, and the per-dataset prefs.
     fn finish_loading(&mut self) {
-        let (n_clusters, sr) = {
+        let (n_clusters, sr, first_live) = {
             let s = read(&self.session);
-            (s.n_clusters(), s.provider.sample_rate())
+            let n = s.n_clusters();
+            let first = (0..n)
+                .map(ClusterId)
+                .find(|&c| !s.spike_times(c).is_empty());
+            (n, s.provider.sample_rate(), first)
         };
-        if n_clusters > 0 && self.selection.is_empty() {
-            self.selection = SelectionSet::single(ClusterId(0));
+        if self.selection.is_empty() {
+            if let Some(c) = first_live {
+                self.selection = SelectionSet::single(c);
+            }
         }
         if let Some(prefs) = self.pending_prefs.take() {
             self.apply_prefs(prefs, n_clusters, sr);
@@ -459,7 +465,6 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             self.table_state.sort_by = col;
             self.table_state.sort_descending = prefs.sort_descending;
         }
-        self.table_state.hide_empty = prefs.hide_empty;
         self.table_state.hide_noise = prefs.hide_noise;
         self.view_params = prefs.views;
         if let Some(ms) = prefs.window_ms {
@@ -467,7 +472,10 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         }
         let hp = prefs.hp.then_some(TracePreproc::HP_DEFAULT_HZ);
         self.trace_cfg = TracePreproc::from_flags(hp, prefs.cmr);
-        if let Some(anchor) = prefs.anchor.filter(|&a| a < n_clusters) {
+        let anchor = prefs.anchor.filter(|&a| {
+            a < n_clusters && !read(&self.session).spike_times(ClusterId(a)).is_empty()
+        });
+        if let Some(anchor) = anchor {
             self.selection = SelectionSet::single(ClusterId(anchor));
         }
     }
@@ -485,7 +493,6 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             tree: Some(self.tree.clone()),
             sort_by: Some(self.table_state.sort_by.clone()),
             sort_descending: self.table_state.sort_descending,
-            hide_empty: self.table_state.hide_empty,
             hide_noise: self.table_state.hide_noise,
             window_ms: Some(self.window_len as f32 * 1000.0 / sr),
             hp: self.trace_cfg.hp().is_some(),
@@ -604,11 +611,18 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 self.selection.replace(first);
                 rest.iter().for_each(|&c| self.selection.toggle(c));
             }
+            self.drop_missing_clusters();
             self.highlight = Some((live, Instant::now()));
         }
         let Some(link) = &self.mcp else { return };
         for ids in link.select.try_iter() {
-            if let Some((&first, rest)) = ids.split_first() {
+            let live: Vec<ClusterId> = {
+                let s = read(&self.session);
+                ids.into_iter()
+                    .filter(|&c| c.0 < s.n_clusters() && !s.spike_times(c).is_empty())
+                    .collect()
+            };
+            if let Some((&first, rest)) = live.split_first() {
                 self.selection.replace(first);
                 rest.iter().for_each(|&c| self.selection.toggle(c));
             }
@@ -1017,7 +1031,12 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             Snippet::Merge => self.dispatch_intent(Intent::MergeSelection),
             Snippet::Split => self.dispatch_intent(Intent::Split),
             Snippet::Select(ids) => {
-                let ids: Vec<ClusterId> = ids.into_iter().filter(|c| c.0 < n).collect();
+                let s = read(&self.session);
+                let ids: Vec<ClusterId> = ids
+                    .into_iter()
+                    .filter(|&c| c.0 < n && !s.spike_times(c).is_empty())
+                    .collect();
+                drop(s);
                 let Some((&first, rest)) = ids.split_first() else {
                     self.status = toast("no such cluster");
                     return;
@@ -1239,6 +1258,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 self.selection.toggle(c);
             }
         }
+        self.drop_missing_clusters();
         self.status = toast(ev.desc);
         log::info!(
             "curation commit complete in {:?} · version {}",
@@ -1248,14 +1268,28 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         true
     }
 
-    /// Undo/redo/checkout can free a split's new cluster id. The selection
-    /// still naming it would make every view rebuild for a cluster that no
-    /// longer exists (and would miss the cached pre-split feature set).
+    /// A merge can empty a selected cluster, and undo can free a split's new id.
     fn drop_missing_clusters(&mut self) {
-        let n = read(&self.session).n_clusters() as usize;
-        if self.selection.as_slice().iter().any(|c| c.idx() >= n) {
-            self.selection.retain(|c| c.idx() < n);
+        let s = read(&self.session);
+        let is_live = |c| !s.spike_times(c).is_empty();
+        self.table_state.visible.retain(|&c| is_live(c));
+        if self.selection.is_empty() {
+            return;
         }
+        self.selection.retain(is_live);
+        if self.selection.is_empty() {
+            if let Some(c) = (0..s.n_clusters()).map(ClusterId).find(|&c| is_live(c)) {
+                self.selection.replace(c);
+            }
+        }
+    }
+
+    fn bump_cluster(&mut self, step: i32) {
+        let s = read(&self.session);
+        self.table_state
+            .visible
+            .retain(|&c| !s.spike_times(c).is_empty());
+        self.selection.bump(step, &self.table_state.visible);
     }
 
     /// Undo or redo; the toast names what moved ("undid: relabel cluster 12
@@ -1623,12 +1657,15 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     }
 
     fn dispatch_intent(&mut self, intent: Intent) {
-        let n = read(&self.session).n_clusters();
+        let is_live = |c: ClusterId| {
+            let s = read(&self.session);
+            c.0 < s.n_clusters() && !s.spike_times(c).is_empty()
+        };
         // phy merge mode: picks become merge candidates and labels wait.
         if self.merge_mode.is_some() {
             match intent {
                 Intent::SelectCluster(c) | Intent::ToggleCluster(c) | Intent::ExtendCluster(c) => {
-                    if c.0 < n && !self.selection.best().contains(&c) {
+                    if is_live(c) && !self.selection.best().contains(&c) {
                         self.selection.toggle_similar(c);
                     }
                     return;
@@ -1643,17 +1680,21 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         }
         match intent {
             Intent::SelectCluster(c) => {
-                if c.0 < n {
+                if is_live(c) {
                     self.selection.replace(c);
                 }
             }
             Intent::ToggleCluster(c) => {
-                if c.0 < n {
+                if is_live(c) {
                     self.selection.toggle(c);
                 }
             }
             Intent::ExtendCluster(c) => {
-                if c.0 < n {
+                let s = read(&self.session);
+                if !s.spike_times(c).is_empty() {
+                    self.table_state
+                        .visible
+                        .retain(|&c| !s.spike_times(c).is_empty());
                     self.selection.extend_to(c, &self.table_state.visible);
                 }
             }
@@ -1689,12 +1730,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     let order = self.similar_order();
                     self.selection.step_similar(1, &order);
                 } else {
-                    self.selection.bump(1, &self.table_state.visible);
+                    self.bump_cluster(1);
                 }
             }
-            Intent::FirstCluster => self.selection.bump(i32::MIN, &self.table_state.visible),
-            Intent::LastCluster => self.selection.bump(i32::MAX, &self.table_state.visible),
-            Intent::ResetWizard => self.selection.bump(i32::MIN, &self.table_state.visible),
+            Intent::FirstCluster | Intent::ResetWizard => self.bump_cluster(i32::MIN),
+            Intent::LastCluster => self.bump_cluster(i32::MAX),
             Intent::NextSimilar | Intent::PrevSimilar => {
                 let order = self.similar_order();
                 let delta = if intent == Intent::NextSimilar { 1 } else { -1 };
@@ -1772,7 +1812,10 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             Intent::Quit => self.request_close(),
             Intent::ToggleMergeMode => match self.merge_mode.take() {
                 // Cancel: back to the selection from before entry.
-                Some(before) => self.selection = before,
+                Some(before) => {
+                    self.selection = before;
+                    self.drop_missing_clusters();
+                }
                 None if self.selection.is_empty() => {
                     self.status = toast("select a cluster to stage first");
                 }
@@ -1793,23 +1836,38 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     self.status = toast("select two or more clusters to merge");
                     return;
                 }
-                let cmd = CurationCommand::Merge {
-                    sources: sel[1..].to_vec(),
-                    target: sel[0],
-                };
-                if self.commit(cmd) {
-                    self.merge_mode = None;
+                let target = sel[0];
+                let mut sources = sel[1..].to_vec();
+                let mut skipped = None;
+                if self.commit_built(
+                    "merge",
+                    |s| {
+                        if s.spike_times(target).is_empty() {
+                            skipped = Some("merge target is empty");
+                            return Ok(None);
+                        }
+                        sources.retain(|&c| !s.spike_times(c).is_empty());
+                        if sources.is_empty() {
+                            skipped = Some("select two or more clusters to merge");
+                            return Ok(None);
+                        }
+                        Ok(Some(CurationCommand::Merge { sources, target }))
+                    },
+                    Box::new(move |_| vec![target]),
+                ) {
+                    if let Some(reason) = skipped {
+                        self.drop_missing_clusters();
+                        self.status = toast(reason);
+                    } else {
+                        self.merge_mode = None;
+                    }
                 }
             }
             Intent::Undo => self.move_head(CurationCommand::Undo),
             Intent::Redo => self.move_head(CurationCommand::Redo),
             Intent::Save => self.save(),
-            Intent::NextCluster => {
-                self.selection.bump(1, &self.table_state.visible);
-            }
-            Intent::PrevCluster => {
-                self.selection.bump(-1, &self.table_state.visible);
-            }
+            Intent::NextCluster => self.bump_cluster(1),
+            Intent::PrevCluster => self.bump_cluster(-1),
             Intent::PageBack => {
                 self.window_start = self.window_start.saturating_sub(self.window_len as u64);
             }
@@ -1905,7 +1963,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             (
                 format!(
                     "{} clusters · {} channels · {:.1} kHz",
-                    s.n_clusters(),
+                    s.n_live_clusters(),
                     s.provider.n_channels(),
                     s.provider.sample_rate() / 1000.0
                 ),
@@ -2274,11 +2332,13 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     fn apply_suggest_action(&mut self, act: SuggestAction) {
         match act {
             SuggestAction::Select(clusters) => {
-                if let Some(&first) = clusters.first() {
+                let s = read(&self.session);
+                let mut live = clusters
+                    .into_iter()
+                    .filter(|&c| !s.spike_times(c).is_empty());
+                if let Some(first) = live.next() {
                     self.selection.replace(first);
-                    for &c in &clusters[1..] {
-                        self.selection.toggle(c);
-                    }
+                    live.for_each(|c| self.selection.toggle(c));
                 }
             }
             SuggestAction::ApplyMerge { sources, target } => {
@@ -2429,6 +2489,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         };
         let actions = {
             let session = read(&self.session);
+            self.table_state
+                .visible
+                .retain(|&c| !session.spike_times(c).is_empty());
             // Depths are backend-specific and walk every spike, so they
             // come from a worker and are memoised per curation version.
             let depths_arc = self.depth_fn.and_then(|f| {
@@ -2469,9 +2532,12 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 let fr: Vec<f32> = ids
                     .clone()
                     .map(|c| {
+                        let times = session.spike_times(c);
+                        if times.is_empty() {
+                            return f32::NAN;
+                        }
                         let span = session.unit_span(c);
-                        span.metric_spikes(session.spike_times(c)).len() as f32
-                            / span.duration_seconds(rate)
+                        span.metric_spikes(times).len() as f32 / span.duration_seconds(rate)
                     })
                     .collect();
                 let depth: Vec<f32> = ids
@@ -2577,6 +2643,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         if self.loading.is_some() || self.detached.popped.is_empty() {
             return;
         }
+        self.poll_host();
         self.send_screenshot_requests(ctx);
         self.tiles_and_popouts(ctx, None);
     }
@@ -2744,10 +2811,11 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
                     ui.add_space(12.0);
                     ui.heading("Clusters");
                     // `visible` is last frame's list; one frame of lag is invisible.
+                    let live = session.n_live_clusters();
                     ui.weak(format!(
                         "{} / {}",
-                        self.table_state.visible.len(),
-                        session.n_clusters()
+                        self.table_state.visible.len().min(live),
+                        live
                     ))
                     .on_hover_text("visible / total clusters");
                 });
@@ -3374,6 +3442,20 @@ mod tests {
         read(&app.session).history_len()
     }
 
+    fn agent_merges_one_into_zero(app: &SorrelApp<StubProvider>) {
+        app.host
+            .apply(
+                Actor::Agent {
+                    client: "test".into(),
+                },
+                CurationCommand::Merge {
+                    sources: vec![ClusterId(1)],
+                    target: ClusterId(0),
+                },
+            )
+            .unwrap();
+    }
+
     #[test]
     fn merge_mode_stages_candidates_and_cancel_restores() {
         let (mut app, _d) = make_app();
@@ -3393,6 +3475,88 @@ mod tests {
         app.dispatch_intent(Intent::MergeSelection);
         assert_eq!(history_len(&app), 1);
         assert!(app.merge_mode.is_none());
+    }
+
+    #[test]
+    fn cancelling_merge_mode_prunes_the_restored_selection() {
+        let (mut app, _d) = make_app();
+        app.selection.replace(ClusterId(1));
+        app.selection.toggle(ClusterId(2));
+        app.dispatch_intent(Intent::ToggleMergeMode);
+        agent_merges_one_into_zero(&app);
+        app.poll_host();
+
+        app.dispatch_intent(Intent::ToggleMergeMode);
+        assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+    }
+
+    #[test]
+    fn merge_selection_does_not_retarget_an_emptied_first_cluster() {
+        let (mut app, _d) = make_app();
+        app.selection.replace(ClusterId(1));
+        app.selection.toggle(ClusterId(0));
+        app.selection.toggle(ClusterId(2));
+        app.dispatch_intent(Intent::ToggleMergeMode);
+        agent_merges_one_into_zero(&app);
+        let before = history_len(&app);
+
+        app.dispatch_intent(Intent::MergeSelection);
+
+        assert_eq!(history_len(&app), before);
+        let s = read(&app.session);
+        assert!(s.spike_times(ClusterId(1)).is_empty());
+        assert!(!s.spike_times(ClusterId(0)).is_empty());
+        assert!(!s.spike_times(ClusterId(2)).is_empty());
+        assert_eq!(app.selection.as_slice(), &[ClusterId(0), ClusterId(2)]);
+        assert!(app.merge_mode.is_some());
+        assert_eq!(app.status.as_ref().unwrap().0, "merge target is empty");
+    }
+
+    #[test]
+    fn inactive_popouts_poll_host_and_prune_emptied_selection() {
+        let (mut app, _d) = make_app();
+        app.detached.popped.push(Pane::Summary);
+        app.selection.replace(ClusterId(1));
+        agent_merges_one_into_zero(&app);
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1)]);
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            app.show_popouts_only(&ctx);
+        });
+
+        assert_eq!(app.selection.as_slice(), &[ClusterId(0)]);
+    }
+
+    #[test]
+    fn suggest_selection_skips_emptied_clusters_and_keeps_selection_if_none_remain() {
+        let (mut app, _d) = make_app();
+        agent_merges_one_into_zero(&app);
+        app.apply_suggest_action(SuggestAction::Select(vec![ClusterId(1), ClusterId(2)]));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+        app.apply_suggest_action(SuggestAction::Select(vec![ClusterId(1)]));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+    }
+
+    #[test]
+    fn frozen_summary_does_not_show_an_emptied_cluster() {
+        let (mut app, _d) = make_app();
+        let mut tiles = egui_tiles::Tiles::default();
+        let root = tiles.insert_pane(Pane::Summary);
+        app.tree = egui_tiles::Tree::new("frozen-summary-test", root, tiles);
+        app.frozen.insert(Pane::Summary, vec![ClusterId(1)]);
+        let ctx = egui::Context::default();
+        let shows = |app: &mut SorrelApp<StubProvider>, expected: &str| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.tiles_and_popouts(&ctx, Some(ui));
+            })
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected))
+        };
+        assert!(shows(&mut app, "Cluster 1"));
+        agent_merges_one_into_zero(&app);
+        assert!(shows(&mut app, "No selection"));
     }
 
     #[test]
@@ -3561,6 +3725,26 @@ mod tests {
         app.dispatch_intent(Intent::PrevCluster);
         app.dispatch_intent(Intent::PrevCluster);
         assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+    }
+
+    #[test]
+    fn next_cluster_skips_an_emptied_row_before_polling_host() {
+        let (mut app, _d) = make_app();
+        agent_merges_one_into_zero(&app);
+        assert!(app.table_state.visible.contains(&ClusterId(1)));
+
+        app.dispatch_intent(Intent::NextCluster);
+        assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+    }
+
+    #[test]
+    fn polling_host_prunes_visible_rows_even_with_a_live_target() {
+        let (mut app, _d) = make_app();
+        agent_merges_one_into_zero(&app);
+        app.poll_host();
+
+        assert_eq!(app.selection.as_slice(), &[ClusterId(0)]);
+        assert_eq!(app.table_state.visible, [ClusterId(0), ClusterId(2)]);
     }
 
     #[test]
@@ -3834,6 +4018,10 @@ mod tests {
             );
         }
 
+        // The Noise child is still live and can be selected.
+        app.dispatch_intent(Intent::SelectCluster(ClusterId(2)));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(2)]);
+
         // Single undo restores everything cleanly.
         app.dispatch_intent(Intent::Undo);
         {
@@ -3854,5 +4042,43 @@ mod tests {
         // Short paths are returned as-is.
         let s2 = short_path(&PathBuf::from("/a/b"));
         assert_eq!(s2, "/a/b");
+    }
+
+    #[test]
+    fn bulk_merge_without_follow_prunes_selected_source() {
+        let (mut app, _d) = make_app();
+        app.selection.replace(ClusterId(1));
+        app.selection.toggle(ClusterId(0));
+        let batch = CurationCommand::batch(vec![CurationCommand::Merge {
+            sources: vec![ClusterId(0)],
+            target: ClusterId(2),
+        }])
+        .unwrap();
+
+        assert!(app.commit(batch));
+        assert!(read(&app.session).spike_times(ClusterId(0)).is_empty());
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1)]);
+    }
+
+    #[test]
+    fn merged_empty_clusters_cannot_be_selected_and_undo_restores_them() {
+        let (mut app, _d) = make_app();
+        app.selection.replace(ClusterId(1));
+        app.selection.toggle(ClusterId(0));
+        app.dispatch_intent(Intent::MergeSelection);
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1)]);
+        assert_eq!(read(&app.session).n_live_clusters(), 2);
+
+        // Attempting to select the emptied source is ignored.
+        app.dispatch_intent(Intent::SelectCluster(ClusterId(0)));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1)]);
+        app.run_snippet(crate::snippets::Snippet::Select(vec![ClusterId(0)]));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(1)]);
+
+        // Undoing restores cluster 0 so it can be selected again.
+        app.dispatch_intent(Intent::Undo);
+        assert_eq!(read(&app.session).n_live_clusters(), 3);
+        app.dispatch_intent(Intent::SelectCluster(ClusterId(0)));
+        assert_eq!(app.selection.as_slice(), &[ClusterId(0)]);
     }
 }

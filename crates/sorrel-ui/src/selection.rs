@@ -187,28 +187,15 @@ impl SelectionSet {
     /// Replace the selection with the inclusive range between the current
     /// anchor and `c`, walking `order` — the cluster table's visible rows in
     /// their sorted, filtered order — so Shift-click selects what the user
-    /// sees between the two rows. Falls back to a raw-id range when either
-    /// end is not in `order`. With no anchor, behaves like `replace`.
+    /// sees between the two rows. If either end is missing, selects `c` alone.
     pub fn extend_to(&mut self, c: ClusterId, order: &[ClusterId]) {
-        let Some(anchor) = self.anchor else {
+        let pos = |id| order.iter().position(|&x| x == id);
+        let (Some(a), Some(b)) = (self.anchor.and_then(pos), pos(c)) else {
             return self.replace(c);
         };
-        let pos = |id| order.iter().position(|&x| x == id);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         self.items.clear();
-        match (pos(anchor), pos(c)) {
-            (Some(a), Some(b)) => {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                self.items.extend_from_slice(&order[lo..=hi]);
-            }
-            _ => {
-                let (lo, hi) = if anchor <= c {
-                    (anchor, c)
-                } else {
-                    (c, anchor)
-                };
-                self.items.extend((lo.0..=hi.0).map(ClusterId));
-            }
-        }
+        self.items.extend_from_slice(&order[lo..=hi]);
         // Anchor is preserved so consecutive extend_to operations all pivot
         // around the original click — same as phy.
         self.n_best = self.items.len();
@@ -266,10 +253,9 @@ mod tests {
         s.replace(ClusterId(4));
         s.bump(1, &order);
         assert_eq!(s.as_slice(), &[ClusterId(2)]);
-        // Target not in the table: fall back to a raw-id range.
-        s.replace(ClusterId(1));
+        // Target not in the table: select it alone instead of guessing a range.
         s.extend_to(ClusterId(3), &order);
-        assert_eq!(s.as_slice(), &[ClusterId(1), ClusterId(2), ClusterId(3)]);
+        assert_eq!(s.as_slice(), &[ClusterId(3)]);
     }
 
     #[test]

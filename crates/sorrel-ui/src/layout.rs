@@ -950,7 +950,12 @@ impl<P: DataProvider> Behavior<Pane> for ViewBehavior<'_, P> {
                 ui.ctx().viewport_id(),
             ));
         }
-        let frozen = self.frozen.get(pane).cloned();
+        let frozen = self.frozen.get(pane).map(|ids| {
+            ids.iter()
+                .copied()
+                .filter(|&c| !self.session.spike_times(c).is_empty())
+                .collect::<Vec<_>>()
+        });
         // Inner padding: views draw edge to edge in the rect they are given.
         let padded = ui.max_rect().shrink2(egui::vec2(6.0, 4.0));
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(padded));
