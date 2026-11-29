@@ -14,8 +14,12 @@ name = "sorrel"
 crate-type = ["cdylib"]
 
 [dependencies]
-sorrel-io = { path = "../sorrel-io", default-features = false, features = ["native-io"] }
-sorrel-data = { path = "../sorrel-data", default-features = false, features = ["native"] }
+sorrel-io = { path = "../sorrel-io", default-features = false, features = [
+  "native-io",
+] }
+sorrel-data = { path = "../sorrel-data", default-features = false, features = [
+  "native",
+] }
 anyhow = "1"
 serde_json = "1"
 

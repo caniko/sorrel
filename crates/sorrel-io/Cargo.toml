@@ -58,7 +58,13 @@ cc = { version = "1", optional = true }
 
 [features]
 default = ["native-io"]
-native-io = ["dep:dunce", "dep:flate2", "dep:log", "dep:memmap2", "dep:thiserror"]
+native-io = [
+  "dep:dunce",
+  "dep:flate2",
+  "dep:log",
+  "dep:memmap2",
+  "dep:thiserror",
+]
 hdf5 = [
   "native-io",
   "dep:hdf5-metno",
