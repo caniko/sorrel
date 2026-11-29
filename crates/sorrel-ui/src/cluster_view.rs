@@ -758,6 +758,11 @@ pub enum RowClick {
     Extend(ClusterId),
 }
 
+pub enum TableAction {
+    Select(RowClick),
+    Relabel(ClusterId, sorrel_data::PhyLabelOp),
+}
+
 impl RowClick {
     /// phy semantics for the Clusters panel.
     pub fn apply(self, selection: &mut SelectionSet, visible: &[ClusterId]) {
@@ -870,14 +875,14 @@ fn header_label(ui: &mut Ui, label: &str, active: bool, up: bool, right: bool) -
 /// Cluster table with click-to-sort headers and a small filter row above.
 ///
 /// Multi-select rules match phy: plain click replaces, Cmd/Ctrl-click
-/// toggles, Shift-click range-extends from the anchor. The click is
-/// returned for the caller to apply.
+/// toggles, Shift-click range-extends from the anchor. The Clusters
+/// table also offers a label menu for the individual row.
 pub fn cluster_table<P: DataProvider>(
     ui: &mut Ui,
     session: &Session<P>,
     state: &mut ClusterTableState,
     ctx: TableCtx,
-) -> Option<RowClick> {
+) -> Option<TableAction> {
     use egui_extras::{Column, TableBuilder};
 
     let TableCtx {
@@ -1059,7 +1064,7 @@ pub fn cluster_table<P: DataProvider>(
     let mut hovered = None;
     let mut draw = |ui: &mut Ui| {
         let mut clicked: Option<ClusterColumn> = None;
-        let mut picked: Option<RowClick> = None;
+        let mut picked = None;
         // Selectable cell text would swallow the row click (clicking an ID
         // started a text selection instead of selecting the cluster).
         ui.style_mut().interaction.selectable_labels = false;
@@ -1260,15 +1265,36 @@ pub fn cluster_table<P: DataProvider>(
                     }
                     // Whole-row click (phy semantics): plain replaces,
                     // Cmd/Ctrl toggles, Shift extends in table order.
-                    if row.response().clicked() {
-                        let mods = row.response().ctx.input(|inp| inp.modifiers);
-                        picked = Some(if mods.command {
+                    if r.clicked() {
+                        let mods = r.ctx.input(|inp| inp.modifiers);
+                        let click = if mods.command {
                             RowClick::Toggle(i)
                         } else if mods.shift {
                             RowClick::Extend(i)
                         } else {
                             RowClick::Replace(i)
-                        });
+                        };
+                        picked = Some(TableAction::Select(click));
+                    }
+                    if !is_similar {
+                        // A virtual table row can be reused after sorting or curation.
+                        egui::Popup::context_menu(&r)
+                            .id(r.id.with(("label", i, session.version())))
+                            .show(|ui| {
+                                use sorrel_data::PhyLabelOp::*;
+                                ui.label(format!("Label cluster {i}"));
+                                for (label, op) in [
+                                    ("Good", SetGood),
+                                    ("MUA", SetMua),
+                                    ("Noise", SetNoise),
+                                    ("Unsorted", SetUnsorted),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        picked = Some(TableAction::Relabel(i, op));
+                                        ui.close();
+                                    }
+                                }
+                            });
                     }
                 });
             });

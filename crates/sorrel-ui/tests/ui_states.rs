@@ -2440,6 +2440,52 @@ fn real_sort_keyboard_cut(polygon: bool) {
 }
 
 #[test]
+fn cluster_row_menu_relabels_only_the_clicked_cluster() {
+    if no_gpu() {
+        return;
+    }
+    let mut h = fixture("cluster-row-label", 3, egui::Theme::Dark);
+    let target = ClusterId(2);
+    let (other_labels, selection) = {
+        let session = sorrel_ui::jobs::read(h.state().session());
+        (
+            session.labels()[..2].to_vec(),
+            h.state().selected_clusters().to_vec(),
+        )
+    };
+
+    for (text, label) in [
+        ("Good", PhyLabel::Good),
+        ("Noise", PhyLabel::Noise),
+        ("Unsorted", PhyLabel::Unsorted),
+    ] {
+        let pos = h
+            .get_all_by_label("2")
+            .map(|row| row.rect())
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("cluster 2 row")
+            .center();
+        h.hover_at(pos);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_ok();
+        }
+        h.get_by_label("Label cluster 2");
+        h.get_by_label(text).click();
+        h.run_ok();
+        let session = sorrel_ui::jobs::read(h.state().session());
+        assert_eq!(session.label(target), Some(label));
+        assert_eq!(&session.labels()[..2], other_labels);
+        assert_eq!(h.state().selected_clusters(), selection);
+    }
+}
+
+#[test]
 fn features_cancel_clears_the_lasso_without_changing_cluster_membership() {
     if no_gpu() {
         return;

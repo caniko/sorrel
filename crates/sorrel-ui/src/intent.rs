@@ -53,4 +53,5 @@ pub enum MoveTarget {
     Best,
     Similar,
     All,
+    Cluster(ClusterId),
 }
