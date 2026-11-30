@@ -263,6 +263,17 @@ impl Default for WaveformParams {
     }
 }
 
+/// How bars in the CCG view trigger cross-view spike brushing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CcgBinInspectMode {
+    /// Click a bar to highlight its spikes across views (default).
+    #[default]
+    Click,
+    /// Hover a bar to preview its spikes; click to pin while moving to other views.
+    Hover,
+}
+
 /// phy `CorrelogramView` defaults.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -271,6 +282,8 @@ pub struct CcgParams {
     pub window_ms: f32,
     /// `n`: one y scale for every cell instead of per-cell.
     pub uniform: bool,
+    #[serde(default)]
+    pub bin_inspect: CcgBinInspectMode,
 }
 
 impl Default for CcgParams {
@@ -279,6 +292,7 @@ impl Default for CcgParams {
             bin_ms: 1.0,
             window_ms: 50.0,
             uniform: false,
+            bin_inspect: CcgBinInspectMode::Click,
         }
     }
 }
@@ -554,5 +568,28 @@ mod tests {
         assert_eq!(back.views.isi.log_max_ms, 5_000.0);
         assert_eq!(back.views.isi.log_n_bins, 120);
         assert_eq!(back.views.feature, prefs.views.feature);
+    }
+
+    #[test]
+    fn ccg_bin_inspect_defaults_and_round_trips() {
+        let legacy: CcgParams =
+            serde_json::from_str(r#"{"bin_ms":0.5,"window_ms":25,"uniform":true}"#).unwrap();
+        assert_eq!(legacy.bin_inspect, CcgBinInspectMode::Click);
+        assert_eq!(CcgParams::default().bin_inspect, CcgBinInspectMode::Click);
+        for (mode, name) in [
+            (CcgBinInspectMode::Click, "click"),
+            (CcgBinInspectMode::Hover, "hover"),
+        ] {
+            let prefs = CcgParams {
+                bin_inspect: mode,
+                ..legacy.clone()
+            };
+            let json = serde_json::to_value(prefs).unwrap();
+            assert_eq!(json["bin_inspect"], name);
+            let decoded: CcgParams = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.bin_inspect, mode);
+            assert_eq!(decoded.bin_ms, 0.5);
+            assert!(decoded.uniform);
+        }
     }
 }

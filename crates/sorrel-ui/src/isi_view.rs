@@ -69,8 +69,8 @@ pub(crate) fn isi_violators(times: &[SampleIndex], refractory: u64) -> (Vec<u32>
 }
 
 /// The cluster the split what-if is about: the first selected cluster that
-/// the spike brush covers, when the brush is a lasso / k-means part (not ISI
-/// violators) and leaves at least one spike outside. Returns the brushed
+/// the spike brush covers, when the brush is not diagnostic and leaves at
+/// least one spike outside. Returns the brushed
 /// local indices.
 pub(crate) fn split_target(
     brushes: &Brushes,
@@ -78,10 +78,7 @@ pub(crate) fn split_target(
     session_n: impl Fn(ClusterId) -> usize,
 ) -> Option<(ClusterId, std::sync::Arc<[u32]>)> {
     let b = brushes.spikes.as_ref()?;
-    if matches!(
-        b.source,
-        BrushSource::IsiViolators | BrushSource::Duplicates
-    ) {
+    if b.source.is_diagnostic() {
         return None;
     }
     selection.iter().find_map(|&c| {
@@ -915,6 +912,8 @@ mod tests {
         assert!(split_target(&isi, &[b], n).is_none());
         let dup = mk(BrushSource::Duplicates, b, vec![1, 2]);
         assert!(split_target(&dup, &[b], n).is_none());
+        let ccg = mk(BrushSource::CcgBin, b, vec![1, 2]);
+        assert!(split_target(&ccg, &[b], n).is_none());
         let all = mk(BrushSource::KMeansPart, b, (0..10).collect());
         assert!(
             split_target(&all, &[b], n).is_none(),

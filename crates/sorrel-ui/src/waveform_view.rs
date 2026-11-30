@@ -5,14 +5,21 @@
 //! scaling keys follow phy v2.1's `WaveformView`. Parameters live in
 //! [`WaveformParams`] so they persist with the other prefs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui};
 use sorrel_data::Session;
-use sorrel_io::{ClusterId, DataProvider, SampleIndex};
-use sorrel_render::{extract_snippet, prefetch_snippets, spike_window, TracePreproc};
+use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples};
+use sorrel_render::{
+    apply_preproc_cpu, extract_snippet, prefetch_snippets, snippet_window, spike_window,
+    TracePreproc,
+};
 
-use crate::brush::{BrushSource, TimeBrush};
+use crate::brush::{BrushSource, SpikeBrush, TimeBrush};
 use crate::feature_view::{ChannelEdit, FeatureLink};
-use crate::jobs::{JobCtx, Memo};
+use crate::jobs::{JobCtx, Memo, TraceRetries};
 use crate::layout::ViewAction;
 use crate::prefs::{WaveformMode, WaveformParams, WaveformSource};
 use crate::theme::{selection_colour, Theme};
@@ -34,6 +41,7 @@ const SLOT_K: f32 = 8.0;
 const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 2;
 /// Maximum in-time-range spikes extracted per cluster for the time-brush mean overlay.
 const MAX_TIME_BRUSH_SPIKES: usize = 800;
+const BRUSHED_LRU_CAP: usize = 16;
 
 // ---- Waveform extraction & cache ---------------------------------------
 
@@ -99,13 +107,16 @@ pub struct WaveformCache {
     frozen: Option<(WaveformMode, usize, u64, f32, f32)>,
     /// Snippets of the lassoed / k-means spikes the Features pane links in.
     linked: Option<LinkedSnippets>,
-    /// Snippets of the spike brush's split what-if part / ISI violators.
-    brushed: Option<LinkedSnippets>,
+    /// Snippets of the current spike brush, in displayed channel order.
+    brushed: Option<Arc<BrushedSnippets>>,
+    brushed_memo: Memo<BrushedKey, Arc<BrushedSnippets>>,
+    brushed_lru: Vec<(BrushedKey, Arc<BrushedSnippets>)>,
+    brushed_retries: TraceRetries<BrushedKey, Arc<BrushedSnippets>>,
     /// Snippet of the spike hovered in another view, drawn bold.
     hovered: Option<LinkedSnippets>,
     /// The split what-if: `(cluster slot, inside means, outside means)`,
     /// `[channel][sample]`, with the key they were computed for.
-    whatif: Option<(WhatIfKey, usize, WhatIfMeans)>,
+    whatif: Option<(WhatIfKey, usize, WhatIfMeans, Arc<BrushedSnippets>)>,
     /// Merge ghost: its mean through the same extraction path, as a
     /// one-cluster cache of its own (the main key stays the selection's).
     ghost: Option<Box<WaveformCache>>,
@@ -183,11 +194,184 @@ struct TimeBrushKey {
 /// Per-cluster `(mean: [channel][sample], in_range_count)` for `brushes.time`.
 type TimeBrushResult = Vec<(Vec<Vec<f32>>, usize)>;
 
-type WhatIfKey = (
-    Option<WaveformKey>,
-    (crate::brush::BrushSource, u64, usize, usize),
-    ClusterId,
-);
+type WhatIfKey = (Option<WaveformKey>, BrushedKey, ClusterId);
+
+#[derive(Clone, Debug, PartialEq)]
+struct BrushedKey {
+    brush_key: (BrushSource, u64, usize, usize),
+    clusters: Vec<ClusterId>,
+    only: Option<ClusterId>,
+    chans: Vec<usize>,
+    pre: u32,
+    post: u32,
+    cfg: TracePreproc,
+    shanks: Vec<u32>,
+}
+
+#[derive(Default)]
+struct BrushedSnippets {
+    chans: Vec<usize>,
+    snips: Vec<BrushedSnippet>,
+    incomplete: bool,
+}
+
+#[derive(Clone)]
+struct BrushedSnippet {
+    slot: usize,
+    local: u32,
+    /// Interleaved in display channel order, not probe channel order.
+    values: Vec<f32>,
+}
+
+fn compute_brushed<P: DataProvider>(
+    session: &Session<P>,
+    key: &BrushedKey,
+    brush: &SpikeBrush,
+    partial: Option<&BrushedSnippets>,
+    cancel: &AtomicBool,
+) -> Option<BrushedSnippets> {
+    if key.brush_key.1 != session.version()
+        || brush.key() != key.brush_key
+        || cancel.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let provider = &session.provider;
+    let nc = provider.n_channels() as usize;
+    if key.chans.is_empty() || key.chans.iter().any(|&ch| ch >= nc) {
+        return Some(BrushedSnippets::default());
+    }
+    let spikes: Vec<_> = key
+        .clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(slot, &c)| {
+            let times = session.spike_times(c);
+            let locals = if key.only.is_none_or(|only| only == c) {
+                brush.of(c)
+            } else {
+                &[]
+            };
+            spread(locals, MAX_LINKED_PER_CLUSTER)
+                .filter_map(move |i| times.get(i as usize).copied().map(|t| (slot, i, t)))
+        })
+        .collect();
+    let sr = session.provider.sample_rate();
+    let stored = provider.stored_snippet_window().is_some();
+    let valid: Vec<_> = spikes
+        .into_iter()
+        .filter(|&(_, _, t)| {
+            stored
+                || trace_window(provider.n_samples(), sr, t, (key.pre, key.post), key.cfg).is_some()
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let prior = |slot, local| {
+        partial.and_then(|p| {
+            let i = p
+                .snips
+                .binary_search_by_key(&(slot, local), |s| (s.slot, s.local))
+                .ok()?;
+            p.snips.get(i)
+        })
+    };
+    prefetch_snippets(
+        provider,
+        valid
+            .iter()
+            .filter_map(|&(slot, local, t)| prior(slot, local).is_none().then_some(t)),
+        (key.pre, key.post),
+        key.cfg,
+    );
+    let mut snips = Vec::new();
+    let mut incomplete = false;
+    for (i, (slot, local, t)) in valid.into_iter().enumerate() {
+        if i % 8 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(prior) = prior(slot, local) {
+            snips.push(prior.clone());
+        } else if let Some(mut values) = extract_display_snippet(
+            provider,
+            t,
+            (key.pre, key.post),
+            key.cfg,
+            &key.shanks,
+            &key.chans,
+        ) {
+            subtract_median_baseline(&mut values, key.chans.len());
+            snips.push(BrushedSnippet {
+                slot,
+                local,
+                values,
+            });
+        } else {
+            incomplete = true;
+        }
+    }
+    Some(BrushedSnippets {
+        chans: key.chans.clone(),
+        snips,
+        incomplete,
+    })
+}
+
+/// A valid snippet window can be unavailable, even if no fetch is pending
+/// by the time we inspect the result. Off-recording spikes are not misses.
+pub(crate) fn trace_window(
+    n_samples: SampleIndex,
+    sr: f32,
+    t: SampleIndex,
+    (pre, post): (u32, u32),
+    cfg: TracePreproc,
+) -> Option<(SampleIndex, u32)> {
+    let (start, len, _) = snippet_window(sr, t, pre, post, cfg);
+    (t.0 >= u64::from(pre) && start.0.checked_add(u64::from(len))? <= n_samples.0)
+        .then_some((start, len))
+}
+
+/// Read only the requested channels into the snippet buffer. CMR is the
+/// exception: its median needs the full probe (or shank) before projection.
+pub(crate) fn extract_display_snippet<P: DataProvider>(
+    provider: &P,
+    t: SampleIndex,
+    (pre, post): (u32, u32),
+    cfg: TracePreproc,
+    shanks: &[u32],
+    chans: &[usize],
+) -> Option<Vec<f32>> {
+    fn select<T: Copy>(data: &[T], nc: usize, chans: &[usize], f: impl Fn(T) -> f32) -> Vec<f32> {
+        data.chunks_exact(nc)
+            .flat_map(|row| chans.iter().map(|&ch| f(row[ch])))
+            .collect()
+    }
+    let nc = provider.n_channels() as usize;
+    if chans.is_empty() || chans.iter().any(|&ch| ch >= nc) {
+        return None;
+    }
+    if cfg.has_cmr() || provider.stored_snippet_window().is_some() {
+        let full = extract_snippet(provider, t, pre, post, cfg, shanks)?;
+        return Some(select(&full, nc, chans, |x| x));
+    }
+    let sr = provider.sample_rate();
+    let (start, len, margin) = snippet_window(sr, t, pre, post, cfg);
+    let trace = provider.trace(start, len);
+    if trace.samples.len() != len as usize * nc {
+        return None;
+    }
+    let mut values = match trace.samples.borrow() {
+        TraceSamples::I16(s) => select(s, nc, chans, f32::from),
+        TraceSamples::U16(s) => select(s, nc, chans, |v| f32::from(v) - f32::from(i16::MAX)),
+        TraceSamples::I32(s) => select(s, nc, chans, |v| v as f32),
+        TraceSamples::F32(s) => select(s, nc, chans, |v| v),
+        _ => unreachable!("borrowed trace samples"),
+    };
+    apply_preproc_cpu(&mut values, chans.len(), cfg, sr, &[]);
+    values.drain(..margin as usize * chans.len());
+    Some(values)
+}
 
 /// Snippets for `FeatureLink::spikes`, extracted once per link identity.
 #[derive(Debug)]
@@ -238,6 +422,9 @@ impl Default for WaveformCache {
             frozen: None,
             linked: None,
             brushed: None,
+            brushed_memo: Memo::default(),
+            brushed_lru: Vec::new(),
+            brushed_retries: TraceRetries::default(),
             hovered: None,
             whatif: None,
             ghost: None,
@@ -287,6 +474,10 @@ impl WaveformCache {
             self.key = None;
             self.linked = None;
             self.brushed = None;
+            self.brushed_memo.invalidate();
+            self.brushed_lru.clear();
+            self.brushed_retries = TraceRetries::default();
+            self.whatif = None;
             self.hovered = None;
             // The old all-spike result was extracted with other filters or
             // channel mapping; it must not be shown as if it were current.
@@ -311,6 +502,7 @@ impl WaveformCache {
     /// never be rendered for a newer selection.
     pub fn cancel(&mut self) {
         self.all.cancel();
+        self.brushed_memo.cancel();
         self.time_brush.cancel();
         self.time_brush_ready = false;
     }
@@ -693,13 +885,18 @@ impl WaveformCache {
     /// identity), window, preprocessing or curation version changed. Local
     /// indices address the cluster's time-sorted bucket, as in
     /// `CurationCommand::Split`.
-    pub(crate) fn ensure_linked<P: DataProvider>(
+    fn update_linked<P: DataProvider>(
         &mut self,
         session: &Session<P>,
         link: &FeatureLink,
         pre: u32,
         post: u32,
+        is_highlight_brush: bool,
     ) {
+        if is_highlight_brush {
+            self.linked = None;
+            return;
+        }
         Self::ensure_snips(
             &mut self.linked,
             self.cfg,
@@ -711,23 +908,94 @@ impl WaveformCache {
         );
     }
 
-    /// Same extraction for the spike brush's what-if part or violators.
+    /// Key-checked display-only snippets for diagnostics or the split what-if.
     fn ensure_brushed<P: DataProvider>(
         &mut self,
         session: &Session<P>,
-        spikes: &[(ClusterId, std::sync::Arc<[u32]>)],
-        pre: u32,
-        post: u32,
-    ) {
-        Self::ensure_snips(
-            &mut self.brushed,
-            self.cfg,
-            &self.shanks,
-            session,
-            spikes,
+        jobs: Option<&JobCtx<Session<P>>>,
+        target: Option<(&SpikeBrush, Option<ClusterId>)>,
+        selection: &[ClusterId],
+        chans: &[usize],
+        (pre, post): (u32, u32),
+    ) -> Option<BrushedKey> {
+        self.brushed = None;
+        let Some((brush, only)) = target.filter(|(b, _)| b.version == session.version()) else {
+            self.brushed_memo.cancel();
+            return None;
+        };
+        let key = BrushedKey {
+            brush_key: brush.key(),
+            clusters: selection.to_vec(),
+            only,
+            chans: chans.to_vec(),
             pre,
             post,
-        );
+            cfg: self.cfg,
+            shanks: self.shanks.clone(),
+        };
+        if let Some(i) = self.brushed_lru.iter().position(|(k, _)| *k == key) {
+            self.brushed_memo.cancel();
+            let entry = self.brushed_lru.remove(i);
+            self.brushed = Some(Arc::clone(&entry.1));
+            self.brushed_lru.push(entry);
+            return Some(key);
+        }
+        let now = Instant::now();
+        if !self.brushed_retries.ready(&key, now, jobs.map(|j| &j.egui)) {
+            self.brushed_memo.cancel();
+            self.brushed = self.brushed_retries.partial(&key).cloned();
+            return self.brushed.as_ref().map(|_| key);
+        }
+        let brush = brush.clone();
+        let partial = self.brushed_retries.partial(&key).cloned();
+        let built = if let Some(jobs) = jobs {
+            let request = key.clone();
+            self.brushed_memo
+                .ensure_classified(
+                    key.clone(),
+                    &jobs.session,
+                    jobs.repaint(),
+                    move |s, cancel| {
+                        compute_brushed(s, &request, &brush, partial.as_deref(), cancel)
+                            .map(Arc::new)
+                    },
+                    |r| !r.incomplete,
+                )
+                .map(|r| match r {
+                    Ok(cached) => Arc::clone(cached),
+                    Err(partial) => partial,
+                })
+        } else {
+            self.brushed_memo.cancel();
+            compute_brushed(
+                session,
+                &key,
+                &brush,
+                partial.as_deref(),
+                &AtomicBool::new(false),
+            )
+            .map(Arc::new)
+        };
+        let Some(built) = built else {
+            self.brushed = self.brushed_retries.partial(&key).cloned();
+            return self.brushed.as_ref().map(|_| key);
+        };
+        if built.incomplete {
+            let now = Instant::now();
+            let fetching = session.provider.pending_fetches() > 0;
+            self.brushed_retries
+                .missed(key.clone(), now, fetching, built, |r| r.snips.len());
+            self.brushed_retries.ready(&key, now, jobs.map(|j| &j.egui));
+            self.brushed = self.brushed_retries.partial(&key).cloned();
+            return Some(key);
+        }
+        self.brushed_retries.clear(&key);
+        if self.brushed_lru.len() == BRUSHED_LRU_CAP {
+            self.brushed_lru.remove(0);
+        }
+        self.brushed = Some(Arc::clone(&built));
+        self.brushed_lru.push((key.clone(), built));
+        Some(key)
     }
 
     /// The hovered spike (a one-spike list, or none) through the same path.
@@ -826,13 +1094,23 @@ impl WaveformCache {
         cluster: ClusterId,
         slot: usize,
         nc: usize,
-        snippet_len: usize,
+        brushed_key: BrushedKey,
     ) {
-        let key = (self.key.clone(), brush.key(), cluster);
-        if self.whatif.as_ref().is_some_and(|w| w.0 == key) {
+        let snippet_len = (brushed_key.pre + brushed_key.post + 1) as usize;
+        let key = (self.key.clone(), brushed_key, cluster);
+        let Some(brushed) = &self.brushed else { return };
+        if self
+            .whatif
+            .as_ref()
+            .is_some_and(|w| w.0 == key && Arc::ptr_eq(&w.3, brushed))
+        {
             return;
         }
-        let inside = self.brushed.iter().flat_map(|l| &l.snips);
+        let inside = brushed
+            .snips
+            .iter()
+            .filter(|s| s.slot == slot)
+            .map(|s| &s.values);
         let stride = (session.spike_times(cluster).len() / self.n_spikes.max(1)).max(1);
         let outside = self
             .snippets
@@ -842,10 +1120,10 @@ impl WaveformCache {
             .enumerate()
             .filter(|(j, _)| !brush.contains(cluster, (j * stride) as u32));
         let means = [
-            mean_of(inside, nc, snippet_len),
+            mean_of(inside, key.1.chans.len(), snippet_len),
             mean_of(outside.map(|(_, s)| s), nc, snippet_len),
         ];
-        self.whatif = Some((key, slot, means));
+        self.whatif = Some((key, slot, means, Arc::clone(brushed)));
     }
 
     /// The merge ghost's `[channel][sample]` mean, extracted once per
@@ -1452,6 +1730,8 @@ fn waveform_view_impl<P: DataProvider>(
 ) {
     if selection.is_empty() {
         cache.clear_all();
+        cache.brushed = None;
+        cache.brushed_memo.cancel();
         cache.time_brush.cancel();
         cache.time_brush_ready = false;
         ui.label("no selection");
@@ -1465,6 +1745,8 @@ fn waveform_view_impl<P: DataProvider>(
     let nc = session.provider.n_channels() as usize;
     if nc == 0 || snippet_len < 3 {
         cache.clear_all();
+        cache.brushed = None;
+        cache.brushed_memo.cancel();
         cache.time_brush.cancel();
         cache.time_brush_ready = false;
         ui.label("no channels");
@@ -1517,65 +1799,6 @@ fn waveform_view_impl<P: DataProvider>(
 
     cache.set_n_spikes(params.n_spikes);
     cache.ensure(session, selection, pre, post);
-    cache.ensure_linked(session, link, pre, post);
-    // Spike brush: the split what-if's inside part (lasso / k-means) or the
-    // ISI violators of every selected cluster, drawn as ink; and the merge
-    // ghost's mean.
-    // Only a brush of this curation version: its indices are bucket
-    // positions (`Brushes::sync` drops older ones at the start of a frame).
-    let current = brushes.synced.is_none_or(|v| v == session.version());
-    let brush = brushes
-        .spikes
-        .as_ref()
-        .filter(|b| b.version == session.version());
-    let is_highlight_brush = brush.is_some_and(|b| {
-        matches!(
-            b.source,
-            BrushSource::IsiViolators | BrushSource::Duplicates
-        )
-    });
-    let whatif = if is_highlight_brush {
-        None
-    } else {
-        crate::isi_view::split_target(brushes, selection, |c| session.spike_times(c).len())
-            .filter(|_| brush.is_some())
-    };
-    let brushed: Vec<_> = match (brush, &whatif) {
-        (_, Some((c, idx))) => vec![(*c, std::sync::Arc::clone(idx))],
-        (Some(b), None)
-            if matches!(
-                b.source,
-                BrushSource::IsiViolators | BrushSource::Duplicates
-            ) =>
-        {
-            b.spikes
-                .iter()
-                .filter(|(c, _)| selection.contains(c))
-                .cloned()
-                .collect()
-        }
-        _ => Vec::new(),
-    };
-    cache.ensure_brushed(session, &brushed, pre, post);
-    // The spike hovered in Features / Amplitudes / ..., when it is one of
-    // the selected clusters' (bold accent).
-    let hovered = brushes
-        .hover
-        .filter(|h| current && selection.contains(&h.cluster))
-        .map(|h| (h.cluster, h.local));
-    cache.ensure_hovered(session, hovered, pre, post);
-    match (brush, &whatif) {
-        (Some(b), Some((c, _))) if selection.contains(c) => {
-            let slot = selection.iter().position(|x| x == c).unwrap_or(0);
-            cache.ensure_whatif(session, b, *c, slot, nc, snippet_len);
-        }
-        _ => cache.whatif = None,
-    }
-    let ghost = match brushes.ghost {
-        Some(crate::brush::Ghost::Merge(g)) if !selection.contains(&g) => Some(g),
-        _ => None,
-    };
-    cache.ensure_ghost(session, ghost, pre, post);
     let geometry_available = geometry.len() == nc;
     params.max_channels = params.max_channels.clamp(1, nc);
     let peak = cache
@@ -1588,6 +1811,51 @@ fn waveform_view_impl<P: DataProvider>(
         .or_else(|| cache.peak_channel(0))
         .unwrap_or(0);
     let chans = display_channels(nc, peak, geometry, shanks, params.max_channels);
+    // Spike brush: the split what-if's inside part, or diagnostic spikes
+    // of every selected cluster drawn as ink.
+    // Only a brush of this curation version: its indices are bucket
+    // positions (`Brushes::sync` drops older ones at the start of a frame).
+    let current = brushes.synced.is_none_or(|v| v == session.version());
+    let brush = brushes
+        .spikes
+        .as_ref()
+        .filter(|b| b.version == session.version());
+    let is_highlight_brush = brush.is_some_and(|b| b.source.is_diagnostic());
+    cache.update_linked(session, link, pre, post, is_highlight_brush);
+    let whatif = if is_highlight_brush {
+        None
+    } else {
+        crate::isi_view::split_target(brushes, selection, |c| session.spike_times(c).len())
+            .filter(|_| brush.is_some())
+    };
+    let target = brush
+        .filter(|_| mode != WaveformMode::Templates && (is_highlight_brush || whatif.is_some()))
+        .map(|b| (b, whatif.as_ref().map(|(c, _)| *c)));
+    let brushed_key = cache.ensure_brushed(session, jobs, target, selection, &chans, (pre, post));
+    if let (None, Some(key)) = (jobs, &brushed_key) {
+        cache
+            .brushed_retries
+            .ready(key, Instant::now(), Some(ui.ctx()));
+    }
+    // The spike hovered in Features / Amplitudes / ..., when it is one of
+    // the selected clusters' (bold accent).
+    let hovered = brushes
+        .hover
+        .filter(|h| current && selection.contains(&h.cluster))
+        .map(|h| (h.cluster, h.local));
+    cache.ensure_hovered(session, hovered, pre, post);
+    match (brush, &whatif, brushed_key) {
+        (Some(b), Some((c, _)), Some(key)) => {
+            let slot = selection.iter().position(|x| x == c).unwrap_or(0);
+            cache.ensure_whatif(session, b, *c, slot, nc, key);
+        }
+        _ => cache.whatif = None,
+    }
+    let ghost = match brushes.ghost {
+        Some(crate::brush::Ghost::Merge(g)) if !selection.contains(&g) => Some(g),
+        _ => None,
+    };
+    cache.ensure_ghost(session, ghost, pre, post);
 
     // All-spike extraction starts only once the shared channel set is known,
     // so comparisons keep one four-channel layout. The worker is keyed
@@ -1848,6 +2116,9 @@ fn waveform_view_impl<P: DataProvider>(
     }
     ui.add(egui::Label::new(egui::RichText::new(link_hint(&link.set)).small().weak()).truncate())
         .on_hover_text(link_legend(link, params.pc_shapes));
+    if mode == WaveformMode::Templates && is_highlight_brush {
+        ui.weak("Switch to spikes + mean or mean to see brushed spikes.");
+    }
     if mode != WaveformMode::Templates {
         if let Some(tb) = brushes.time {
             if let Some(res) = cache.time_brush_current() {
@@ -2364,22 +2635,32 @@ impl<P: DataProvider> Ctx<'_, P> {
                 painter.add(egui::Shape::line(pts, thin));
             }
         }
-        // Brushed spikes (ISI violators; the split's inside part draws as
+        // Diagnostic spikes (the split's inside part draws as
         // the dashed mean below), thin ink under the means.
-        if !self.cache.whatif_on() {
-            let ink = if theme.dark {
-                Color32::from_white_alpha(200)
+        if let Some((brushed, ch_idx)) = cache
+            .brushed
+            .as_ref()
+            .filter(|_| !cache.whatif_on())
+            .and_then(|b| b.chans.iter().position(|&c| c == ch).map(|i| (b, i)))
+        {
+            let (width, alpha): (f32, u8) = if brushed.snips.len() <= 16 {
+                (1.15, 230)
             } else {
-                Color32::from_black_alpha(200)
+                (0.85, 200)
             };
-            for snip in self.cache.brushed.iter().flat_map(|l| &l.snips) {
-                let pts: Vec<Pos2> = (0..self.snippet_len)
-                    .map(|t| {
-                        let x = sub.left() + sub.width() * t as f32 / last;
-                        Pos2::new(x, base - snip[t * self.nc + ch] * y_scale)
-                    })
+            let ink = if theme.dark {
+                Color32::from_white_alpha(alpha)
+            } else {
+                Color32::from_black_alpha(alpha)
+            };
+            for snip in &brushed.snips {
+                let pts: Vec<Pos2> = snip
+                    .values
+                    .chunks_exact(brushed.chans.len())
+                    .enumerate()
+                    .map(|(t, row)| map(snip.slot, t as f32 / last, row[ch_idx]))
                     .collect();
-                painter.add(egui::Shape::line(pts, Stroke::new(0.8_f32, ink)));
+                painter.add(egui::Shape::line(pts, Stroke::new(width, ink)));
             }
         }
         // The spike hovered in another view: one bold accent waveform.
@@ -2454,27 +2735,32 @@ impl<P: DataProvider> Ctx<'_, P> {
                 }
             }
             // Split what-if: inside dashed, outside dotted, same colour.
-            if let Some((_, slot, [inside, outside])) = &cache.whatif {
+            if let Some((key, slot, [inside, outside], _)) = &cache.whatif {
                 if *slot == ci {
                     let col = selection_colour(ci).gamma_multiply(fade);
-                    let line = |m: &Vec<Vec<f32>>| -> Vec<Pos2> {
-                        m.get(ch)
-                            .map(|m| {
-                                m.iter()
-                                    .enumerate()
-                                    .map(|(t, &v)| map(k, t as f32 / last, v))
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                    let line = |m: Option<&Vec<f32>>| -> Vec<Pos2> {
+                        m.map(|m| {
+                            m.iter()
+                                .enumerate()
+                                .map(|(t, &v)| map(k, t as f32 / last, v))
+                                .collect()
+                        })
+                        .unwrap_or_default()
                     };
                     painter.extend(egui::Shape::dashed_line(
-                        &line(inside),
+                        &line(
+                            key.1
+                                .chans
+                                .iter()
+                                .position(|&c| c == ch)
+                                .and_then(|i| inside.get(i)),
+                        ),
                         Stroke::new(mean_width, col),
                         5.0,
                         3.0,
                     ));
                     painter.extend(egui::Shape::dotted_line(
-                        &line(outside),
+                        &line(outside.get(ch)),
                         col,
                         3.0,
                         mean_width * 0.5,
@@ -2744,11 +3030,388 @@ pub(crate) mod stored_test {
         assert_eq!(p.reads.load(Ordering::Relaxed), 10);
         assert!(cache.cfg.is_off() && cache.shanks.is_empty());
     }
+
+    #[test]
+    fn ccg_brush_reads_stored_waveforms_without_a_trace() {
+        let (session, _dir) = session(4);
+        let cluster = ClusterId(0);
+        let brush =
+            SpikeBrush::new(BrushSource::CcgBin, session.version(), [(cluster, vec![1])]).unwrap();
+        let mut cache = WaveformCache::new();
+        cache
+            .ensure_brushed(
+                &session,
+                None,
+                Some((&brush, None)),
+                &[cluster],
+                &[0],
+                waveform_window(&session.provider),
+            )
+            .unwrap();
+        let snippets = cache.brushed.as_ref().unwrap();
+        assert_eq!(session.provider.read_count(), 1);
+        assert_eq!(snippets.snips.len(), 1);
+        assert_eq!(snippets.snips[0].local, 1);
+        assert_eq!(snippets.snips[0].values[7], -2.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_trace {
+    use super::*;
+    use sorrel_data::{session::ApplyPhyLabel, CurationCommand, Journal, PhyLabelOp};
+    use sorrel_io::TraceSlice;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    pub struct TestTrace {
+        values: [f32; 256],
+        pub unavailable: AtomicU64,
+        pub pending: AtomicUsize,
+        pub reads: AtomicUsize,
+    }
+
+    pub fn trace_session(path: &std::path::Path) -> Session<TestTrace> {
+        let provider = TestTrace {
+            values: std::array::from_fn(|i| ((i * i + i * 11) % 53) as f32),
+            unavailable: AtomicU64::new(0),
+            pending: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        };
+        Session::new(provider, Journal::open_or_create(path, 0, 2).unwrap())
+    }
+
+    pub fn edit(s: &mut Session<TestTrace>) {
+        s.dispatch(CurationCommand::Merge {
+            sources: vec![ClusterId(1)],
+            target: ClusterId(0),
+        })
+        .unwrap();
+    }
+
+    impl DataProvider for TestTrace {
+        type Label = u8;
+        fn sample_rate(&self) -> f32 {
+            1000.0
+        }
+        fn n_channels(&self) -> u32 {
+            4
+        }
+        fn n_samples(&self) -> SampleIndex {
+            64.into()
+        }
+        fn n_clusters(&self) -> u32 {
+            2
+        }
+        fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+            if c.0 == 0 {
+                &[
+                    SampleIndex(0),
+                    SampleIndex(10),
+                    SampleIndex(20),
+                    SampleIndex(30),
+                    SampleIndex(63),
+                ]
+            } else {
+                &[SampleIndex(40), SampleIndex(50)]
+            }
+        }
+        fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let samples =
+                if start.0 < 64 && self.unavailable.load(Ordering::Relaxed) & (1 << start.0) == 0 {
+                    let s = start.0 as usize * 4;
+                    &self.values[s..(s + len as usize * 4).min(self.values.len())]
+                } else {
+                    &[][..]
+                };
+            TraceSlice {
+                start,
+                n_channels: 4,
+                samples: TraceSamples::F32(samples),
+            }
+        }
+        fn pending_fetches(&self) -> usize {
+            self.pending.load(Ordering::Relaxed)
+        }
+        fn initial_labels(&self) -> Vec<Self::Label> {
+            vec![0; 2]
+        }
+    }
+
+    impl ApplyPhyLabel for TestTrace {
+        fn label_from_op(_: PhyLabelOp) -> Self::Label {
+            0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ccg_brush_paints_individual_spikes_in_both_waveform_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_trace::trace_session(&dir.path().join("journal"));
+        let selection = [ClusterId(0)];
+        let brushes = crate::brush::Brushes {
+            spikes: SpikeBrush::new(
+                BrushSource::CcgBin,
+                session.version(),
+                [(selection[0], vec![1, 2])],
+            ),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut cache = WaveformCache::default();
+        let mut actions = Vec::new();
+        for mode in [WaveformMode::Waveforms, WaveformMode::Mean] {
+            let mut params = WaveformParams {
+                mode,
+                source: WaveformSource::Sampled,
+                max_channels: 1,
+                ..Default::default()
+            };
+            let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    waveform_view(
+                        ui,
+                        &session,
+                        &selection,
+                        &[],
+                        &[],
+                        &mut cache,
+                        &mut params,
+                        &FeatureLink::default(),
+                        &brushes,
+                        &mut actions,
+                    );
+                });
+            });
+            assert!(cache.whatif.is_none(), "{mode:?}");
+            // The diagnostic waveform ink is a 1.15 px path per spike.
+            let ink = frame
+                .shapes
+                .iter()
+                .filter(
+                    |s| matches!(&s.shape, egui::Shape::Path(path) if path.stroke.width == 1.15),
+                )
+                .count();
+            assert_eq!(ink, 2, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn synchronous_waveform_view_schedules_a_delayed_repaint_for_missing_brush_ink() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_trace::trace_session(&dir.path().join("journal"));
+        let selection = [ClusterId(0)];
+        session
+            .provider
+            .unavailable
+            .store(1 << 19, Ordering::Relaxed);
+        let brushes = crate::brush::Brushes {
+            spikes: SpikeBrush::new(
+                BrushSource::CcgBin,
+                session.version(),
+                [(selection[0], vec![1, 2])],
+            ),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut cache = WaveformCache::default();
+        let mut params = WaveformParams {
+            source: WaveformSource::Sampled,
+            mode: WaveformMode::Waveforms,
+            ..Default::default()
+        };
+        let link = FeatureLink::default();
+        let mut actions = Vec::new();
+        let mut frame = || {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    waveform_view(
+                        ui,
+                        &session,
+                        &selection,
+                        &[],
+                        &[],
+                        &mut cache,
+                        &mut params,
+                        &link,
+                        &brushes,
+                        &mut actions,
+                    );
+                });
+            })
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        // Let initialization repaints settle before checking the idle delay.
+        assert!((0..5).any(|_| {
+            let delay = frame();
+            delay > Duration::ZERO && delay <= Duration::from_millis(100)
+        }));
+        assert!(cache.brushed.as_ref().unwrap().incomplete);
+    }
+
+    #[test]
+    fn brushed_waveforms_keep_valid_windows_retry_misses_and_stop_at_the_cap() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let s = test_trace::trace_session(&dir.path().join("journal"));
+        let selection = [ClusterId(0)];
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            s.version(),
+            [(selection[0], vec![0, 1, 2, 4, 999])],
+        )
+        .unwrap();
+        let mut cache = WaveformCache::default();
+        let target = Some((&brush, None));
+        s.provider.unavailable.store(1 << 19, Ordering::Relaxed);
+        let key = cache
+            .ensure_brushed(&s, None, target, &selection, &[2, 0], (1, 1))
+            .unwrap();
+        let partial = Arc::clone(cache.brushed.as_ref().unwrap());
+        assert!(partial.incomplete);
+        assert_eq!(
+            partial.snips.iter().map(|w| w.local).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(s.provider.reads.load(Ordering::Relaxed), 2);
+        assert!(cache.brushed_lru.is_empty() && cache.brushed_memo.last().is_none());
+
+        // The missing window becomes available while a different window is
+        // no longer resident. A prior successful snippet need not be reread.
+        s.provider.unavailable.store(1 << 9, Ordering::Relaxed);
+        s.provider.pending.store(1, Ordering::Relaxed); // unrelated fetch
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.brushed_lru.is_empty() {
+            assert!(Instant::now() < deadline);
+            cache.ensure_brushed(&s, None, target, &selection, &[2, 0], (1, 1));
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.brushed_lru[0].0, key);
+        assert_eq!(
+            cache
+                .brushed
+                .as_ref()
+                .unwrap()
+                .snips
+                .iter()
+                .map(|w| w.local)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(s.provider.reads.load(Ordering::Relaxed), 3);
+
+        // A new display key can fail persistently without repainting or
+        // reading that window every frame after its budget is exhausted.
+        s.provider.pending.store(0, Ordering::Relaxed);
+        s.provider.unavailable.store(1 << 19, Ordering::Relaxed);
+        let k = cache
+            .ensure_brushed(&s, None, target, &selection, &[3], (1, 1))
+            .unwrap();
+        let partial = cache.brushed.as_ref().unwrap().clone();
+        let mut time = Instant::now() - Duration::from_secs(100);
+        while !cache.brushed_retries.exhausted(&k) {
+            cache
+                .brushed_retries
+                .missed(k.clone(), time, false, partial.clone(), |r| r.snips.len());
+            time += Duration::from_secs(5);
+        }
+        let reads = s.provider.reads.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            cache.ensure_brushed(&s, None, target, &selection, &[3], (1, 1));
+            assert!(Arc::ptr_eq(cache.brushed.as_ref().unwrap(), &partial));
+        }
+        assert_eq!(s.provider.reads.load(Ordering::Relaxed), reads);
+        assert_eq!(cache.brushed_lru.len(), 1);
+    }
+
+    #[test]
+    fn brushed_waveform_worker_cannot_cache_a_new_version_under_the_undo_key() {
+        use sorrel_data::CurationCommand;
+        use std::sync::RwLock;
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = test_trace::trace_session(&dir.path().join("snapshot"));
+        let mut edited = test_trace::trace_session(&dir.path().join("edited"));
+        test_trace::edit(&mut edited);
+        assert_ne!(snapshot.version(), edited.version());
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(edited)),
+            egui: egui::Context::default(),
+        };
+        let selection = [ClusterId(0)];
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            snapshot.version(),
+            [(selection[0], vec![1])],
+        )
+        .unwrap();
+        let mut cache = WaveformCache::default();
+        let ensure = |cache: &mut WaveformCache| {
+            cache.ensure_brushed(
+                &snapshot,
+                Some(&jobs),
+                Some((&brush, None)),
+                &selection,
+                &[2],
+                (1, 1),
+            )
+        };
+        assert!(ensure(&mut cache).is_none());
+        cache.brushed_memo.settle_test_job();
+        assert!(cache.brushed_memo.last().is_none() && cache.brushed_lru.is_empty());
+        crate::jobs::write(&jobs.session)
+            .dispatch(CurationCommand::Undo)
+            .unwrap();
+        assert!(ensure(&mut cache).is_none());
+        cache.brushed_memo.settle_test_job();
+        assert!(ensure(&mut cache).is_some());
+        assert_eq!(cache.brushed.as_ref().unwrap().snips.len(), 1);
+    }
+
+    #[test]
+    fn split_whatif_means_use_display_order_only_for_inside_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = test_trace::trace_session(&dir.path().join("journal"));
+        let cluster = ClusterId(0);
+        let brush =
+            SpikeBrush::new(BrushSource::FeatureLasso, s.version(), [(cluster, vec![0])]).unwrap();
+        let key = BrushedKey {
+            brush_key: brush.key(),
+            clusters: vec![cluster],
+            only: Some(cluster),
+            chans: vec![3, 1],
+            pre: 1,
+            post: 1,
+            cfg: TracePreproc::Off,
+            shanks: Vec::new(),
+        };
+        let mut cache = WaveformCache {
+            snippets: vec![vec![vec![900.0; 12], (0..12).map(|i| i as f32).collect()]],
+            brushed: Some(Arc::new(BrushedSnippets {
+                chans: vec![3, 1],
+                incomplete: false,
+                snips: vec![BrushedSnippet {
+                    slot: 0,
+                    local: 0,
+                    values: vec![30., 10., 31., 11., 32., 12.],
+                }],
+            })),
+            ..Default::default()
+        };
+        cache.ensure_whatif(&s, &brush, cluster, 0, 4, key);
+        let (_, slot, [inside, outside], _) = cache.whatif.unwrap();
+        assert_eq!(slot, 0);
+        assert_eq!(inside, [vec![30., 31., 32.], vec![10., 11., 12.]]);
+        assert_eq!(outside[3], [3., 7., 11.]);
+        assert_eq!(outside[1], [1., 5., 9.]);
+    }
 
     #[test]
     fn texture_upload_progress_waits_for_all_channels_but_not_empty_clusters() {
@@ -3164,6 +3827,161 @@ mod tests {
         assert_eq!(mean[0][7], -2.5);
         assert_eq!(mean[0][8], 1.5);
         assert!(mean[1].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn diagnostic_snippets_are_async_slot_aware_and_reused_by_display_key() {
+        use std::sync::{atomic::AtomicUsize, RwLock};
+        use std::time::{Duration, Instant};
+
+        struct Provider {
+            samples: [f32; 384],
+            reads: AtomicUsize,
+            prefetched: AtomicUsize,
+        }
+        impl DataProvider for Provider {
+            type Label = u8;
+            fn sample_rate(&self) -> f32 {
+                1000.0
+            }
+            fn n_channels(&self) -> u32 {
+                6
+            }
+            fn n_samples(&self) -> SampleIndex {
+                64.into()
+            }
+            fn n_clusters(&self) -> u32 {
+                2
+            }
+            fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+                match c.0 {
+                    0 => &[SampleIndex(10), SampleIndex(18)],
+                    _ => &[SampleIndex(30), SampleIndex(48)],
+                }
+            }
+            fn trace(&self, start: SampleIndex, len: u32) -> sorrel_io::TraceSlice<'_> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let offset = start.0 as usize * 6;
+                sorrel_io::TraceSlice {
+                    start,
+                    n_channels: 6,
+                    samples: TraceSamples::F32(&self.samples[offset..offset + len as usize * 6]),
+                }
+            }
+            fn prefetch(&self, windows: &[(SampleIndex, u32)]) {
+                self.prefetched.store(windows.len(), Ordering::Relaxed);
+            }
+            fn initial_labels(&self) -> Vec<u8> {
+                vec![0; 2]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = sorrel_data::Journal::open(&dir.path().join("journal")).unwrap();
+        let provider = Provider {
+            samples: std::array::from_fn(|i| ((i * i + 9 * i) % 47) as f32),
+            reads: AtomicUsize::new(0),
+            prefetched: AtomicUsize::new(0),
+        };
+        let session = Session::new(provider, journal);
+        let chans = [4, 1];
+        let shanks = [0, 0, 0, 1, 1, 1];
+        for cfg in [
+            TracePreproc::Off,
+            TracePreproc::Hp(120.0),
+            TracePreproc::Cmr,
+            TracePreproc::HpAndCmr(120.0),
+        ] {
+            let full = extract_snippet(&session.provider, 30.into(), 1, 1, cfg, &shanks).unwrap();
+            let selected =
+                extract_display_snippet(&session.provider, 30.into(), (1, 1), cfg, &shanks, &chans)
+                    .unwrap();
+            let expected: Vec<_> = full
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .flat_map(|row| [row[4], row[1]])
+                .collect();
+            assert_eq!(selected, expected, "{cfg:?}");
+        }
+        let first_reads = session.provider.reads.load(Ordering::Relaxed);
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(session)),
+            egui: egui::Context::default(),
+        };
+        let session = crate::jobs::read(&jobs.session);
+        let selection = [ClusterId(1), ClusterId(0)];
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            session.version(),
+            [(selection[0], vec![1]), (selection[1], vec![0, 1])],
+        )
+        .unwrap();
+        let mut cache = WaveformCache::default();
+        let target = Some((&brush, None));
+        assert!(cache
+            .ensure_brushed(&session, Some(&jobs), target, &selection, &chans, (1, 1))
+            .is_none());
+        assert!(cache.brushed.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache
+            .ensure_brushed(&session, Some(&jobs), target, &selection, &chans, (1, 1))
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let snippets = Arc::clone(cache.brushed.as_ref().unwrap());
+        assert_eq!(snippets.chans, chans);
+        assert_eq!(
+            snippets.snips.iter().map(|s| s.slot).collect::<Vec<_>>(),
+            [0, 1, 1]
+        );
+        assert!(snippets
+            .snips
+            .iter()
+            .all(|s| s.values.len() == 3 * chans.len()));
+        assert_eq!(session.provider.prefetched.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            session.provider.reads.load(Ordering::Relaxed),
+            first_reads + 3
+        );
+        cache.ensure_brushed(&session, None, None, &selection, &chans, (1, 1));
+        cache.ensure_brushed(&session, None, target, &selection, &chans, (1, 1));
+        assert!(Arc::ptr_eq(cache.brushed.as_ref().unwrap(), &snippets));
+        assert_eq!(
+            session.provider.reads.load(Ordering::Relaxed),
+            first_reads + 3
+        );
+
+        let link = FeatureLink {
+            version: session.version(),
+            spikes: brush.spikes.clone(),
+            ..Default::default()
+        };
+        let before = session.provider.reads.load(Ordering::Relaxed);
+        cache.update_linked(&session, &link, 1, 1, brush.source.is_diagnostic());
+        assert!(cache.linked.is_none());
+        assert_eq!(session.provider.reads.load(Ordering::Relaxed), before);
+
+        assert!(cache
+            .ensure_brushed(&session, Some(&jobs), target, &selection, &[0], (1, 1))
+            .is_none());
+        assert!(
+            cache.brushed.is_none(),
+            "don't draw old channels while the new key loads"
+        );
+        cache.cancel();
+        assert!(!cache.brushed_memo.pending());
+        cache.set_preproc(&session.provider, TracePreproc::Cmr, &shanks);
+        assert!(cache.brushed_memo.last().is_none() && cache.brushed_lru.is_empty());
+        // A cold synchronous request still works without an app job context.
+        assert!(cache
+            .ensure_brushed(&session, None, target, &selection, &[3], (1, 1))
+            .is_some());
+        let got = cache.brushed.as_ref().unwrap();
+        assert_eq!(got.chans, [3]);
+        assert!(got.snips.iter().all(|s| s.values.len() == 3));
     }
 
     #[test]

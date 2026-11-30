@@ -197,14 +197,27 @@ pub fn param_bar(
     primary: impl FnOnce(&mut Ui),
     secondary: impl FnOnce(&mut Ui),
 ) {
+    param_bar_with_trailing(ui, caption, primary, secondary, |_| {});
+}
+
+pub(crate) fn param_bar_with_trailing(
+    ui: &mut Ui,
+    caption: &str,
+    primary: impl FnOnce(&mut Ui),
+    secondary: impl FnOnce(&mut Ui),
+    trailing: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
         primary(ui);
-        ui.menu_button("⚙", |ui| {
-            ui.set_min_width(180.0);
-            secondary(ui);
-        })
-        .response
-        .on_hover_text("More settings");
+        ui.push_id("param-bar-settings", |ui| {
+            ui.menu_button("⚙", |ui| {
+                ui.set_min_width(180.0);
+                secondary(ui);
+            })
+            .response
+            .on_hover_text("More settings");
+        });
+        trailing(ui);
         if !caption.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(caption).small().weak()).truncate())
@@ -2386,6 +2399,11 @@ pub fn quality_view<P: DataProvider>(
     brushes: &crate::brush::Brushes,
 ) {
     let theme = Theme::from_ui(ui);
+    let has_features = session.has_pc_features();
+    let show_pairwise = (2..=6).contains(&selection.len()) && has_features;
+    if !show_pairwise {
+        cache.pairwise_memo.cancel();
+    }
     if selection.is_empty() {
         ui.label("no selection");
         return;
@@ -2393,13 +2411,13 @@ pub fn quality_view<P: DataProvider>(
     // Split what-if for a lasso / k-means brush: delta rows under its cluster.
     let split = crate::isi_view::split_preview(ui, session, jobs, brushes, selection);
     let Some(rows) = cache.ensure(session, selection, jobs) else {
+        cache.pairwise_memo.cancel();
         ui.horizontal(|ui| {
             ui.spinner();
             ui.weak("computing quality metrics in the background…");
         });
         return;
     };
-    let has_features = session.has_pc_features();
     // Caption first: below the table it wrapped at the table's width and
     // was clipped by the pane.
     ui.add(
@@ -2569,9 +2587,9 @@ pub fn quality_view<P: DataProvider>(
         });
     });
 
-    if (2..=6).contains(&selection.len()) && has_features {
+    if show_pairwise {
         ui.add_space(8.0);
-        egui::CollapsingHeader::new("Pairwise separation")
+        let section = egui::CollapsingHeader::new("Pairwise separation")
             .default_open(true)
             .show(ui, |ui| {
                 let Some(pairs) = cache.ensure_pairwise(session, selection, jobs) else {
@@ -2640,6 +2658,9 @@ pub fn quality_view<P: DataProvider>(
                         });
                     });
             });
+        if section.body_returned.is_none() {
+            cache.pairwise_memo.cancel();
+        }
     }
 }
 

@@ -32,10 +32,10 @@ use sorrel_compute::convex_hull_3d;
 use sorrel_data::{Session, SpikeDepths, UnitOrigin};
 use sorrel_io::{ClusterId, DataProvider};
 
-use crate::brush::{Brushes, Ghost, HoverSpike};
+use crate::brush::{BrushSource, Brushes, Ghost, SpikeBrush, TimeBrush};
 use crate::feature_view::{
-    compute, dim_label, labels_for, score_rows, separation, Dim, FeatureKey, FeatureSet, Labels,
-    BACKGROUND,
+    compute, dim_label, hover_spike, labels_for, score_rows, separation, Dim, FeatureKey,
+    FeatureMemo, FeaturePoint, FeatureSet, Labels, MissingBasis, BACKGROUND, SYNC_BRUSH_LIMIT,
 };
 use crate::jobs::{JobCtx, Memo};
 use crate::lasso::{AxisId, LimitOp};
@@ -43,6 +43,7 @@ use crate::prefs::FeatureBasis;
 use crate::theme::{selection_colour, viridis, Theme};
 use crate::wgpu_raster::pack_rgba;
 use crate::wgpu_scene3d::{Orbit, Point3, Scene3d, Scene3dCallback, Vert3};
+use crate::widgets::time_key;
 
 /// Three dimensions of the set (indices into [`FeatureSet::dim`], ascending).
 type Triple = [usize; 3];
@@ -82,6 +83,8 @@ pub(crate) struct Overlay<'a> {
     pub km_parts: Option<&'a [Vec<usize>]>,
     /// The focused 2-D cell's (x, y) dims: what the pin holds.
     pub focus: (Dim, Dim),
+    /// Raw features for brushed spikes missing from the base sample.
+    pub brushed: Option<&'a FeatureSet>,
 }
 
 /// What the triple scores tell apart.
@@ -140,41 +143,64 @@ pub(crate) struct View3dState {
     /// Every triple of the set, best first.
     scores: Memo<ScoreKey, Arc<Vec<Scored>>>,
     /// Pre-split parent hulls, one job per parent.
-    ghosts: HashMap<ClusterId, Memo<FeatureKey, Arc<FeatureSet>>>,
+    ghosts: HashMap<ClusterId, FeatureMemo>,
     /// The merge candidate being previewed (Similar / Suggest hover).
-    merge_ghost: Memo<FeatureKey, Arc<FeatureSet>>,
+    merge_ghost: FeatureMemo,
     /// The set with the space axes, for `(set generation, depths identity)`.
     space: Option<((u64, usize), Arc<FeatureSet>)>,
     /// Channels of the triple on screen as of the last frame.
     shown_channels: Vec<u32>,
     /// The spike under the pointer: what it was computed for, and the point.
-    pick: Option<(PickKey, Option<usize>)>,
+    pick: Option<(PickKey, Option<PickPoint>)>,
     scene: Option<Built>,
+    ink: Option<Ink>,
 }
 
 /// The job loading a ghost's features.
 fn ghost_job<P: DataProvider>(
     gkey: FeatureKey,
-) -> impl FnOnce(&Session<P>, &AtomicBool) -> Arc<FeatureSet> + Send + 'static {
+) -> impl FnOnce(&Session<P>, &AtomicBool) -> Result<Arc<FeatureSet>, MissingBasis> + Send + 'static
+{
     move |s, cancel| {
         let basis = Arc::new(Mutex::new(None));
         let scalars = Arc::new(Mutex::new(None));
-        Arc::new(compute(s, &gkey, &basis, &scalars, cancel))
+        compute(s, &gkey, &basis, &scalars, cancel).map(Arc::new)
     }
 }
 
 /// What a hover pick depends on; it is recomputed only when one changes.
-type PickKey = (Pos2, Orbit, Rect, u64);
+type PickKey = (Pos2, Orbit, Rect, u64, Option<u64>);
+
+#[derive(Clone, Copy)]
+struct PickPoint {
+    point: FeaturePoint,
+    pos: [f32; 3],
+}
 
 struct Built {
     key: u64,
     generation: u64,
     fg: Arc<Scene3d>,
     bg: Arc<Scene3d>,
-    /// Brushed spikes, drawn last and a little bigger.
-    ink: Arc<Scene3d>,
     /// Legend text of the dashed "before" hulls; `None` when there are none.
     before: Option<String>,
+}
+
+type InkKey = (
+    u64,
+    Triple,
+    bool,
+    (BrushSource, u64, usize, usize),
+    Option<(u32, u32, bool)>,
+    Option<u64>,
+    Option<usize>,
+);
+
+struct Ink {
+    key: InkKey,
+    generation: u64,
+    scene: Arc<Scene3d>,
+    picks: Vec<PickPoint>,
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -565,9 +591,7 @@ struct Palette {
 /// What the brushes ask of the scene.
 #[derive(Copy, Clone, Default)]
 struct BrushInput<'a> {
-    /// The spike brush and the clusters its local indices belong to (by slot).
-    spikes: Option<(&'a crate::brush::SpikeBrush, &'a [ClusterId])>,
-    time: Option<crate::brush::TimeBrush>,
+    time: Option<TimeBrush>,
     colour: Option<PointColour>,
     /// Point indices of each cluster as it was before the history node.
     before: &'a [Vec<usize>],
@@ -586,12 +610,19 @@ struct SceneInput<'a> {
 /// Alpha of a spike outside the time brush.
 const FADED: f32 = 0.2;
 
-/// `(foreground, background, ink)` scenes. Background and brushed spikes
-/// are scenes of their own because discs share one radius per scene.
+fn point_alpha(time: Option<TimeBrush>, t: f32) -> Option<f32> {
+    match time {
+        Some(b) if !b.contains(t) => (!b.only).then_some(FADED),
+        _ => Some(1.0),
+    }
+}
+
+/// Foreground and background are drawn separately because discs share a
+/// radius per scene. Spike brush ink does not participate in either scene.
 // ponytail: the background layer is composited under the foreground, so
 // a background disc never occludes a foreground one in depth; at 1 px and
 // alpha 0.45 nobody can tell. Give `Point3` its own size to merge them.
-fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d, Scene3d) {
+fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d) {
     let SceneInput {
         set,
         triple,
@@ -613,7 +644,7 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d, Scene3d) {
             *m = true;
         }
     }
-    let (mut points, mut background, mut ink) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut points, mut background) = (Vec::new(), Vec::new());
     let mut per_slot: Vec<Vec<[f32; 3]>> = vec![Vec::new(); styles.len()];
     let mut part_pts = Vec::new();
     for (i, p) in set.points.iter().enumerate() {
@@ -621,12 +652,9 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d, Scene3d) {
             continue;
         };
         // Outside the time brush: faded, or gone with "only in range".
-        let (shown, fade) = match brush.time {
-            Some(t) if !t.contains(p.t) => (!t.only, FADED),
-            _ => (true, 1.0),
-        };
+        let fade = point_alpha(brush.time, p.t);
         if p.slot == BACKGROUND {
-            if shown {
+            if let Some(fade) = fade {
                 background.push(Point3 {
                     pos,
                     color: rgba(Color32::GRAY, 0.45 * fade),
@@ -638,24 +666,9 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d, Scene3d) {
             continue;
         };
         per_slot[p.slot as usize].push(pos);
-        if !shown {
+        let Some(fade) = fade else {
             continue;
-        }
-        let brushed = brush.spikes.is_some_and(|(b, cs)| {
-            cs.get(p.slot as usize)
-                .is_some_and(|&c| b.contains(c, p.local))
-        });
-        if brushed {
-            // The part's hull is independent of the ink layer.
-            if members[i] {
-                part_pts.push(pos);
-            }
-            ink.push(Point3 {
-                pos,
-                color: rgba(palette.part, 240.0 / 255.0 * fade),
-            });
-            continue;
-        }
+        };
         let color = if members[i] {
             part_pts.push(pos);
             rgba(palette.part, fade)
@@ -737,8 +750,131 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d, Scene3d) {
     (
         scene(points, lines, tris),
         scene(background, Vec::new(), Vec::new()),
-        scene(ink, Vec::new(), Vec::new()),
     )
+}
+
+struct InkInput<'a> {
+    triple: Triple,
+    selection: &'a [ClusterId],
+    brush: Option<&'a SpikeBrush>,
+    time: Option<TimeBrush>,
+    dark: bool,
+    overlay: Option<&'a FeatureSet>,
+    depths: Option<&'a SpikeDepths>,
+}
+
+fn ensure_ink(ink: &mut Option<Ink>, set: &FeatureSet, inp: InkInput<'_>) {
+    let Some(brush) = inp.brush else {
+        *ink = None;
+        return;
+    };
+    let key = (
+        set.generation,
+        inp.triple,
+        inp.dark,
+        brush.key(),
+        time_key(inp.time),
+        inp.overlay.map(|o| o.generation),
+        inp.depths.map(|d| d as *const _ as usize),
+    );
+    if ink.as_ref().is_some_and(|b| b.key == key) {
+        return;
+    }
+    // Only visible, projectable spikes compete for the display budget.
+    let base: Vec<_> = inp
+        .selection
+        .iter()
+        .enumerate()
+        .flat_map(|(slot, &c)| {
+            brush
+                .of(c)
+                .iter()
+                .filter_map(move |&local| set.row_for_local(slot, local))
+        })
+        .filter_map(|row| {
+            let point = set.points[row];
+            let alpha = point_alpha(inp.time, point.t)?;
+            let pos = scene_pos(set, set, inp.triple, row)?;
+            Some((PickPoint { point, pos }, alpha))
+        })
+        .collect();
+    let overlay: Vec<_> = inp.overlay.map_or_else(Vec::new, |overlay| {
+        overlay
+            .points
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(row, point)| {
+                let alpha = point_alpha(inp.time, point.t)?;
+                let pos = overlay_pos(set, overlay, &inp, row)?;
+                Some((PickPoint { point, pos }, alpha))
+            })
+            .collect()
+    });
+    let (base_len, overlay_len) = (base.len(), overlay.len());
+    let overlay_take = if base_len + overlay_len <= SYNC_BRUSH_LIMIT {
+        overlay_len
+    } else {
+        overlay_len.min(SYNC_BRUSH_LIMIT - base_len.min(SYNC_BRUSH_LIMIT / 2))
+    };
+    let base_take = base_len.min(SYNC_BRUSH_LIMIT - overlay_take);
+    let spread = |len, take| (0..take).map(move |i| (i as u64 * len as u64 / take as u64) as usize);
+    let (points, picks): (Vec<_>, Vec<_>) = spread(base_len, base_take)
+        .map(|i| &base[i])
+        .chain(spread(overlay_len, overlay_take).map(|i| &overlay[i]))
+        .map(|(pick, alpha)| {
+            (
+                Point3 {
+                    pos: pick.pos,
+                    color: rgba(ink_colour(inp.dark), (240.0 / 255.0) * alpha),
+                },
+                *pick,
+            )
+        })
+        .unzip();
+    *ink = Some(Ink {
+        key,
+        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+        scene: Arc::new(Scene3d {
+            points: points.into(),
+            ..Default::default()
+        }),
+        picks,
+    });
+}
+
+/// Add space coordinates directly for the overlay points. Building
+/// another full FeatureSet here would walk every raw-overlay row on the UI.
+fn overlay_pos(
+    set: &FeatureSet,
+    from: &FeatureSet,
+    inp: &InkInput<'_>,
+    i: usize,
+) -> Option<[f32; 3]> {
+    let space = space_dims(set);
+    let p = from.points[i];
+    let mut out = [0.0; 3];
+    for (coord, &d) in out.iter_mut().zip(&inp.triple) {
+        let dim = set.dim(d);
+        let value = match space {
+            Some((y, x)) if dim == y || dim == x => {
+                let depths = inp.depths?;
+                let rows = if dim == y {
+                    &depths.per_cluster
+                } else {
+                    depths.x.as_ref()?
+                };
+                let c = inp.selection.get(p.slot as usize)?;
+                *rows.get(c.idx())?.get(p.local as usize)?
+            }
+            _ => from.value(i, dim),
+        };
+        *coord = set.unit(dim, value) * 2.0 - 1.0;
+        if !coord.is_finite() {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// For each pre-edit cluster of `pre` (global spike indices), the indices of
@@ -778,22 +914,6 @@ fn hash_overlay(h: &mut impl Hasher, overlay: &Overlay, set: &FeatureSet) {
             .hash(h);
         poly.iter().flatten().for_each(|v| v.to_bits().hash(h));
     }
-}
-
-/// What of the brushes the scene shows: the spike brush's identity and the
-/// time range.
-fn hash_brushes(h: &mut impl Hasher, brushes: &Brushes) {
-    // `BrushSource` is not `Hash`; its discriminant stands in.
-    brushes
-        .spikes
-        .as_ref()
-        .map(|b| b.key())
-        .map(|(src, v, n, ptr)| (std::mem::discriminant(&src), v, n, ptr))
-        .hash(h);
-    brushes
-        .time
-        .map(|t| (t.start.to_bits(), t.end.to_bits(), t.only))
-        .hash(h);
 }
 
 /// Camera distance at which the cube's bounding sphere fits the narrower
@@ -849,6 +969,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
     brushes: &mut Brushes,
     depths: Option<&SpikeDepths>,
     colour: Option<PointColour>,
+    seek: &mut Option<u64>,
 ) {
     let theme = Theme::from_ui(ui);
     let visuals = ui.visuals().clone();
@@ -969,17 +1090,11 @@ pub(crate) fn feature_3d<P: DataProvider>(
     let mut ghosts: Vec<(Vec<ClusterId>, ClusterId, Arc<FeatureSet>)> = Vec::new();
     for (parent, siblings) in parents {
         let gkey = ghost_key(siblings.clone());
-        let current = state
-            .ghosts
-            .entry(parent)
-            .or_default()
-            .ensure(
-                gkey.clone(),
-                &jobs.session,
-                jobs.repaint(),
-                ghost_job::<P>(gkey),
-            )
-            .cloned();
+        let current = state.ghosts.entry(parent).or_default().ensure(
+            gkey.clone(),
+            jobs,
+            ghost_job::<P>(gkey),
+        );
         ghosts.extend(current.map(|g| (siblings, parent, g)));
     }
     // The merge candidate previewed from Similar / Suggest.
@@ -988,13 +1103,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
             let gkey = ghost_key(vec![c]);
             state
                 .merge_ghost
-                .ensure(
-                    gkey.clone(),
-                    &jobs.session,
-                    jobs.repaint(),
-                    ghost_job::<P>(gkey),
-                )
-                .cloned()
+                .ensure(gkey.clone(), jobs, ghost_job::<P>(gkey))
                 .map(|g| (c, g))
         }
         _ => None,
@@ -1037,7 +1146,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
         .iter()
         .for_each(|(c, g)| (c, g.generation).hash(&mut h));
     hist_nodes.hash(&mut h);
-    hash_brushes(&mut h, brushes);
+    time_key(brushes.time).hash(&mut h);
     let scene_key = h.finish();
     if state.scene.as_ref().is_none_or(|b| b.key != scene_key) {
         let palette = Palette {
@@ -1092,7 +1201,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
                 format!("before merge ({})", names.join(" + "))
             }
         });
-        let (fg, bg, ink) = build_scene(&SceneInput {
+        let (fg, bg) = build_scene(&SceneInput {
             set,
             triple,
             styles: &styles,
@@ -1100,7 +1209,6 @@ pub(crate) fn feature_3d<P: DataProvider>(
             overlay: &overlay,
             palette: &palette,
             brush: BrushInput {
-                spikes: brushes.spikes.as_ref().map(|b| (b, selection)),
                 time: brushes.time,
                 colour,
                 before: &before,
@@ -1111,10 +1219,22 @@ pub(crate) fn feature_3d<P: DataProvider>(
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             fg: Arc::new(fg),
             bg: Arc::new(bg),
-            ink: Arc::new(ink),
             before: before_label,
         });
     }
+    ensure_ink(
+        &mut state.ink,
+        set,
+        InkInput {
+            triple,
+            selection,
+            brush: brushes.spikes.as_ref().filter(|b| b.version == key.version),
+            time: brushes.time,
+            dark,
+            overlay: overlay.brushed,
+            depths,
+        },
+    );
 
     let missing_prisms: Vec<(AxisId, AxisId)> = overlay
         .limits
@@ -1284,17 +1404,23 @@ pub(crate) fn feature_3d<P: DataProvider>(
         let view_proj = state.orbit.view_proj(canvas.width() / canvas.height());
         let size_px = [canvas.width(), canvas.height()].map(|s| (s * ppp).round().max(1.0) as u32);
         let id = ui.id().with("feature-3d").value();
-        for (id, scene, radius) in [
-            (id ^ 1, &built.bg, BACKGROUND_R),
-            (id, &built.fg, POINT_R),
-            (id ^ 2, &built.ink, INK_R),
-        ] {
+        let ink = state
+            .ink
+            .as_ref()
+            .map(|b| (id ^ 2, &b.scene, INK_R, b.generation));
+        for (id, scene, radius, generation) in [
+            (id ^ 1, &built.bg, BACKGROUND_R, built.generation),
+            (id, &built.fg, POINT_R, built.generation),
+        ]
+        .into_iter()
+        .chain(ink)
+        {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 canvas,
                 Scene3dCallback {
                     id,
                     scene: Arc::clone(scene),
-                    generation: built.generation,
+                    generation,
                     view_proj,
                     point_radius_px: radius * ppp,
                     size_px,
@@ -1306,20 +1432,26 @@ pub(crate) fn feature_3d<P: DataProvider>(
 
     // Hover: the spike under the pointer is written for the other views; the
     // ring is drawn on the spike hovered here, else the one hovered elsewhere.
-    let faded_out = |t: f32| brushes.time.is_some_and(|b| b.only && !b.contains(t));
     let hovered = if resp.hovered() && !resp.dragged() {
         resp.hover_pos().and_then(|at| {
-            let k: PickKey = (at, state.orbit, canvas, scene_key);
+            let k: PickKey = (
+                at,
+                state.orbit,
+                canvas,
+                scene_key,
+                state.ink.as_ref().map(|b| b.generation),
+            );
             if !matches!(&state.pick, Some((old, _)) if *old == k) {
                 // ponytail: O(n) projection of every shown point, run only
                 // when the pointer, camera or scene changed; a screen-space
                 // grid would make it O(1) beyond ~50k points.
-                let found = pick_nearest(
-                    set.points.iter().enumerate().filter_map(|(i, p)| {
-                        let at = (p.slot != BACKGROUND && !faded_out(p.t))
-                            .then(|| scene_pos(set, set, triple, i))??;
-                        Some((i, state.orbit.project(at, canvas)?))
-                    }),
+                let found = pick_scene(
+                    set,
+                    triple,
+                    brushes.time,
+                    state.ink.as_ref(),
+                    state.orbit,
+                    canvas,
                     at,
                 );
                 state.pick = Some((k, found));
@@ -1330,31 +1462,33 @@ pub(crate) fn feature_3d<P: DataProvider>(
         None
     };
     if resp.hovered() {
-        brushes.hover_next = hovered.and_then(|i| {
-            let p = set.points.get(i)?;
-            let cluster = *selection.get(p.slot as usize)?;
-            let sample = session.spike_times(cluster).get(p.local as usize)?.0;
-            Some(HoverSpike {
-                cluster,
-                local: p.local,
-                sample,
-            })
-        });
+        let under = hovered.and_then(|p| hover_spike(session, selection, p.point));
+        brushes.hover_next = under;
+        if resp.clicked() && ui.input(|i| i.modifiers.alt) {
+            if let Some(h) = under {
+                *seek = Some(h.sample);
+            }
+        }
     }
     let ring = if resp.hovered() {
-        hovered
+        hovered.map(|p| p.pos)
     } else {
         brushes.hover.and_then(|h| {
             let slot = selection.iter().position(|&c| c == h.cluster)?;
-            set.points
-                .iter()
-                .position(|p| p.slot as usize == slot && p.local == h.local)
+            let ink = state.ink.as_ref().and_then(|b| {
+                b.picks
+                    .iter()
+                    .find(|p| p.point.slot as usize == slot && p.point.local == h.local)
+            });
+            if let Some(p) = ink {
+                return Some(p.pos);
+            }
+            let i = set.row_for_local(slot, h.local)?;
+            point_alpha(brushes.time, set.points[i].t)?;
+            scene_pos(set, set, triple, i)
         })
     };
-    if let Some(at) = ring
-        .and_then(|i| scene_pos(set, set, triple, i))
-        .and_then(|pos| state.orbit.project(pos, canvas))
-    {
+    if let Some(at) = ring.and_then(|pos| state.orbit.project(pos, canvas)) {
         painter.circle_stroke(at, 6.0, Stroke::new(1.5_f32, visuals.hyperlink_color));
     }
     if !missing_prisms.is_empty() {
@@ -1384,8 +1518,37 @@ pub(crate) fn feature_3d<P: DataProvider>(
     }
 }
 
+fn pick_scene(
+    set: &FeatureSet,
+    triple: Triple,
+    time: Option<TimeBrush>,
+    ink: Option<&Ink>,
+    orbit: Orbit,
+    canvas: Rect,
+    at: Pos2,
+) -> Option<PickPoint> {
+    let base = set.points.iter().enumerate().filter_map(|(i, &point)| {
+        if point.slot == BACKGROUND {
+            return None;
+        }
+        point_alpha(time, point.t)?;
+        Some(PickPoint {
+            point,
+            pos: scene_pos(set, set, triple, i)?,
+        })
+    });
+    let ink = ink.into_iter().flat_map(|b| b.picks.iter().copied());
+    pick_nearest(
+        ink.chain(base).filter_map(|p| {
+            let at = orbit.project(p.pos, canvas)?;
+            canvas.contains(at).then_some((p, at))
+        }),
+        at,
+    )
+}
+
 /// The candidate nearest `at` within [`PICK_PX`], by screen position.
-fn pick_nearest(pts: impl Iterator<Item = (usize, Pos2)>, at: Pos2) -> Option<usize> {
+fn pick_nearest<T>(pts: impl Iterator<Item = (T, Pos2)>, at: Pos2) -> Option<T> {
     pts.map(|(i, p)| (i, p.distance(at)))
         .filter(|&(_, d)| d <= PICK_PX)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1722,10 +1885,10 @@ mod tests {
         let mut s = 0xC0FFEE_u32;
         let (mut points, mut feats) = (Vec::new(), Vec::new());
         for slot in 0..2u16 {
-            for _ in 0..80 {
+            for local in 0..80 {
                 let off = slot as f32 * 0.8;
                 points.push(FeaturePoint {
-                    local: 0,
+                    local,
                     slot,
                     t: noise(&mut s) * 10.0,
                 });
@@ -1892,8 +2055,9 @@ mod tests {
                 limits,
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
+                brushed: None,
             };
-            let (fg, bg, ink) = build_scene(&SceneInput {
+            let (fg, bg) = build_scene(&SceneInput {
                 set: &set,
                 triple,
                 styles: &styles,
@@ -1903,7 +2067,6 @@ mod tests {
                 brush: BrushInput::default(),
             });
             assert_eq!(fg.points.len(), 160);
-            assert!(ink.points.is_empty());
             assert!(bg.points.is_empty() && !fg.tris.is_empty());
             fg.lines.len()
         };
@@ -1950,6 +2113,7 @@ mod tests {
                 limits,
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
+                brushed: None,
             };
             build_scene(&SceneInput {
                 set: &set,
@@ -1985,13 +2149,9 @@ mod tests {
         assert_eq!(both.lines.len(), both_no_off.lines.len());
     }
 
-    /// `blobs_n` with each point's `local` its position in its cluster, and
-    /// the clusters' depths 100 µm and 500 µm apart.
+    /// `blobs_n` with the clusters' depths 100 µm and 500 µm apart.
     fn with_locals_and_depths(n: usize, sep: &[usize]) -> (FeatureSet, SpikeDepths) {
-        let mut set = blobs_n(n, sep);
-        for (i, p) in set.points.iter_mut().enumerate() {
-            p.local = (i % 80) as u32;
-        }
+        let set = blobs_n(n, sep);
         let per = |base: f32| (0..80).map(|i| base + i as f32 * 0.1).collect();
         let depths = SpikeDepths {
             per_cluster: vec![per(100.0), per(500.0)],
@@ -2091,6 +2251,7 @@ mod tests {
             limits: Vec::new(),
             km_parts: None,
             focus: (Dim::Time, Dim::Time),
+            brushed: None,
         };
         let scene = |before: &[Vec<usize>]| {
             build_scene(&SceneInput {
@@ -2139,6 +2300,7 @@ mod tests {
             limits: Vec::new(),
             km_parts: None,
             focus: (Dim::Time, Dim::Time),
+            brushed: None,
         };
         let selection = [ClusterId(0), ClusterId(1)];
         let scene = |brush: BrushInput| {
@@ -2152,18 +2314,32 @@ mod tests {
                 brush,
             })
         };
-        // Three brushed spikes of c0 move to the ink scene.
+        // Brushed spikes are drawn over the unchanged base scene.
         let b = crate::brush::SpikeBrush::new(
             crate::brush::BrushSource::FeatureLasso,
             0,
             [(ClusterId(0), vec![0, 1, 2]), (ClusterId(1), vec![5])],
         )
         .unwrap();
-        let (fg, _, ink) = scene(BrushInput {
-            spikes: Some((&b, &selection)),
-            ..Default::default()
-        });
-        assert_eq!((fg.points.len(), ink.points.len()), (156, 4));
+        let fg = scene(BrushInput::default()).0;
+        let mut ink = None;
+        let mut update_ink = |time| {
+            ensure_ink(
+                &mut ink,
+                &set,
+                InkInput {
+                    triple: [1, 2, 3],
+                    selection: &selection,
+                    brush: Some(&b),
+                    time,
+                    dark: true,
+                    overlay: None,
+                    depths: None,
+                },
+            );
+            Arc::clone(&ink.as_ref().unwrap().scene)
+        };
+        assert_eq!((fg.points.len(), update_ink(None).points.len()), (160, 4));
         // Fading keeps every spike; "only" drops those outside the range.
         let inside = set.points.iter().filter(|p| p.t <= 5.0).count();
         assert!((1..160).contains(&inside));
@@ -2179,6 +2355,12 @@ mod tests {
             scene(BrushInput::default()).0.points[out].color
         );
         t.only = true;
+        let brush_inside = set
+            .brush_indices(&selection, &b)
+            .iter()
+            .filter(|&&i| t.contains(set.points[i].t))
+            .count();
+        assert_eq!(update_ink(Some(t)).points.len(), brush_inside);
         let only = scene(BrushInput {
             time: Some(t),
             ..Default::default()
@@ -2214,7 +2396,7 @@ mod tests {
     }
 
     #[test]
-    fn the_part_hull_survives_the_part_being_the_brush() {
+    fn the_part_hull_is_drawn_in_the_base_scene() {
         let (set, _) = with_locals_and_depths(2, &[0, 1]);
         let styles = [
             Style {
@@ -2238,13 +2420,13 @@ mod tests {
         let part: Vec<usize> = (0..set.points.len())
             .filter(|&i| set.points[i].slot == 0)
             .collect();
-        let selection = [ClusterId(0), ClusterId(1)];
-        let lines = |km_part: Option<&[usize]>, brush: Option<&crate::brush::SpikeBrush>| {
+        let lines = |km_part: Option<&[usize]>| {
             let overlay = Overlay {
                 km_part,
                 limits: Vec::new(),
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
+                brushed: None,
             };
             build_scene(&SceneInput {
                 set: &set,
@@ -2253,55 +2435,240 @@ mod tests {
                 ghosts: &[],
                 overlay: &overlay,
                 palette: &palette,
-                brush: BrushInput {
-                    spikes: brush.map(|b| (b, &selection[..])),
-                    ..Default::default()
-                },
+                brush: BrushInput::default(),
             })
             .0
             .lines
             .len()
         };
-        // The brush is exactly the part's members, as for a k-means preview.
-        let members: Vec<u32> = part.iter().map(|&i| set.points[i].local).collect();
-        let b = crate::brush::SpikeBrush::new(
-            crate::brush::BrushSource::KMeansPart,
-            0,
-            [(ClusterId(0), members)],
-        )
-        .unwrap();
-        let (plain, with_part) = (lines(None, Some(&b)), lines(Some(&part), Some(&b)));
+        let (plain, with_part) = (lines(None), lines(Some(&part)));
         assert!(
             with_part > plain,
             "dotted part hull: {with_part} vs {plain}"
         );
-        assert_eq!(with_part, lines(Some(&part), None), "same with no brush");
     }
 
     #[test]
-    fn a_new_brush_or_time_range_changes_the_scene_key() {
-        let key = |b: &Brushes| {
-            let mut h = DefaultHasher::new();
-            hash_brushes(&mut h, b);
-            h.finish()
+    fn ink_uses_its_own_generation_and_includes_the_raw_overlay() {
+        let (set, _) = with_locals_and_depths(2, &[0, 1]);
+        let selection = [ClusterId(0), ClusterId(1)];
+        let overlay = FeatureSet::new(
+            set.channels.clone(),
+            true,
+            false,
+            vec![crate::feature_view::FeaturePoint {
+                slot: 0,
+                local: 100,
+                t: 1.0,
+            }],
+            set.row(0).to_vec(),
+            set.time_range,
+        );
+        let a = SpikeBrush::new(BrushSource::CcgBin, 1, [(selection[0], vec![0, 100])]).unwrap();
+        let b = SpikeBrush::new(BrushSource::CcgBin, 1, [(selection[1], vec![0])]).unwrap();
+        let mut ink = None;
+        let mut update = |brush, overlay| {
+            ensure_ink(
+                &mut ink,
+                &set,
+                InkInput {
+                    triple: [1, 2, 3],
+                    selection: &selection,
+                    brush,
+                    time: None,
+                    dark: true,
+                    overlay,
+                    depths: None,
+                },
+            );
+            let out = ink.as_ref().unwrap();
+            (out.generation, out.scene.points.len())
         };
-        let brush = |locals: Vec<u32>| {
-            crate::brush::SpikeBrush::new(
-                crate::brush::BrushSource::KMeansPart,
-                1,
-                [(ClusterId(0), locals)],
-            )
+        let base = update(Some(&a), None);
+        assert_eq!(base.1, 1);
+        assert_eq!(update(Some(&a), None), base);
+        let raw = update(Some(&a), Some(&overlay));
+        assert_eq!(raw.1, 2);
+        assert_ne!(raw.0, base.0);
+        let changed = update(Some(&b), None);
+        assert_eq!(changed.1, 1);
+        assert_ne!(changed.0, raw.0);
+    }
+
+    #[test]
+    fn raw_overlay_ink_with_depth_is_pickable_with_exact_spike_identity() {
+        use crate::waveform_view::test_trace::trace_session;
+        let dir = tempfile::tempdir().unwrap();
+        let session = trace_session(&dir.path().join("journal"));
+        let selection = [ClusterId(0)];
+        let depths = SpikeDepths {
+            per_cluster: vec![vec![100., 250., 375., 500., 600.]],
+            x: Some(vec![vec![10., 20., 30., 40., 50.]]),
+            source: sorrel_data::DepthSource::SpikePositions,
+            min: 100.,
+            max: 600.,
         };
-        let mut b = Brushes::default();
-        let none = key(&b);
-        b.spikes = brush(vec![1, 2]);
-        let one = key(&b);
-        b.spikes = brush(vec![1, 2, 3]);
-        let two = key(&b);
-        b.time = crate::brush::TimeBrush::new(1.0, 2.0);
-        let three = key(&b);
-        assert_eq!(BTreeSet::from([none, one, two, three]).len(), 4);
-        assert_eq!(three, key(&b), "stable while nothing changes");
+        let base = FeatureSet::new(
+            vec![0, 1],
+            true,
+            false,
+            vec![
+                FeaturePoint {
+                    slot: 0,
+                    local: 1,
+                    t: 0.010,
+                },
+                FeaturePoint {
+                    slot: 0,
+                    local: 3,
+                    t: 0.030,
+                },
+            ],
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            (0.0, 0.040),
+        );
+        let overlay = FeatureSet::new(
+            vec![0, 1],
+            true,
+            false,
+            vec![FeaturePoint {
+                slot: 0,
+                local: 2,
+                t: 0.020,
+            }],
+            vec![0.5, 0.3, 0.2, 0.1],
+            base.time_range,
+        );
+        let set = with_space(&base, &selection, &depths);
+        let ext_overlay = with_space(&overlay, &selection, &depths);
+        let depth = space_dims(&set).unwrap().0;
+        let triple = [0, 1, set.dim_idx(depth)];
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            session.version(),
+            [(selection[0], vec![1, 2])],
+        )
+        .unwrap();
+        let mut ink = None;
+        ensure_ink(
+            &mut ink,
+            &set,
+            InkInput {
+                triple,
+                selection: &selection,
+                brush: Some(&brush),
+                time: None,
+                dark: true,
+                overlay: Some(&overlay),
+                depths: Some(&depths),
+            },
+        );
+        let built = ink.as_ref().unwrap();
+        assert_eq!(built.scene.points.len(), 2);
+        assert_eq!(
+            built.picks[1].pos,
+            scene_pos(&set, &ext_overlay, triple, 0).unwrap()
+        );
+        let orbit = Orbit::default();
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::splat(600.0));
+        let at = orbit.project(built.picks[1].pos, canvas).unwrap();
+        assert!(pick_scene(&set, triple, None, None, orbit, canvas, at).is_none());
+        let hit = pick_scene(&set, triple, None, Some(built), orbit, canvas, at).unwrap();
+        let spike = hover_spike(&session, &selection, hit.point).unwrap();
+        assert_eq!(
+            (spike.cluster, spike.local, spike.sample),
+            (selection[0], 2, 20)
+        );
+    }
+
+    #[test]
+    fn large_3d_ink_is_evenly_sampled_with_a_fixed_cap() {
+        let len = SYNC_BRUSH_LIMIT * 3;
+        let all = (0..len as u32).collect::<Vec<_>>();
+        let set = FeatureSet::new(
+            vec![0, 1],
+            false,
+            true,
+            all.iter()
+                .map(|&local| FeaturePoint {
+                    slot: 0,
+                    local,
+                    t: local as f32 / len as f32,
+                })
+                .collect(),
+            vec![0.5; len * 4],
+            (0.0, 1.0),
+        );
+        let selection = [ClusterId(0)];
+        let brush = SpikeBrush::new(BrushSource::CcgBin, 0, [(selection[0], all)]).unwrap();
+        let mut ink = None;
+        ensure_ink(
+            &mut ink,
+            &set,
+            InkInput {
+                triple: [0, 1, 2],
+                selection: &selection,
+                brush: Some(&brush),
+                time: None,
+                dark: true,
+                overlay: None,
+                depths: None,
+            },
+        );
+        let ink = ink.unwrap();
+        assert_eq!(ink.scene.points.len(), SYNC_BRUSH_LIMIT);
+        assert_eq!(ink.picks.first().unwrap().point.local, 0);
+        assert_eq!(ink.picks.last().unwrap().point.local as usize, len - 3);
+        assert_eq!(brush.len(), len, "only the ink is sampled");
+    }
+
+    #[test]
+    fn large_3d_ink_filters_time_and_invalid_positions_before_capping() {
+        let len = (SYNC_BRUSH_LIMIT * 2) as u32;
+        let make_set = |locals: std::ops::Range<u32>| {
+            let points = locals
+                .clone()
+                .map(|local| FeaturePoint {
+                    slot: 0,
+                    local,
+                    t: if local % 2 == 0 { 0.0 } else { 1.0 },
+                })
+                .collect();
+            let feats = locals
+                .flat_map(|local| [if local == 3 { f32::NAN } else { 0.5 }, 0.5, 0.5, 0.5])
+                .collect();
+            FeatureSet::new(vec![0, 1], true, false, points, feats, (0.0, 1.0))
+        };
+        let set = make_set(0..len - 2);
+        let overlay = make_set(len - 2..len);
+        let selection = [ClusterId(0)];
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            0,
+            [(selection[0], (0..len).collect::<Vec<_>>())],
+        )
+        .unwrap();
+        let mut time = TimeBrush::new(0.9, 1.1).unwrap();
+        time.only = true;
+        let mut ink = None;
+        ensure_ink(
+            &mut ink,
+            &set,
+            InkInput {
+                triple: [0, 1, 2],
+                selection: &selection,
+                brush: Some(&brush),
+                time: Some(time),
+                dark: true,
+                overlay: Some(&overlay),
+                depths: None,
+            },
+        );
+        let ink = ink.unwrap();
+        let shown: Vec<_> = ink.picks.iter().map(|p| p.point.local).collect();
+        let visible: Vec<_> = (1..len).step_by(2).filter(|&local| local != 3).collect();
+        assert_eq!(shown, visible);
+        assert_eq!(ink.scene.points.len(), SYNC_BRUSH_LIMIT - 1);
     }
 
     #[test]
@@ -2401,6 +2768,7 @@ mod tests {
                 limits,
                 km_parts: None,
                 focus: (set.dim(1), set.dim(2)),
+                brushed: None,
             };
             build_scene(&SceneInput {
                 set: &set,

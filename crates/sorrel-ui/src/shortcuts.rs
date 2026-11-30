@@ -105,7 +105,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         "curation.split",
-        "Keep spikes inside the lasso (same cluster ID and label); cut away the rest",
+        "Keep spikes inside the lasso and cut away the rest, or cut out CCG-bin spikes",
         Recording,
         I(Split),
         "K"
