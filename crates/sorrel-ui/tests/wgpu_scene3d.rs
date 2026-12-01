@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 const N: u32 = 64;
 
-/// Same lavapipe pinning as `ui_states.rs`; `None` skips the test.
+/// Same lavapipe pinning as `ui_states.rs`; only local runs may skip.
 fn gpu() -> Option<sorrel_gpu::GpuContext> {
     if let Some(icd) = std::env::var_os("SORREL_LAVAPIPE_ICD") {
         std::env::set_var("VK_DRIVER_FILES", &icd);
@@ -19,6 +19,10 @@ fn gpu() -> Option<sorrel_gpu::GpuContext> {
     match sorrel_gpu::GpuContext::headless() {
         Ok(g) => Some(g),
         Err(e) => {
+            assert!(
+                std::env::var_os("SORREL_REQUIRE_GPU").is_none(),
+                "SORREL_REQUIRE_GPU is set but no GPU is available: {e}"
+            );
             eprintln!("skipping scene3d GPU test: {e}");
             None
         }

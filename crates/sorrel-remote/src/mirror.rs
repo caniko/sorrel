@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use piying::actor::ActorRef;
+use piying::actor::{ActorRef, Recipient};
 use sorrel_io::provider::TraceFetch;
 
 use crate::link::{Fetch, LinkActor};
@@ -29,7 +29,7 @@ pub struct Mirror {
     resident: Vec<AtomicU64>,
     inflight: Vec<AtomicU64>,
     pending: AtomicUsize,
-    link: ActorRef<LinkActor>,
+    fetches: Recipient<Fetch>,
 }
 
 fn bit(words: &[AtomicU64], i: u64) -> bool {
@@ -48,6 +48,10 @@ fn set(words: &[AtomicU64], i: u64, on: bool) {
 
 impl Mirror {
     pub fn create(path: &Path, len: u64, link: ActorRef<LinkActor>) -> Result<Arc<Self>> {
+        Self::create_with_fetches(path, len, link.recipient())
+    }
+
+    fn create_with_fetches(path: &Path, len: u64, fetches: Recipient<Fetch>) -> Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -67,7 +71,7 @@ impl Mirror {
             resident: (0..words).map(|_| AtomicU64::new(0)).collect(),
             inflight: (0..words).map(|_| AtomicU64::new(0)).collect(),
             pending: AtomicUsize::new(0),
-            link,
+            fetches,
         }))
     }
 
@@ -130,7 +134,7 @@ impl TraceFetch for Mirror {
                 let offset = r.start * BLOCK;
                 let len = (r.end * BLOCK).min(self.len) - offset;
                 self.pending.fetch_add(1, Ordering::AcqRel);
-                if self.link.tell(Fetch { offset, len }).try_send().is_err() {
+                if self.fetches.tell(Fetch { offset, len }).try_send().is_err() {
                     log::error!("link actor gone; trace fetch dropped");
                     self.fail(offset..offset + len);
                 }
@@ -176,6 +180,63 @@ pub(crate) fn write_at(f: &File, offset: u64, data: &[u8]) -> std::io::Result<()
             }
             done += n;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use piying::actor::Spawn;
+    use piying::message::{Context, Message};
+
+    #[derive(piying::Actor, Default)]
+    struct FetchLog(Vec<(u64, u64)>);
+
+    impl Message<Fetch> for FetchLog {
+        type Reply = ();
+
+        async fn handle(&mut self, fetch: Fetch, _: &mut Context<Self, Self::Reply>) {
+            self.0.push((fetch.offset, fetch.len));
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_deduplicates_overlapping_reads_and_fetches_the_partial_tail() -> Result<()> {
+        let actor = FetchLog::prepare();
+        let log = actor.actor_ref().clone();
+        let task = actor.spawn(FetchLog::default());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recording.dat");
+        let tail = 13;
+        let tail_start = BLOCK + CHUNK;
+        let len = tail_start + tail;
+        let mirror = Mirror::create_with_fetches(&path, len, log.clone().recipient())?;
+
+        assert!(!mirror.ensure(1..BLOCK));
+        assert!(!mirror.ensure(1..BLOCK));
+        assert_eq!(mirror.pending(), 1);
+        assert!(!mirror.ensure(BLOCK - 1..len + 1));
+        assert!(!mirror.ensure(len - 1..len));
+        assert_eq!(mirror.pending(), 3);
+
+        let payload: Vec<u8> = (0..len).map(|i| (1 + i / BLOCK) as u8).collect();
+        mirror.complete(0, &payload[..BLOCK as usize]);
+        assert!(mirror.ensure(1..BLOCK));
+        assert!(!mirror.ensure(BLOCK - 1..BLOCK + 1));
+        assert_eq!(mirror.pending(), 2);
+        mirror.complete(tail_start, &payload[tail_start as usize..]);
+        assert!(mirror.ensure(len - 1..len + 1));
+        assert!(!mirror.ensure(0..len));
+        mirror.complete(BLOCK, &payload[BLOCK as usize..tail_start as usize]);
+        assert_eq!(mirror.pending(), 0);
+        assert!(mirror.ensure(0..len + 1));
+        assert!(mirror.ensure(len..len + 1));
+        assert_eq!(std::fs::read(path)?, payload);
+
+        log.stop_gracefully().await.unwrap();
+        let (log, _) = task.await?.unwrap();
+        assert_eq!(log.0, [(0, BLOCK), (BLOCK, CHUNK), (tail_start, tail)]);
         Ok(())
     }
 }

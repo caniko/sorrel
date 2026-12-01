@@ -24,6 +24,7 @@ in
     pkgConfigDeps = buildInputs;
     packages = with pkgs;
       [
+        cargo-llvm-cov
         cargo-nextest
         cmake
         imagemagick
