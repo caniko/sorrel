@@ -1231,9 +1231,13 @@ mod tests {
             &[],
             [2u32, 2].into_iter().map(u32::to_le_bytes),
         )?;
+        fs::write(with_tmp_suffix(&group), new_group)?;
         fs::write(with_tmp_suffix(&info), new_group)?;
-        // A staged directory cannot replace the existing TSV on any platform.
-        fs::create_dir(with_tmp_suffix(&group))?;
+        // A non-empty directory at the destination cannot be replaced by a
+        // staged file on Unix or Windows.
+        fs::remove_file(&group)?;
+        fs::create_dir(&group)?;
+        fs::write(group.join("blocker"), b"x")?;
 
         let err = publish_staged(root, false, &names).unwrap_err();
         assert_eq!(
@@ -1244,7 +1248,8 @@ mod tests {
         assert!(!with_tmp_suffix(&manifest).exists());
         assert_eq!(read_1d_u32(&clusters)?, [2, 2]);
         assert!(!with_tmp_suffix(&clusters).exists());
-        assert_eq!(fs::read(&group)?, old_group);
+        assert!(group.is_dir());
+        assert_eq!(fs::read(with_tmp_suffix(&group))?, new_group);
         assert_eq!(fs::read(&info)?, old_group);
         assert_eq!(fs::read(with_tmp_suffix(&info))?, new_group);
 
@@ -1256,8 +1261,8 @@ mod tests {
             Ok(())
         };
         assert_root_intact()?;
-        fs::remove_dir(with_tmp_suffix(&group))?;
-        fs::write(with_tmp_suffix(&group), new_group)?;
+        fs::remove_dir_all(&group)?;
+        fs::write(&group, old_group)?;
         roll_forward_pending(root)?;
         roll_forward_pending(root)?;
         assert_root_intact()?;
