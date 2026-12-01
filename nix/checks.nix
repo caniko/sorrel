@@ -61,6 +61,12 @@ in
           export HOME=$(mktemp -d)
           export XDG_RUNTIME_DIR=$HOME
         '';
+        # A separate Cargo invocation keeps workspace features (including
+        # Rayon and the native IO backends) out of these portable library tests.
+        postCheck = ''
+          cargoWithProfile test --locked --no-default-features --lib \
+            -p sorrel-compute -p sorrel-io -p sorrel-data
+        '';
       });
 
     # `sorrel dev ...` (bench, learn) and the bench results DB live behind the
