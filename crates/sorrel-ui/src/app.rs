@@ -1,5 +1,7 @@
 use crate::amplitude_view::AmplitudeViewState;
-use crate::cluster_view::{cluster_table, ClusterRows, ClusterTableState, RowInputs, TableCtx};
+use crate::cluster_view::{
+    cluster_table, ClusterRows, ClusterTableState, RowInputs, TableAction, TableCtx,
+};
 use crate::feature_view::FeatureViewState;
 use crate::intent::{Intent, MoveTarget};
 use crate::jobs::{read, write, Job, JobCtx};
@@ -1779,10 +1781,12 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 }
             }
             Intent::Move(target, op) => {
-                let clusters = match target {
+                let clusters = match &target {
                     MoveTarget::Best => self.selection.best(),
                     MoveTarget::Similar => self.selection.similar(),
                     MoveTarget::All => self.selection.as_slice(),
+                    MoveTarget::Cluster(c) if is_live(*c) => std::slice::from_ref(c),
+                    MoveTarget::Cluster(_) => return,
                 }
                 .to_vec();
                 if clusters.is_empty() {
@@ -2885,7 +2889,7 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
             top: 12,
             bottom: 0,
         });
-        egui::Panel::left("clusters")
+        let label_intent = egui::Panel::left("clusters")
             .frame(side_frame)
             .resizable(true)
             .default_size((root_ui.available_width() * 0.22).max(300.0))
@@ -2928,10 +2932,21 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
                         highlight: &highlight,
                     },
                 );
-                if let Some(click) = click {
-                    click.apply(&mut self.selection, &self.table_state.visible);
+                match click {
+                    Some(TableAction::Select(click)) => {
+                        click.apply(&mut self.selection, &self.table_state.visible);
+                        None
+                    }
+                    Some(TableAction::Relabel(cluster, op)) => {
+                        Some(Intent::Move(MoveTarget::Cluster(cluster), op))
+                    }
+                    None => None,
                 }
-            });
+            })
+            .inner;
+        if let Some(intent) = label_intent {
+            self.dispatch_intent(intent);
+        }
 
         egui::CentralPanel::default()
             .show_inside(root_ui, |ui| self.tiles_and_popouts(&ctx, Some(ui)));

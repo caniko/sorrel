@@ -4,7 +4,9 @@
 //! ranked list, with a `similarity` column sorted best-first by default.
 
 use crate::brush::{Brushes, Ghost};
-use crate::cluster_view::{cluster_table, ClusterRows, ClusterTableState, RowClick, TableCtx};
+use crate::cluster_view::{
+    cluster_table, ClusterRows, ClusterTableState, RowClick, TableAction, TableCtx,
+};
 use crate::jobs::{JobCtx, Memo};
 use crate::theme::{selection_colour, Theme};
 use egui::Ui;
@@ -266,9 +268,10 @@ pub fn similarity_view<P: DataProvider>(
         _ => pane.state.tips.clear(),
     }
     match click? {
-        RowClick::Toggle(c) => Some((c, true)),
+        TableAction::Select(RowClick::Toggle(c)) => Some((c, true)),
         // Shift-click has no range meaning here; treat it as a plain pick.
-        RowClick::Replace(c) | RowClick::Extend(c) => Some((c, false)),
+        TableAction::Select(RowClick::Replace(c) | RowClick::Extend(c)) => Some((c, false)),
+        TableAction::Relabel(..) => None,
     }
 }
 
