@@ -13,8 +13,8 @@
 //! published. Reopening replays the journal onto the root, so every node
 //! stays reachable after a save.
 //!
-//! Files are written atomically (write-then-rename) so a crash mid-save
-//! never leaves the directory half-written.
+//! Each file is written atomically (write-then-rename). Opening a phy
+//! directory finishes any interrupted sealed publish before reading the files.
 
 use crate::cluster_index::ClusterIndex;
 use crate::curation_json::write_curation_json;
@@ -354,8 +354,8 @@ fn clusters_in_row_order(index: &ClusterIndex) -> Vec<u32> {
 /// 3. a `Seal` naming the staged artifacts' hash is journaled;
 /// 4. the tmps are published by one manifest roll-forward.
 ///
-/// A crash anywhere leaves top-level files that match the root or a seal,
-/// which is what `open_phy` accepts; step 4 is finished by the next open.
+/// The next open finishes an interrupted step 4 before checking that the
+/// top-level files match the root or a seal.
 pub fn save_and_seal<P, F>(session: &mut Session<P>, root: &Path, label_str: F) -> Result<()>
 where
     P: DataProvider + ApplyPhyLabel,
@@ -538,6 +538,8 @@ pub(crate) fn has_added_spikes(index: &ClusterIndex) -> bool {
 fn publish_staged(root: &Path, arrays: bool, names: &[String]) -> Result<()> {
     use sorrel_io::kilosort::{roll_forward_pending, REWRITE_PENDING};
     use std::io::Write;
+    let manifest = root.join(REWRITE_PENDING);
+    let tmp = with_tmp_suffix(&manifest);
     let prepare = || -> Result<()> {
         if arrays {
             let phy = root.join(".phy");
@@ -550,18 +552,18 @@ fn publish_staged(root: &Path, arrays: bool, names: &[String]) -> Result<()> {
         // The tmps' directory entries are durable before the manifest names them.
         sync_dir(root);
         // Manifest via tmp + rename so a torn one is never seen.
-        let manifest = root.join(REWRITE_PENDING);
-        let tmp = with_tmp_suffix(&manifest);
         let text: String = names.iter().map(|n| format!("{n}.tmp\t{n}\n")).collect();
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        drop(f);
         sorrel_io::fsutil::replace_file(&tmp, &manifest).context("publish rewrite manifest")?;
         sync_dir(root);
         Ok(())
     };
     if let Err(e) = prepare() {
         discard_staged(root, names);
+        let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     roll_forward_pending(root)?;
@@ -1168,6 +1170,105 @@ mod tests {
             !names.iter().any(|n| n.ends_with(".tmp")),
             "no tmp files should remain after a successful save (got {names:?})"
         );
+    }
+
+    #[test]
+    fn publish_staged_discards_temps_if_manifest_cannot_be_published() -> Result<()> {
+        use sorrel_io::kilosort::REWRITE_PENDING;
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let final_path = root.join("spike_clusters.npy");
+        let staged = with_tmp_suffix(&final_path);
+        let manifest = root.join(REWRITE_PENDING);
+        let names = ["spike_clusters.npy".to_owned()];
+        let rows = || [2u32, 2].into_iter().map(u32::to_le_bytes);
+        write_1d_u32_atomic(&final_path, &[0, 1])?;
+        write_rows_tmp(&final_path, "<u4", &[], rows())?;
+        fs::create_dir(&manifest)?;
+
+        let err = publish_staged(root, false, &names).unwrap_err();
+        assert_eq!(err.to_string(), "publish rewrite manifest");
+        assert_eq!(read_1d_u32(&final_path)?, [0, 1]);
+        assert!(manifest.is_dir());
+        assert!(!staged.exists());
+        assert!(!with_tmp_suffix(&manifest).exists());
+
+        fs::remove_dir(&manifest)?;
+        write_rows_tmp(&final_path, "<u4", &[], rows())?;
+        publish_staged(root, false, &names)?;
+        assert_eq!(read_1d_u32(&final_path)?, [2, 2]);
+        assert!(!staged.exists());
+        assert!(!manifest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_staged_rolls_forward_after_a_partial_publish() -> Result<()> {
+        use sorrel_io::kilosort::{roll_forward_pending, REWRITE_PENDING};
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let names = [
+            "spike_clusters.npy",
+            "cluster_group.tsv",
+            "cluster_info.tsv",
+        ]
+        .map(str::to_owned);
+        let [clusters, group, info] = names.each_ref().map(|name| root.join(name));
+        let manifest = root.join(REWRITE_PENDING);
+        let old_group = b"cluster_id\tgroup\n1\tgood\n";
+        let new_group = b"cluster_id\tgroup\n2\tgood\n";
+        write_1d_u32_atomic(&clusters, &[0, 1])?;
+        fs::write(&group, old_group)?;
+        fs::write(&info, old_group)?;
+        capture_root(root, &names, &[])?;
+        write_rows_tmp(
+            &clusters,
+            "<u4",
+            &[],
+            [2u32, 2].into_iter().map(u32::to_le_bytes),
+        )?;
+        fs::write(with_tmp_suffix(&info), new_group)?;
+        // A staged directory cannot replace the existing TSV on any platform.
+        fs::create_dir(with_tmp_suffix(&group))?;
+
+        let err = publish_staged(root, false, &names).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "roll forward cluster_group.tsv.tmp -> cluster_group.tsv"
+        );
+        assert!(manifest.is_file());
+        assert!(!with_tmp_suffix(&manifest).exists());
+        assert_eq!(read_1d_u32(&clusters)?, [2, 2]);
+        assert!(!with_tmp_suffix(&clusters).exists());
+        assert_eq!(fs::read(&group)?, old_group);
+        assert_eq!(fs::read(&info)?, old_group);
+        assert_eq!(fs::read(with_tmp_suffix(&info))?, new_group);
+
+        let assert_root_intact = || -> Result<()> {
+            let view = RootView::open(root)?;
+            assert_eq!(read_1d_u32(&view.path(&names[0]))?, [0, 1]);
+            assert_eq!(fs::read(view.path(&names[1]))?, old_group);
+            assert_eq!(fs::read(view.path(&names[2]))?, old_group);
+            Ok(())
+        };
+        assert_root_intact()?;
+        fs::remove_dir(with_tmp_suffix(&group))?;
+        fs::write(with_tmp_suffix(&group), new_group)?;
+        roll_forward_pending(root)?;
+        roll_forward_pending(root)?;
+        assert_root_intact()?;
+        assert_eq!(read_1d_u32(&clusters)?, [2, 2]);
+        assert_eq!(fs::read(&group)?, new_group);
+        assert_eq!(fs::read(&info)?, new_group);
+        assert!(names
+            .iter()
+            .all(|n| !with_tmp_suffix(&root.join(n)).exists()));
+        assert!(!manifest.exists());
+        Ok(())
     }
 
     #[test]

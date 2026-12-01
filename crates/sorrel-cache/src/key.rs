@@ -77,27 +77,28 @@ pub struct FingerprintBuilder {
 impl FingerprintBuilder {
     pub fn new() -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"sorrel-cache-fingerprint-v1");
+        hasher.update(b"sorrel-cache-fingerprint-v2");
         Self { hasher }
     }
 
     pub fn add_provider_identity(mut self, bytes: &[u8]) -> Self {
-        self.add_segment(b"provider_identity", bytes);
+        self.add_segment(0, b"provider_identity", bytes);
         self
     }
 
     pub fn add_algo_version(mut self, version: u32) -> Self {
-        self.add_segment(b"algo_version", &version.to_le_bytes());
+        self.add_segment(0, b"algo_version", &version.to_le_bytes());
         self
     }
 
     pub fn add_journal_head(mut self, head: u64) -> Self {
-        self.add_segment(b"journal_head", &head.to_le_bytes());
+        self.add_segment(0, b"journal_head", &head.to_le_bytes());
         self
     }
 
     pub fn add_params<T: bytemuck::NoUninit>(mut self, params: &T) -> Self {
         self.add_segment(
+            1,
             std::any::type_name::<T>().as_bytes(),
             bytemuck::bytes_of(params),
         );
@@ -105,7 +106,7 @@ impl FingerprintBuilder {
     }
 
     pub fn add_param_bytes(mut self, label: &'static str, bytes: &[u8]) -> Self {
-        self.add_segment(label.as_bytes(), bytes);
+        self.add_segment(2, label.as_bytes(), bytes);
         self
     }
 
@@ -113,7 +114,9 @@ impl FingerprintBuilder {
         Fingerprint(*self.hasher.finalize().as_bytes())
     }
 
-    fn add_segment(&mut self, label: &[u8], bytes: &[u8]) {
+    fn add_segment(&mut self, domain: u8, label: &[u8], bytes: &[u8]) {
+        // A caller-supplied label must not impersonate a built-in or typed field.
+        self.hasher.update(&[domain]);
         self.hasher.update(&(label.len() as u32).to_le_bytes());
         self.hasher.update(label);
         self.hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -124,5 +127,58 @@ impl FingerprintBuilder {
 impl Default for FingerprintBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_parameters_cannot_impersonate_other_fields() {
+        let named = |label, bytes: &[u8]| {
+            Fingerprint::builder()
+                .add_param_bytes(label, bytes)
+                .finish()
+        };
+        assert_ne!(
+            named("provider_identity", b"recording"),
+            Fingerprint::builder()
+                .add_provider_identity(b"recording")
+                .finish()
+        );
+        assert_ne!(
+            named("algo_version", &1u32.to_le_bytes()),
+            Fingerprint::builder().add_algo_version(1).finish()
+        );
+        assert_ne!(
+            named("journal_head", &42u64.to_le_bytes()),
+            Fingerprint::builder().add_journal_head(42).finish()
+        );
+        assert_ne!(
+            named(std::any::type_name::<u8>(), &[42]),
+            Fingerprint::builder().add_params(&42u8).finish()
+        );
+    }
+
+    #[test]
+    fn fingerprint_frames_parameter_labels_and_adjacent_values() {
+        let builder = Fingerprint::builder();
+        assert_ne!(
+            builder.clone().add_param_bytes("ab", b"c").finish(),
+            builder.clone().add_param_bytes("a", b"bc").finish()
+        );
+        let pair = |left: &[u8], right: &[u8]| {
+            builder
+                .clone()
+                .add_param_bytes("left", left)
+                .add_param_bytes("right", right)
+                .finish()
+        };
+        assert_ne!(pair(b"ab", b"c"), pair(b"a", b"bc"));
+        assert_ne!(
+            pair(b"abc", b""),
+            builder.add_param_bytes("left", b"abc").finish()
+        );
     }
 }

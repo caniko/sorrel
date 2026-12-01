@@ -117,6 +117,7 @@ fn fingerprints_differ_when_key_inputs_change() {
     )
     .fingerprint;
 
+    assert_eq!(base, key("amplitudes", 1, b"provider-a", 10).fingerprint);
     assert_ne!(base, provider);
     assert_ne!(base, journal);
     assert_ne!(base, algo);
