@@ -198,6 +198,8 @@ impl AmplitudeViewState {
 
     pub fn cancel(&mut self) {
         self.memo.cancel();
+        self.pending_split = None;
+        self.want_full = false;
     }
 
     pub fn pending(&self) -> bool {
@@ -931,6 +933,18 @@ mod tests {
             [(0, 1.), (1, 3.), (2, 5.), (3, 7.), (4, 5.)]
         );
         assert_eq!(provider.read_count(), 5);
+    }
+
+    #[test]
+    fn cancelling_jobs_disarms_a_pending_raw_split() {
+        let mut state = AmplitudeViewState {
+            kind: AmpKind::Raw,
+            threshold: Some(10.0),
+            ..Default::default()
+        };
+        state.want_full = true;
+        state.cancel();
+        assert!(!state.want_full);
     }
 
     #[test]

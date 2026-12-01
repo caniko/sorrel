@@ -60,6 +60,14 @@ pub enum Pane {
     History,
 }
 
+pub(crate) fn pane_selection<'a>(
+    frozen: &'a std::collections::HashMap<Pane, Vec<ClusterId>>,
+    pane: Pane,
+    global: &'a [ClusterId],
+) -> &'a [ClusterId] {
+    frozen.get(&pane).map_or(global, Vec::as_slice)
+}
+
 impl Pane {
     pub const ALL: [Pane; 24] = [
         Pane::Trace,
@@ -569,6 +577,7 @@ pub enum ViewAction {
         splits: Vec<(ClusterId, Vec<u32>)>,
         keep_selected: bool,
     },
+    CutCcgBin(crate::brush::SpikeBrushKey),
     Suggest(SuggestAction),
     /// Similar-pane row click: make `cluster` the similar selection
     /// (`add == false`) or toggle it in the similar part (`add == true`).
@@ -965,7 +974,7 @@ impl<P: DataProvider> Behavior<Pane> for ViewBehavior<'_, P> {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(padded));
         let ui = &mut ui;
         let session = self.session;
-        let selected: &[ClusterId] = frozen.as_deref().unwrap_or(self.selection);
+        let selected = frozen.as_deref().unwrap_or(self.selection);
         let scroll = |ui: &mut Ui, pane: Pane, f: &mut dyn FnMut(&mut Ui)| {
             egui::ScrollArea::vertical()
                 .id_salt(pane.title())
@@ -1090,9 +1099,10 @@ impl<P: DataProvider> Behavior<Pane> for ViewBehavior<'_, P> {
             }
             Pane::Ccg => {
                 let (cache, p, jobs) = (&mut *self.ccg_cache, &mut self.view_params.ccg, self.jobs);
-                let brushes = &*self.brushes;
+                let brushes = &mut *self.brushes;
+                let actions = &mut self.actions;
                 scroll(ui, *pane, &mut |ui| {
-                    correlogram_grid_view(ui, session, selected, cache, jobs, p, brushes)
+                    correlogram_grid_view(ui, session, selected, cache, jobs, p, brushes, actions)
                 });
             }
             Pane::Features => {

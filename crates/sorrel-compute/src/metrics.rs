@@ -125,15 +125,7 @@ pub fn correlograms(
         .flat_map(|(i, t)| t.iter().map(move |s| (s.0, i)))
         .collect();
     events.sort_unstable();
-    for (a, &(sa, ca)) in events.iter().enumerate() {
-        for &(sb, cb) in &events[a + 1..] {
-            let d = ((sb - sa) / bin) as usize;
-            if d > half {
-                break;
-            }
-            c[ca][cb][d] += 1;
-        }
-    }
+    count_correlogram_pairs(&events, bin, half, &mut c);
     let mut out = vec![vec![vec![0u32; 2 * half + 1]; n]; n];
     for i in 0..n {
         for j in 0..n {
@@ -145,6 +137,24 @@ pub fn correlograms(
         }
     }
     out
+}
+
+fn count_correlogram_pairs(
+    events: &[(u64, usize)],
+    bin: u64,
+    half: usize,
+    counts: &mut [Vec<Vec<u32>>],
+) {
+    for (a, &(sa, ca)) in events.iter().enumerate() {
+        for &(sb, cb) in &events[a + 1..] {
+            let d = (sb - sa) / bin;
+            if d > half as u64 {
+                break;
+            }
+            let count = &mut counts[ca][cb][d as usize];
+            *count = count.saturating_add(1);
+        }
+    }
 }
 
 /// Expected count per bin of a correlogram between trains of `n_i` and `n_j`
@@ -1020,6 +1030,13 @@ mod tests {
         let times = si([42u64]);
         let h = auto_correlogram(&times, 50, 10);
         assert_eq!(h.iter().copied().sum::<u32>(), 0);
+    }
+
+    #[test]
+    fn correlogram_pair_counter_saturates() {
+        let mut counts = vec![vec![vec![u32::MAX - 1, 0]]];
+        count_correlogram_pairs(&[(5, 0), (5, 0), (5, 0), (6, 0)], 1, 1, &mut counts);
+        assert_eq!(counts, [vec![vec![u32::MAX, 3]]]);
     }
 
     #[test]

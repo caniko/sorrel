@@ -4,7 +4,7 @@ use crate::cluster_view::{
 };
 use crate::feature_view::FeatureViewState;
 use crate::intent::{Intent, MoveTarget};
-use crate::jobs::{read, write, Job, JobCtx};
+use crate::jobs::{read, write, Job, JobCtx, JobPoll};
 use crate::layout::{self, Pane, TraceControls, ViewAction, ViewBehavior};
 use crate::prefs::UiPrefs;
 use crate::selection::SelectionSet;
@@ -979,6 +979,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// Stop background jobs so the write lock is free at once.
     fn cancel_jobs(&mut self) {
         self.waveform_cache.cancel();
+        self.ccg_cache.cancel();
         self.suggest_cache.cancel();
         self.quality_cache.cancel();
         self.depth_memo.cancel();
@@ -1210,15 +1211,23 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         }
     }
 
-    fn jobs_pending(&self) -> bool {
-        self.suggest_cache.pending()
-            || self.quality_cache.pending()
-            || self.feature_state.pending()
-            || self.amplitude_state.pending()
-            || self.template_features.pending()
-            || self.spike_attrs.pending()
-            || self.depth_memo.pending()
-            || self.phy_export_job.is_some()
+    fn pending_job_groups(&self) -> impl Iterator<Item = &'static str> {
+        [
+            ("features", self.feature_state.pending()),
+            ("quality", self.quality_cache.pending()),
+            ("amplitudes", self.amplitude_state.pending()),
+            ("template features", self.template_features.pending()),
+            ("spike attributes", self.spike_attrs.pending()),
+            ("spike depths", self.depth_memo.pending()),
+            ("merge suggestions", self.suggest_cache.pending()),
+            ("correlograms", self.ccg_cache.pending()),
+            (
+                "phy export",
+                self.phy_export_job.as_ref().is_some_and(Job::is_running),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(group, running)| running.then_some(group))
     }
 
     /// Dispatch a curation command and do the bookkeeping every mutation
@@ -1432,7 +1441,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         expected_version: u64,
         splits: Vec<(ClusterId, Vec<u32>)>,
         keep_selected: bool,
-    ) {
+    ) -> bool {
         let sources = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ClusterId>::new()));
         let build_sources = std::rc::Rc::clone(&sources);
         let mut no_split = None;
@@ -1440,7 +1449,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             if keep_selected {
                 "lasso split"
             } else {
-                "threshold split"
+                "split"
             },
             |session| {
                 if session.version() != expected_version {
@@ -1506,6 +1515,73 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         if let (true, Some(message)) = (ok, no_split) {
             self.status = toast(message);
         }
+        ok
+    }
+
+    /// Return whether the active CCG brush handled Split, including rejections.
+    fn apply_ccg_bin_split(&mut self) -> bool {
+        let Some(brush) = self
+            .brushes
+            .spikes
+            .as_ref()
+            .filter(|b| b.source == crate::brush::BrushSource::CcgBin)
+        else {
+            return false;
+        };
+        let version = brush.version;
+        let stale = "CCG bin is stale — click a current CCG bar to cut";
+        let mut splits = Vec::new();
+        let mut whole = None;
+        {
+            let s = read(&self.session);
+            if version != s.version() {
+                self.status = toast(stale);
+                return true;
+            }
+            let exact;
+            let brush = if let Some(spec) = self
+                .ccg_cache
+                .active_bin_spec(&self.brushes)
+                .filter(|spec| spec.coverage < 1.0)
+            {
+                exact = spec.extract_live(&s);
+                let Some(brush) = exact.as_ref() else {
+                    self.status = toast("CCG bin contains no spikes — nothing to split");
+                    return true;
+                };
+                brush
+            } else {
+                brush
+            };
+            for (cluster, locals) in &brush.spikes {
+                let total = s.spike_times(*cluster).len();
+                let Some(&last) = locals.last() else { continue };
+                if last as usize >= total || !locals.is_sorted_by(|a, b| a < b) {
+                    self.status =
+                        toast(format!("CCG bin has invalid spike indices for c{cluster}"));
+                    return true;
+                }
+                if locals.len() == total {
+                    whole = Some(*cluster);
+                } else {
+                    splits.push((*cluster, locals.to_vec()));
+                }
+            }
+        }
+        if splits.is_empty() {
+            self.status = toast(whole.map_or_else(
+                || "CCG bin contains no spikes — nothing to split".into(),
+                |cluster| format!("CCG bin contains all spikes of c{cluster} — nothing to split"),
+            ));
+        } else if self.apply_splits(version, splits, false) {
+            self.brushes.spikes = None;
+            if let (Some(cluster), Some((message, _))) = (whole, &mut self.status) {
+                message.push_str(&format!(
+                    " · skipped c{cluster} (bin contains all its spikes)"
+                ));
+            }
+        }
+        true
     }
 
     fn save(&mut self) {
@@ -2009,8 +2085,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     None => self.status = toast("every selected cluster has a single template"),
                 }
             }
-            // phy asks every view for its lasso; the first armed one splits.
             Intent::Split => {
+                if self.apply_ccg_bin_split() {
+                    return;
+                }
+                // phy asks every view for its lasso; the first armed one splits.
                 if self.feature_state.can_split() {
                     self.feature_state.request_split();
                     self.status = toast("K accepted · selecting all enclosed spikes…");
@@ -2021,7 +2100,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 } else if self.spike_attrs.lasso_closed() {
                     self.spike_attrs.request_split();
                 } else {
-                    self.status = toast("draw a lasso first: Ctrl+click in Features or Amplitudes");
+                    self.status =
+                        toast("draw a lasso in Features/Amplitudes or click a CCG bar first");
                 }
             }
             Intent::RemoveDuplicates => self.apply_remove_duplicates(0.2),
@@ -2039,7 +2119,17 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, dirty: bool) {
+    fn reconcile_brushes(&mut self, version: u64) -> bool {
+        self.brushes.sync(version);
+        self.ccg_cache.reconcile_external(
+            layout::pane_selection(&self.frozen, Pane::Ccg, self.selection.as_slice()),
+            version,
+            &self.view_params.ccg,
+            &mut self.brushes,
+        )
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, dirty: bool) -> Option<ViewAction> {
         // Everything the bar shows is read up front so no lock is held
         // while buttons dispatch commands.
         let (info, undo, redo) = {
@@ -2055,6 +2145,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 s.redo_commands().last().map(describe_command),
             )
         };
+        let mut cut = None;
         ui.horizontal(|ui| {
             ui.heading(egui::RichText::new("Sorrel").strong())
                 .on_hover_text(format!(
@@ -2147,7 +2238,14 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             ui.separator();
             ui.label(format!("{} selected", self.selection.len()));
             ui.separator();
-            crate::brush::chips(ui, &mut self.brushes);
+            let pinned = self.ccg_cache.is_pinned_brush(&self.brushes);
+            if crate::brush::chips(ui, &mut self.brushes, pinned) {
+                cut = self
+                    .brushes
+                    .spikes
+                    .as_ref()
+                    .map(|brush| ViewAction::CutCcgBin(brush.key()));
+            }
 
             let undo_tip = undo
                 .as_ref()
@@ -2211,14 +2309,23 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 self.dispatch_intent(Intent::MergeSelection);
             }
 
-            if let Some(done) = self.phy_export_job.as_ref().and_then(Job::try_take) {
-                self.phy_export_job = None;
-                match done {
-                    Ok(dir) => {
-                        self.status = toast(format!("exported phy to {}", dir.display()));
-                        self.error = None;
+            if let Some(job) = &self.phy_export_job {
+                match job.poll_result() {
+                    JobPoll::Pending => {}
+                    JobPoll::Ready(done) => {
+                        self.phy_export_job = None;
+                        match done {
+                            Ok(dir) => {
+                                self.status = toast(format!("exported phy to {}", dir.display()));
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(format!("phy export failed: {e:#}")),
+                        }
                     }
-                    Err(e) => self.error = Some(format!("phy export failed: {e:#}")),
+                    JobPoll::Disconnected => {
+                        self.phy_export_job = None;
+                        self.error = Some("phy export failed: worker stopped".into());
+                    }
                 }
             }
             let save_tip = match self.save_dir.as_deref() {
@@ -2342,10 +2449,12 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     // Whatever room is left between the two groups goes to
                     // the transient message, truncated with the full text
                     // on hover.
-                    if self.jobs_pending() {
-                        ui.weak("working…").on_hover_text(
-                            "Background metrics are computing; curation stays responsive.",
-                        );
+                    let groups: Vec<_> = self.pending_job_groups().collect();
+                    if !groups.is_empty() {
+                        ui.weak("working…").on_hover_text(format!(
+                            "Background work in progress ({}); curation stays responsive.",
+                            groups.join(", ")
+                        ));
                         ui.spinner();
                     }
                     if let Some(err) = self.error.clone() {
@@ -2363,6 +2472,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 })
             });
         });
+        cut
     }
 
     fn apply_view_action(&mut self, action: ViewAction) {
@@ -2385,7 +2495,25 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 expected_version,
                 splits,
                 keep_selected,
-            } => self.apply_splits(expected_version, splits, keep_selected),
+            } => {
+                self.apply_splits(expected_version, splits, keep_selected);
+            }
+            ViewAction::CutCcgBin(expected_key) => {
+                if self.pending_confirm.is_none()
+                    && self
+                        .brushes
+                        .spikes
+                        .as_ref()
+                        .map(crate::brush::SpikeBrush::key)
+                        == Some(expected_key)
+                {
+                    let version = read(&self.session).version();
+                    self.reconcile_brushes(version);
+                    if self.ccg_cache.is_pinned_brush(&self.brushes) {
+                        self.apply_ccg_bin_split();
+                    }
+                }
+            }
             ViewAction::Suggest(act) => self.apply_suggest_action(act),
             ViewAction::SelectSimilar { cluster, add } => {
                 if add {
@@ -2576,10 +2704,13 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             egui: ctx.clone(),
         };
         let actions = {
-            let session = read(&self.session);
+            let session = read(&jobs.session);
             self.table_state
                 .visible
                 .retain(|&c| !session.spike_times(c).is_empty());
+            if self.reconcile_brushes(session.version()) {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             // Depths are backend-specific and walk every spike, so they
             // come from a worker and are memoised per curation version.
             let depths_arc = self.depth_fn.and_then(|f| {
@@ -2637,7 +2768,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 self.scheme_colours = Some((scheme_key, self.scheme_gen, colours));
             }
             let (_, colours_gen, colours) = self.scheme_colours.as_ref().expect("just built");
-            self.brushes.sync(session.version());
+            let spike_brush_before = self
+                .brushes
+                .spikes
+                .as_ref()
+                .map(crate::brush::SpikeBrush::key);
             let feature_link = self.feature_state.link_for(&selected, session.version());
             let mut behavior = ViewBehavior {
                 session: &session,
@@ -2704,6 +2839,15 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 dataset.as_deref().unwrap_or_default(),
                 &mut behavior,
             );
+            if behavior
+                .brushes
+                .spikes
+                .as_ref()
+                .map(crate::brush::SpikeBrush::key)
+                != spike_brush_before
+            {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             (behavior.actions, behavior.scheme_delta)
         };
         let (actions, scheme_delta) = actions;
@@ -2853,9 +2997,12 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
         // 24 px controls + 6 px margins = a 36 px bar.
         let bar_frame = egui::Frame::side_top_panel(root_ui.style())
             .inner_margin(egui::Margin::symmetric(8, 6));
-        egui::Panel::top("top")
+        let version = read(&self.session).version();
+        self.reconcile_brushes(version);
+        let top_bar_action = egui::Panel::top("top")
             .frame(bar_frame)
-            .show_inside(root_ui, |ui| self.top_bar(ui, dirty));
+            .show_inside(root_ui, |ui| self.top_bar(ui, dirty))
+            .inner;
         if self.merge_mode.is_some() {
             let (staged, similar) = (self.selection.best().len(), self.selection.similar().len());
             egui::Panel::bottom("merge-mode")
@@ -2950,6 +3097,10 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
 
         egui::CentralPanel::default()
             .show_inside(root_ui, |ui| self.tiles_and_popouts(&ctx, Some(ui)));
+        if let Some(action) = top_bar_action {
+            self.apply_view_action(action);
+            ctx.request_repaint();
+        }
         if let Some(notice) = self.feature_state.take_notice() {
             log::warn!("{notice}");
             self.status = toast(notice);
@@ -3052,6 +3203,7 @@ mod tests {
     //! `dispatch_intent`, save/dirty bookkeeping, and the toast-message
     //! plumbing — i.e. all the behaviour a user observes that isn't pixels.
     use super::*;
+    use crate::brush::{BrushSource, SpikeBrush};
     use sorrel_data::session::ApplyPhyLabel;
     use sorrel_data::{Journal, PhyLabelOp, Session};
     use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples, TraceSlice};
@@ -4031,6 +4183,253 @@ mod tests {
         assert_eq!(history_len(&app), 0);
         assert_eq!(read(&app.session).spike_clusters_global(), before);
         assert!(app.status.as_ref().unwrap().0.contains("no spikes inside"));
+    }
+
+    #[test]
+    fn a_panicking_phy_export_stops_showing_as_busy_and_releases_its_job_slot() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (mut app, _dir) = make_app();
+        let (finish_tx, finish_rx) = channel();
+        let (repaint_tx, repaint_rx) = channel();
+        app.phy_export_job = Some(Job::spawn_owned(
+            (),
+            move || repaint_tx.send(()).unwrap(),
+            move |_| {
+                finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("test export worker panic");
+            },
+        ));
+        assert!(app.pending_job_groups().any(|group| group == "phy export"));
+        finish_tx.send(()).unwrap();
+        repaint_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.pending_job_groups().all(|group| group != "phy export"));
+        assert!(app.phy_export_job.is_some());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(app.top_bar(ui, false).is_none());
+        });
+        assert!(app.phy_export_job.is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("phy export failed: worker stopped")
+        );
+    }
+
+    #[test]
+    fn split_cuts_the_acg_brush_before_an_older_lasso_and_undo_restores_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = ClusterId(0);
+        let child = ClusterId(1);
+        let times = vec![SampleIndex(10), SampleIndex(30), SampleIndex(800)];
+        let provider = StubProvider {
+            spikes: vec![times.clone()],
+            span: None,
+        };
+        let journal = Journal::open_or_create(&dir.path().join("j.sqlite"), 0xCAFE, 1).unwrap();
+        let session = Session::new(provider, journal);
+        let version = session.version();
+        let mut app = SorrelApp::new(session, label_str);
+        app.selection.replace(source);
+        app.feature_state.set_test_lasso();
+        assert!(app.feature_state.can_split());
+        app.brushes.spikes = SpikeBrush::new(BrushSource::CcgBin, version, [(source, vec![1, 0])]);
+
+        app.dispatch_intent(Intent::Split);
+        assert!(!app.feature_state.interaction_summary().split_pending);
+        assert!(app.brushes.spikes.is_none());
+        assert_eq!(app.selection.as_slice(), &[source, child]);
+        {
+            let s = read(&app.session);
+            assert_eq!(s.spike_times(source), &times[2..]);
+            assert_eq!(s.spike_times(child), &times[..2]);
+            assert_ne!(s.version(), version);
+            assert_eq!(s.history_len(), 1);
+            assert!(matches!(
+                s.history_commands().last(),
+                Some(CurationCommand::Split { cluster, spike_idx, by: sorrel_data::command::Method::Manual, .. })
+                    if *cluster == source && spike_idx == &[0, 1]
+            ));
+        }
+        app.dispatch_intent(Intent::Undo);
+        let s = read(&app.session);
+        assert_eq!(s.n_clusters(), 1);
+        assert_eq!(s.spike_times(source), times);
+        assert_eq!(s.history_len(), 0);
+        assert_eq!(app.selection.as_slice(), &[source]);
+    }
+
+    #[test]
+    fn split_cuts_both_ccg_clusters_in_one_undo_step() {
+        let (mut app, _dir) = make_app();
+        let version = read(&app.session).version();
+        let before = read(&app.session).spike_clusters_global().to_vec();
+        app.brushes.spikes = SpikeBrush::new(
+            BrushSource::CcgBin,
+            version,
+            [(ClusterId(0), vec![1]), (ClusterId(1), vec![0])],
+        );
+
+        app.apply_view_action(ViewAction::Intent(Intent::Split));
+        assert!(app.brushes.spikes.is_none());
+        assert_eq!(
+            app.selection.as_slice(),
+            &[ClusterId(0), ClusterId(3), ClusterId(1), ClusterId(4)]
+        );
+        {
+            let s = read(&app.session);
+            assert_eq!(s.spike_times(ClusterId(0)), &[SampleIndex(10)]);
+            assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(30)]);
+            assert_eq!(s.spike_times(ClusterId(1)), &[SampleIndex(60)]);
+            assert_eq!(s.spike_times(ClusterId(4)), &[SampleIndex(40)]);
+            assert_eq!(s.history_len(), 1);
+            assert!(matches!(
+                s.history_commands().last(),
+                Some(CurationCommand::Batch { children }) if children.len() == 2
+            ));
+        }
+        app.dispatch_intent(Intent::Undo);
+        let s = read(&app.session);
+        assert_eq!(s.history_len(), 0);
+        assert_eq!(s.spike_clusters_global(), before);
+    }
+
+    #[test]
+    fn subsampled_ccg_cut_extracts_all_bin_spikes_from_the_live_train() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = ClusterId(0);
+        let child = ClusterId(1);
+        let paired: Vec<_> = (0..60_000)
+            .flat_map(|i| [SampleIndex(i * 10), SampleIndex(i * 10 + 1)])
+            .collect();
+        let remainder = [SampleIndex(900_000)];
+        let provider = StubProvider {
+            spikes: vec![[paired.as_slice(), &remainder].concat()],
+            span: None,
+        };
+        let journal = Journal::open_or_create(&dir.path().join("j.sqlite"), 0xCAFE, 1).unwrap();
+        let mut app = SorrelApp::new(Session::new(provider, journal), label_str);
+        app.selection.replace(source);
+        app.view_params.ccg.bin_ms = 0.1; // Three samples: no pairs between groups.
+        app.ccg_cache.pin_test_bin(
+            app.selection.as_slice(),
+            &app.view_params.ccg,
+            &JobCtx {
+                session: Arc::clone(&app.session),
+                egui: egui::Context::default(),
+            },
+            &mut app.brushes,
+        );
+        let preview = app.brushes.spikes.as_ref().unwrap();
+        assert!(preview.len() <= 100_000);
+        assert!(
+            app.ccg_cache
+                .active_bin_spec(&app.brushes)
+                .unwrap()
+                .coverage
+                < 1.0
+        );
+        let key = preview.key();
+
+        // A cut queued for a different brush must leave even another valid pin alone.
+        let wrong_key = SpikeBrush::new(BrushSource::CcgBin, preview.version, [(source, vec![0])])
+            .unwrap()
+            .key();
+        app.apply_view_action(ViewAction::CutCcgBin(wrong_key));
+        assert_eq!(history_len(&app), 0);
+
+        app.apply_view_action(ViewAction::CutCcgBin(key));
+        let s = read(&app.session);
+        assert_eq!(s.history_len(), 1);
+        assert_eq!(s.spike_times(source), &remainder);
+        assert_eq!(s.spike_times(child), paired);
+    }
+
+    #[test]
+    fn split_view_action_rejects_stale_local_indices() {
+        let (mut app, _dir) = make_app();
+        let version = read(&app.session).version();
+        app.apply_view_action(ViewAction::Split {
+            expected_version: version,
+            splits: vec![(ClusterId(1), vec![0])],
+            keep_selected: true,
+        });
+        assert_eq!(history_len(&app), 1);
+        let before = read(&app.session).spike_clusters_global().to_vec();
+
+        app.apply_view_action(ViewAction::Split {
+            expected_version: version,
+            splits: vec![(ClusterId(0), vec![0])],
+            keep_selected: true,
+        });
+        assert!(app.error.as_deref().unwrap().contains("session changed"));
+        assert_eq!(history_len(&app), 1);
+        assert_eq!(read(&app.session).spike_clusters_global(), before);
+    }
+
+    #[test]
+    fn split_rejects_a_full_ccg_bin_but_cuts_partial_clusters_in_a_mixed_bin() {
+        let (mut app, _dir) = make_app();
+        let version = read(&app.session).version();
+        let before = read(&app.session).spike_clusters_global().to_vec();
+        app.brushes.spikes =
+            SpikeBrush::new(BrushSource::CcgBin, version, [(ClusterId(0), vec![0, 1])]);
+
+        app.dispatch_intent(Intent::Split);
+        assert!(app.status.as_ref().unwrap().0.contains("all spikes of c0"));
+        assert_eq!(history_len(&app), 0);
+        assert_eq!(read(&app.session).version(), version);
+        assert_eq!(read(&app.session).spike_clusters_global(), before);
+        assert!(app.brushes.spikes.is_some());
+
+        app.brushes.spikes = SpikeBrush::new(
+            BrushSource::CcgBin,
+            version,
+            [(ClusterId(0), vec![0, 1]), (ClusterId(1), vec![0])],
+        );
+        app.dispatch_intent(Intent::Split);
+        assert!(app.status.as_ref().unwrap().0.contains("skipped c0"));
+        let s = read(&app.session);
+        assert_eq!(
+            s.spike_times(ClusterId(0)),
+            &[SampleIndex(10), SampleIndex(30)]
+        );
+        assert_eq!(s.spike_times(ClusterId(1)), &[SampleIndex(60)]);
+        assert_eq!(s.spike_times(ClusterId(3)), &[SampleIndex(40)]);
+        assert_eq!(s.n_clusters(), 4);
+    }
+
+    #[test]
+    fn split_rejects_stale_and_invalid_ccg_brushes_without_falling_through_to_a_lasso() {
+        let (mut app, _dir) = make_app();
+        let source = ClusterId(0);
+        let version = read(&app.session).version();
+        let before = read(&app.session).spike_clusters_global().to_vec();
+        app.feature_state.set_test_lasso();
+
+        for (version, locals, reason) in [
+            (version.wrapping_add(1), vec![0], "CCG bin is stale"),
+            (version, vec![0, 2], "invalid spike indices"),
+        ] {
+            app.brushes.spikes = SpikeBrush::new(BrushSource::CcgBin, version, [(source, locals)]);
+            app.dispatch_intent(Intent::Split);
+            assert!(app.status.as_ref().unwrap().0.contains(reason));
+            assert!(!app.feature_state.interaction_summary().split_pending);
+            assert_eq!(history_len(&app), 0);
+            assert_eq!(read(&app.session).spike_clusters_global(), before);
+        }
+
+        app.brushes.spikes =
+            SpikeBrush::new(BrushSource::FeatureLasso, version, [(source, vec![0])]);
+        app.dispatch_intent(Intent::Split);
+        assert!(app.feature_state.interaction_summary().split_pending);
+        assert_eq!(
+            history_len(&app),
+            0,
+            "Features commits when its hits are ready"
+        );
     }
 
     #[test]

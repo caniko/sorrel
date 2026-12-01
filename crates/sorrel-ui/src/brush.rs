@@ -33,6 +33,7 @@ pub enum BrushSource {
     TemplateFeatureLasso,
     IsiViolators,
     Duplicates,
+    CcgBin,
 }
 
 impl BrushSource {
@@ -46,7 +47,35 @@ impl BrushSource {
             Self::TemplateFeatureLasso => "Tmpl features lasso",
             Self::IsiViolators => "ISI violators",
             Self::Duplicates => "duplicates",
+            Self::CcgBin => "CCG bin",
         }
+    }
+
+    pub fn is_diagnostic(self) -> bool {
+        matches!(self, Self::IsiViolators | Self::Duplicates | Self::CcgBin)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_brush_sources() {
+    assert_eq!(BrushSource::CcgBin.label(), "CCG bin");
+    for source in [
+        BrushSource::CcgBin,
+        BrushSource::IsiViolators,
+        BrushSource::Duplicates,
+    ] {
+        assert!(source.is_diagnostic());
+    }
+    for source in [
+        BrushSource::FeatureLasso,
+        BrushSource::KMeansPart,
+        BrushSource::AmplitudeLasso,
+        BrushSource::AmplitudeThreshold,
+        BrushSource::SpikeDataLasso,
+        BrushSource::TemplateFeatureLasso,
+    ] {
+        assert!(!source.is_diagnostic());
     }
 }
 
@@ -63,6 +92,8 @@ pub struct SpikeBrush {
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+pub type SpikeBrushKey = (BrushSource, u64, usize, usize);
+
 impl SpikeBrush {
     /// Build a brush; sorts and dedups each cluster's indices and drops
     /// empty clusters. `None` when nothing is left.
@@ -74,7 +105,9 @@ impl SpikeBrush {
         let spikes: Vec<(ClusterId, Arc<[u32]>)> = spikes
             .into_iter()
             .filter_map(|(c, mut v)| {
-                v.sort_unstable();
+                if !v.is_sorted() {
+                    v.sort_unstable();
+                }
                 v.dedup();
                 (!v.is_empty()).then(|| (c, Arc::from(v)))
             })
@@ -110,7 +143,7 @@ impl SpikeBrush {
     /// Identity for caches: changes whenever a brush is built anew (a clone
     /// keeps it). The last field is the unique generation, not an address a
     /// later allocation could reuse.
-    pub fn key(&self) -> (BrushSource, u64, usize, usize) {
+    pub fn key(&self) -> SpikeBrushKey {
         (
             self.source,
             self.version,
@@ -213,9 +246,24 @@ impl Brushes {
     }
 }
 
-/// The brush chip(s) for the top bar: "brush: 24 spikes · ISI violators ×"
-/// and "time 12.0–48.5 s ×". Returns nothing; clicks clear in place.
-pub fn chips(ui: &mut egui::Ui, b: &mut Brushes) {
+pub(crate) fn ccg_cut_button(ui: &mut egui::Ui, clusters: usize) -> bool {
+    let shortcut = crate::settings::hint(ui.ctx(), "curation.split");
+    let destination = if clusters == 1 {
+        "a new cluster"
+    } else {
+        "new clusters"
+    };
+    ui.small_button(format!("Cut ({shortcut})"))
+        .on_hover_text(format!(
+            "Split the highlighted CCG bin spikes into {destination}"
+        ))
+        .clicked()
+}
+
+/// The brush chips for the top bar. Chip clicks clear in place; returns
+/// whether the CCG cut button was clicked.
+pub fn chips(ui: &mut egui::Ui, b: &mut Brushes, ccg_pinned: bool) -> bool {
+    let mut cut = false;
     if let Some(s) = &b.spikes {
         let text = format!("brush: {} spikes · {}  ×", s.len(), s.source.label());
         let resp = ui
@@ -226,6 +274,8 @@ pub fn chips(ui: &mut egui::Ui, b: &mut Brushes) {
             ));
         if resp.clicked() {
             b.spikes = None;
+        } else if ccg_pinned {
+            cut = ccg_cut_button(ui, s.spikes.len());
         }
     }
     if let Some(t) = &mut b.time {
@@ -244,6 +294,7 @@ pub fn chips(ui: &mut egui::Ui, b: &mut Brushes) {
             b.time = None;
         }
     }
+    cut
 }
 
 #[cfg(test)]

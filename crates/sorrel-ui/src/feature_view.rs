@@ -22,13 +22,15 @@ use sorrel_render::{extract_snippet, TracePreproc};
 
 use crate::brush::{BrushSource, Brushes, Ghost, HoverSpike, SpikeBrush, TimeBrush};
 use crate::feature_view3d::{feature_3d, Overlay, PointColour};
-use crate::jobs::{JobCtx, Memo};
+use crate::jobs::{JobCtx, Memo, TraceRetries};
 use crate::lasso::{AxisId, Lasso, LimitKey, LimitOp, LimitSet, ScalarFeature};
 use crate::prefs::{FeatureBasis, FeatureDisplayMode, FeatureParams};
 use crate::theme::{selection_colour, viridis, Theme};
 use crate::views::waveform_window_samples;
+use crate::waveform_view::{extract_display_snippet, trace_window};
 use crate::wgpu_raster::pack_rgba;
 use crate::wgpu_scatter::{ScatterCallback, ScatterVertex};
+use crate::widgets::time_key;
 
 /// A change to the feature channel set, from a click in Waveforms or the
 /// toolbar chips.
@@ -321,6 +323,8 @@ pub(crate) struct FeatureSet {
     pub(crate) channels: Vec<u32>,
     pub(crate) computed: bool,
     pub(crate) full: bool,
+    /// One or more valid raw trace windows were unavailable.
+    incomplete: bool,
     pub(crate) points: Vec<FeaturePoint>,
     /// Row `i` is point `i`'s `cols_per_channel() * channels.len()` features:
     /// - `Pc2Ch`: `2 * n` columns, PC-major (`pc * n + ch`)
@@ -337,6 +341,11 @@ pub(crate) struct FeatureSet {
     /// cluster id (`c.0`) for unselected background points on a selected shank,
     /// or [`BG_OTHER_SHANK`] otherwise. Empty when `same_shank_clusters` is off.
     pub(crate) bg_clusters: Vec<u32>,
+    /// The actual fitted basis; the shared fit cache can change while this
+    /// set is still on screen.
+    fitted_pcs: Option<Arc<[Vec<f32>; 2]>>,
+    /// Sorted `(local, point index)` by selection slot; no background rows.
+    local_rows: Arc<Vec<Vec<(u32, u32)>>>,
 }
 
 impl FeatureSet {
@@ -413,17 +422,39 @@ impl FeatureSet {
                 )
             })
             .collect();
+        let mut local_rows = Vec::<Vec<_>>::new();
+        for (i, p) in points.iter().enumerate() {
+            if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if p.slot == BACKGROUND {
+                continue;
+            }
+            let slot = p.slot as usize;
+            if slot >= local_rows.len() {
+                local_rows.resize_with(slot + 1, Vec::new);
+            }
+            local_rows[slot].push((p.local, i as u32));
+        }
+        for rows in &mut local_rows {
+            if !rows.is_sorted() {
+                rows.sort_unstable();
+            }
+        }
         Self {
             basis,
             channels,
             computed,
             full,
+            incomplete: false,
             points,
             feats,
             bounds,
             time_range,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             bg_clusters: Vec::new(),
+            fitted_pcs: None,
+            local_rows: Arc::new(local_rows),
         }
     }
 
@@ -442,13 +473,44 @@ impl FeatureSet {
             channels: order.iter().map(|&o| self.channels[o]).collect(),
             computed: self.computed,
             full: self.full,
+            incomplete: self.incomplete,
             points: self.points.clone(),
             feats,
             bounds: cols.iter().map(|&c| self.bounds[c]).collect(),
             time_range: self.time_range,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             bg_clusters: self.bg_clusters.clone(),
+            fitted_pcs: self.fitted_pcs.clone(),
+            local_rows: Arc::clone(&self.local_rows),
         }
+    }
+
+    pub(crate) fn row_for_local(&self, slot: usize, local: u32) -> Option<usize> {
+        let rows = self.local_rows.get(slot)?;
+        let i = rows.binary_search_by_key(&local, |&(l, _)| l).ok()?;
+        Some(rows[i].1 as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn brush_indices(&self, selection: &[ClusterId], brush: &SpikeBrush) -> Vec<usize> {
+        self.brush_rows(selection, brush, &AtomicBool::new(false))
+            .collect()
+    }
+
+    fn brush_rows<'a>(
+        &'a self,
+        selection: &'a [ClusterId],
+        brush: &'a SpikeBrush,
+        cancel: &'a AtomicBool,
+    ) -> impl Iterator<Item = usize> + 'a {
+        selection.iter().enumerate().flat_map(move |(slot, &c)| {
+            brush
+                .of(c)
+                .iter()
+                .enumerate()
+                .take_while(move |(i, _)| i % 1024 != 0 || !cancel.load(Ordering::Relaxed))
+                .filter_map(move |(_, &local)| self.row_for_local(slot, local))
+        })
     }
 
     pub(crate) fn cols_per_channel(&self) -> usize {
@@ -617,11 +679,47 @@ impl FeatureSet {
     }
 }
 
-/// Per cell: `[background, selected, brushed]` vertex buffers.
-type CellVertices = Vec<[Arc<Vec<ScatterVertex>>; 3]>;
+/// Per cell: `[background, selected]`; spike brush ink is independently keyed.
+type BaseVertices = Vec<[Arc<Vec<ScatterVertex>>; 2]>;
+type BrushCells = Arc<Vec<BrushCell>>;
+pub(crate) const SYNC_BRUSH_LIMIT: usize = 4096;
 type CellKey = (u64, u64, u64);
-type CellBuild = (CellVertices, Arc<Vec<usize>>);
+type CellBuild = (BaseVertices, Arc<Vec<usize>>);
 type CellMemo = Memo<CellKey, Arc<CellBuild>>;
+type BrushOverlayKey = (u64, (BrushSource, u64, usize, usize));
+type BrushCellKey = (
+    BrushOverlayKey,
+    bool,
+    Option<(u32, u32, bool)>,
+    Option<u64>,
+    Option<u64>,
+);
+
+struct BrushCell {
+    vertices: Arc<Vec<ScatterVertex>>,
+    points: Vec<FeaturePoint>,
+    /// Large brushes only: a pick need only scan the columns near the pointer.
+    by_x: Vec<u32>,
+}
+
+impl BrushCell {
+    fn candidates(
+        &self,
+        [lo, hi]: [f32; 2],
+    ) -> impl Iterator<Item = (FeaturePoint, [f32; 2])> + '_ {
+        let x = |i: u32| self.vertices[i as usize].pos[0];
+        let a = self.by_x.partition_point(|&i| x(i) < lo);
+        let b = self.by_x.partition_point(|&i| x(i) <= hi);
+        let small = if self.by_x.is_empty() {
+            self.points.len() as u32
+        } else {
+            0
+        };
+        let all = 0..small;
+        all.chain(self.by_x[a..b].iter().copied())
+            .map(|i| (self.points[i as usize], self.vertices[i as usize].pos))
+    }
+}
 
 /// How the selected points are coloured (the ⚙ popover's "colour by").
 #[derive(Default, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -647,21 +745,11 @@ struct Paint<'a> {
     colour: ColourBy,
     depths: Option<&'a SpikeDepths>,
     selection: &'a [ClusterId],
-    brush: Option<&'a SpikeBrush>,
     time: Option<TimeBrush>,
     same_shank_clusters: bool,
 }
 
 impl Paint<'_> {
-    /// Whether the spike brush holds this (selected) point.
-    fn brushed(&self, p: &FeaturePoint) -> bool {
-        self.brush.is_some_and(|b| {
-            self.selection
-                .get(p.slot as usize)
-                .is_some_and(|&c| b.contains(c, p.local))
-        })
-    }
-
     /// Changes whenever a vertex buffer built with this paint would.
     fn key(&self) -> u64 {
         let mut h = DefaultHasher::new();
@@ -670,7 +758,6 @@ impl Paint<'_> {
             .map(|d| d as *const SpikeDepths as usize)
             .hash(&mut h);
         self.selection.hash(&mut h);
-        hash_brush(self.brush, &mut h);
         self.time
             .map(|t| (t.start.to_bits(), t.end.to_bits(), t.only))
             .hash(&mut h);
@@ -720,11 +807,35 @@ fn time_alpha(time: Option<TimeBrush>, t: f32) -> Option<f32> {
 /// The point nearest `at` within `max_px`, from `(id, screen position)`.
 // ponytail: O(n) scan over the shown points (a few thousand per cluster);
 // a grid index only if hover on a much larger sample ever lags.
-fn nearest_spike(pts: impl Iterator<Item = (usize, Pos2)>, at: Pos2, max_px: f32) -> Option<usize> {
+fn nearest_spike<T>(pts: impl Iterator<Item = (T, Pos2)>, at: Pos2, max_px: f32) -> Option<T> {
     pts.map(|(i, p)| (i, p.distance_sq(at)))
         .filter(|&(_, d)| d <= max_px * max_px)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
+}
+
+pub(crate) fn hover_spike<P: DataProvider>(
+    session: &Session<P>,
+    selection: &[ClusterId],
+    point: FeaturePoint,
+) -> Option<HoverSpike> {
+    let cluster = *selection.get(point.slot as usize)?;
+    let sample = session.spike_times(cluster).get(point.local as usize)?.0;
+    Some(HoverSpike {
+        cluster,
+        local: point.local,
+        sample,
+    })
+}
+
+fn brush_pick_candidates<'a>(
+    cell: Option<&'a BrushCell>,
+    x: [f32; 2],
+    to_screen: impl Fn([f32; 2]) -> Pos2 + 'a,
+) -> impl Iterator<Item = (FeaturePoint, Pos2)> + 'a {
+    cell.into_iter()
+        .flat_map(move |cell| cell.candidates(x))
+        .map(move |(pt, pos)| (pt, to_screen(pos)))
 }
 
 /// Local indices of the cluster's spikes inside `[start, start + len)`.
@@ -763,14 +874,178 @@ type GhostVerts = Arc<Vec<Arc<Vec<ScatterVertex>>>>;
 /// The merge ghost's points per grid cell, grey under the selection.
 #[derive(Default)]
 struct GhostCells {
-    memo: Memo<FeatureKey, Arc<FeatureSet>>,
+    memo: FeatureMemo,
     /// `((ghost generation, set generation, dark), buffer generation, cells)`.
     built: Option<((u64, u64, bool), u64, GhostVerts)>,
     generation: u64,
 }
 
 /// Temporal PC basis fitted on raw snippets, reused across selections.
-type Basis = Arc<Mutex<Option<((TracePreproc, u32, u32), Arc<[Vec<f32>; 2]>)>>>;
+type Basis = Arc<Mutex<Option<FittedBasis>>>;
+
+/// A raw PC fit with a requested window that could not be read yet.
+#[derive(Debug)]
+pub(crate) struct MissingBasis;
+
+type FeatureResult = Result<Arc<FeatureSet>, MissingBasis>;
+
+#[derive(Default)]
+pub(crate) struct FeatureMemo {
+    memo: Memo<FeatureKey, (FeatureResult, bool)>,
+    retries: TraceRetries<FeatureKey, ()>,
+    partial: Option<(FeatureKey, Arc<FeatureSet>)>,
+}
+
+impl FeatureMemo {
+    pub(crate) fn ensure<P: DataProvider>(
+        &mut self,
+        key: FeatureKey,
+        jobs: &JobCtx<Session<P>>,
+        f: impl FnOnce(&Session<P>, &AtomicBool) -> FeatureResult + Send + 'static,
+    ) -> Option<Arc<FeatureSet>> {
+        if self.partial.as_ref().is_some_and(|(k, _)| *k != key) {
+            self.partial = None;
+        }
+        let now = std::time::Instant::now();
+        if !self.retries.ready(&key, now, Some(&jobs.egui)) {
+            self.memo.cancel();
+            return self.partial.as_ref().map(|(_, set)| Arc::clone(set));
+        }
+        let req_version = key.version;
+        match self.memo.ensure_classified(
+            key.clone(),
+            &jobs.session,
+            jobs.repaint(),
+            move |s, cancel| {
+                (s.version() == req_version).then(|| {
+                    let result = f(s, cancel);
+                    (result, s.provider.pending_fetches() > 0)
+                })
+            },
+            |(result, _)| result.as_ref().is_ok_and(|set| !set.incomplete),
+        ) {
+            Some(Ok((Ok(set), _))) => {
+                self.retries.clear(&key);
+                self.partial = None;
+                Some(Arc::clone(set))
+            }
+            Some(Err((result, fetching))) => {
+                let now = std::time::Instant::now();
+                self.retries.missed(key.clone(), now, fetching, (), |_| 0);
+                self.retries.ready(&key, now, Some(&jobs.egui));
+                // A full request is for a split. Keep waiting rather than
+                // handing that request a result that cannot authorize it.
+                if let (false, Ok(set)) = (key.full, result) {
+                    self.partial = Some((key, set));
+                }
+                self.partial.as_ref().map(|(_, set)| Arc::clone(set))
+            }
+            None => self.partial.as_ref().map(|(_, set)| Arc::clone(set)),
+            _ => unreachable!("only complete feature sets are cached"),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.memo.cancel();
+    }
+
+    fn pending(&self) -> bool {
+        self.memo.pending()
+    }
+}
+
+pub(crate) struct FittedBasis {
+    cfg: TracePreproc,
+    shanks: Vec<u32>,
+    window: (u32, u32),
+    pcs: Arc<[Vec<f32>; 2]>,
+}
+
+impl FittedBasis {
+    fn matches(&self, cfg: TracePreproc, shanks: &[u32], window: (u32, u32)) -> bool {
+        self.cfg == cfg && self.shanks == shanks && self.window == window
+    }
+}
+
+const OVERLAY_CACHE_CAP: usize = 8;
+const MAX_OVERLAY_PER_CLUSTER: usize = 500;
+
+struct BrushedFeatureOverlay {
+    set: FeatureSet,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+struct BrushOverlayCache {
+    memo: Memo<BrushOverlayKey, (Arc<BrushedFeatureOverlay>, bool)>,
+    lru: Vec<(BrushOverlayKey, Arc<BrushedFeatureOverlay>)>,
+    retries: TraceRetries<BrushOverlayKey, Arc<BrushedFeatureOverlay>>,
+}
+
+impl BrushOverlayCache {
+    fn ensure<P: DataProvider>(
+        &mut self,
+        set: &Arc<FeatureSet>,
+        key: &FeatureKey,
+        brush: Option<&SpikeBrush>,
+        jobs: &JobCtx<Session<P>>,
+    ) -> Option<Arc<BrushedFeatureOverlay>> {
+        let Some(brush) = brush.filter(|b| set.computed && !set.full && b.version == key.version)
+        else {
+            self.memo.cancel();
+            return None;
+        };
+        let cache_key = (set.generation, brush.key());
+        if let Some(i) = self.lru.iter().position(|(k, _)| *k == cache_key) {
+            self.memo.cancel();
+            let entry = self.lru.remove(i);
+            let out = Arc::clone(&entry.1);
+            self.lru.push(entry);
+            return Some(out);
+        }
+        let now = std::time::Instant::now();
+        if !self.retries.ready(&cache_key, now, Some(&jobs.egui)) {
+            self.memo.cancel();
+            return self.retries.partial(&cache_key).cloned();
+        }
+        let partial = self.retries.partial(&cache_key).cloned();
+        let (set, key, brush) = (Arc::clone(set), key.clone(), brush.clone());
+        let built = self.memo.ensure_classified(
+            cache_key,
+            &jobs.session,
+            jobs.repaint(),
+            move |s, cancel| {
+                project_brush_overlay(
+                    s,
+                    &set,
+                    &key,
+                    &brush,
+                    partial.as_ref().map(|p| &p.set),
+                    cancel,
+                )
+                .map(|overlay| (Arc::new(overlay), s.provider.pending_fetches() > 0))
+            },
+            |(r, _)| !r.incomplete,
+        );
+        let built = match built {
+            Some(Ok((built, _))) => Arc::clone(built),
+            Some(Err((partial, fetching))) => {
+                let now = std::time::Instant::now();
+                self.retries
+                    .missed(cache_key, now, fetching, partial, |r| r.set.points.len());
+                self.retries.ready(&cache_key, now, Some(&jobs.egui));
+                return self.retries.partial(&cache_key).cloned();
+            }
+            None => return self.retries.partial(&cache_key).cloned(),
+        };
+        self.retries.clear(&cache_key);
+        if self.lru.len() == OVERLAY_CACHE_CAP {
+            self.lru.remove(0);
+        }
+        self.lru.push((cache_key, Arc::clone(&built)));
+        Some(built)
+    }
+}
 
 /// Key for the single-pass raw waveform scalar cache (shared across Energy,
 /// Peak, and Valley so switching between them does zero trace I/O).
@@ -871,6 +1146,7 @@ pub struct FeatureViewState {
     /// key drops the lasso and any pending split.
     lasso_key: Option<FeatureKey>,
     split_requested: bool,
+    lasso_edited: bool,
     notice: Option<String>,
     want_full: bool,
     /// Channels of the last drawn set, so `c` can freeze what is on screen.
@@ -882,11 +1158,14 @@ pub struct FeatureViewState {
     /// Point slots and local spike indices are meaningful only for this
     /// ordered selection and curation version.
     membership: Option<(Vec<ClusterId>, u64)>,
-    memo: Memo<FeatureKey, Arc<FeatureSet>>,
+    memo: FeatureMemo,
     basis: Basis,
     scalar_cache: ScalarCache,
-    /// Per-cell vertex buffers for `(set generation, dark mode)`.
-    cells: Option<(CellKey, u64, CellVertices)>,
+    /// Base geometry and diagnostic ink upload independently.
+    base_cells: Option<(CellKey, u64, Arc<CellBuild>)>,
+    brush_cells: Option<(BrushCellKey, u64, BrushCells)>,
+    brush_cell_jobs: Memo<BrushCellKey, BrushCells>,
+    brushed_overlay: BrushOverlayCache,
     cell_jobs: CellMemo,
     /// Background 2-D density / iso-contour worker and uploaded GPU textures.
     density_jobs: Memo<DensityKey, Arc<DensityResult>>,
@@ -894,8 +1173,6 @@ pub struct FeatureViewState {
     density_tex_key: Option<DensityKey>,
     /// K's input frame must not spend time constructing obsolete previews.
     skip_preview_once: bool,
-    /// The non-background points those buffers draw (hover, trace rings).
-    shown: Arc<Vec<usize>>,
     /// The merge preview's grey points.
     ghost: GhostCells,
     /// How the selected points are coloured.
@@ -917,6 +1194,7 @@ pub struct FeatureViewState {
     preview: Option<(ClusterId, std::collections::HashSet<u32>)>,
     preview_gen: u64,
     cells_gen: u64,
+    brush_cells_gen: u64,
     pub km: KmState,
     /// Closed-lasso hits for `(set generation, lasso vertices)`.
     hits: Option<Hits>,
@@ -1429,7 +1707,7 @@ struct Alt {
     x: Dim,
     y: Dim,
     score: f32,
-    verts: [Arc<Vec<ScatterVertex>>; 3],
+    verts: [Arc<Vec<ScatterVertex>>; 2],
 }
 
 #[derive(Default)]
@@ -1505,6 +1783,7 @@ impl Default for FeatureViewState {
             settled_active_op: LimitOp::Include,
             lasso_key: None,
             split_requested: false,
+            lasso_edited: false,
             notice: None,
             want_full: false,
             shown_channels: None,
@@ -1513,16 +1792,21 @@ impl Default for FeatureViewState {
             membership: None,
             // Undo restores the pre-split key; keep its set instead of
             // recomputing a million spikes.
-            memo: Memo::with_history(),
+            memo: FeatureMemo {
+                memo: Memo::with_history(),
+                ..Default::default()
+            },
             basis: Basis::default(),
             scalar_cache: ScalarCache::default(),
-            cells: None,
+            base_cells: None,
+            brush_cells: None,
+            brush_cell_jobs: Memo::new(),
+            brushed_overlay: BrushOverlayCache::default(),
             cell_jobs: Memo::new(),
             density_jobs: Memo::new(),
             density_textures: Vec::new(),
             density_tex_key: None,
             skip_preview_once: false,
-            shown: Arc::default(),
             ghost: GhostCells::default(),
             colour: ColourBy::default(),
             brush_written: None,
@@ -1534,6 +1818,7 @@ impl Default for FeatureViewState {
             preview: None,
             preview_gen: 0,
             cells_gen: 0,
+            brush_cells_gen: 0,
             km: KmState::default(),
             hits: None,
             hit_jobs: Memo::new(),
@@ -1596,11 +1881,13 @@ impl FeatureViewState {
         self.hits = None;
         self.hit_jobs.invalidate();
         self.cell_jobs.invalidate();
-        self.cells = None;
+        self.base_cells = None;
+        self.brush_cells = None;
+        self.brush_cell_jobs.cancel();
+        self.brushed_overlay.memo.cancel();
         self.density_jobs.invalidate();
         self.density_textures.clear();
         self.density_tex_key = None;
-        self.shown = Arc::default();
         self.hover_out = None;
         self.seek = None;
         self.time_out = None;
@@ -1625,6 +1912,7 @@ impl FeatureViewState {
         self.settled_active_op = LimitOp::Include;
         self.lasso_key = None;
         self.split_requested = false;
+        self.lasso_edited = false;
         self.want_full = false;
         self.clear_km_preview();
     }
@@ -1686,7 +1974,10 @@ impl FeatureViewState {
         self.hits = None;
         self.hit_jobs.invalidate();
         self.cell_jobs.cancel();
-        self.cells = None;
+        self.base_cells = None;
+        self.brush_cells = None;
+        self.brush_cell_jobs.cancel();
+        self.brushed_overlay.memo.cancel();
         self.density_jobs.cancel();
         self.density_textures.clear();
         self.density_tex_key = None;
@@ -1827,6 +2118,7 @@ impl FeatureViewState {
             );
         }
         self.split_requested = false;
+        self.lasso_edited = true;
         self.km.lasso_auto = false;
         self.clear_km_preview();
     }
@@ -2084,6 +2376,8 @@ impl FeatureViewState {
     pub fn cancel(&mut self) {
         self.hit_jobs.cancel();
         self.cell_jobs.cancel();
+        self.brush_cell_jobs.cancel();
+        self.brushed_overlay.memo.cancel();
         self.density_jobs.cancel();
         self.memo.cancel();
         self.km.memo.cancel();
@@ -2471,13 +2765,15 @@ struct Ctx<'a, P: DataProvider> {
     coll: Option<Coll>,
     theme: Theme,
     dark: bool,
-    cells: CellVertices,
+    base_cells: BaseVertices,
     cells_gen: u64,
+    brush_cells: Option<(u64, BrushCells)>,
+    brushed_overlay: Option<Arc<BrushedFeatureOverlay>>,
     alts: AltsView,
     /// Time brush, the hovered spike's point and the points inside the Trace
     /// window (few enough per cluster to ring), as `FeatureSet::points` ids.
     time: Option<TimeBrush>,
-    hover_pt: Option<usize>,
+    hover_pt: Option<(bool, usize)>,
     windowed: Vec<usize>,
     /// The non-background points that are drawn.
     shown: Arc<Vec<usize>>,
@@ -2623,12 +2919,9 @@ pub fn feature_view<P: DataProvider>(
     let scalar_cache = Arc::clone(&state.scalar_cache);
     let job_key = key.clone();
     let bound_key = key.clone();
-    let current = state
-        .memo
-        .ensure(key, &jobs.session, jobs.repaint(), move |s, cancel| {
-            Arc::new(compute(s, &job_key, &basis, &scalar_cache, cancel))
-        })
-        .cloned();
+    let current = state.memo.ensure(key, jobs, move |s, cancel| {
+        compute(s, &job_key, &basis, &scalar_cache, cancel).map(Arc::new)
+    });
     // A point's slot belongs to exactly this request's ordered selection.
     // Memo::last() deliberately ignores the key and must not be used here:
     // merging, relabel-and-advance, or deselecting can change both mappings.
@@ -2642,6 +2935,10 @@ pub fn feature_view<P: DataProvider>(
                 .unwrap_or_default();
             state.drop_stale_lasso(&lasso_key(&bound_key, shown));
             state.clear_loaded_outputs(brushes);
+            if state.memo.retries.exhausted(&bound_key) {
+                ui.weak("Could not read all the required raw trace windows.");
+                return None;
+            }
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(if is_raw_scalar {
@@ -2715,7 +3012,7 @@ pub fn feature_view<P: DataProvider>(
     {
         ui.ctx().request_repaint();
     }
-    if is_raw_scalar && (!has_raw || set.points.is_empty()) {
+    if is_raw_scalar && (!has_raw || (set.points.is_empty() && brushes.spikes.is_none())) {
         ui.weak(
             "No raw trace data available for waveform scalars (Energy, Peak, Valley). \
              Switch to PC (2 ch) or PC0 (4 ch).",
@@ -2729,7 +3026,10 @@ pub fn feature_view<P: DataProvider>(
         fit,
     });
     let dark = ui.visuals().dark_mode;
-    let brush = brushes.spikes.clone();
+    let brush = brushes
+        .spikes
+        .as_ref()
+        .filter(|b| b.version == bound_key.version);
     let time = brushes.time;
     let same_shank_clusters = params.same_shank_clusters;
     let paint = Paint {
@@ -2737,7 +3037,6 @@ pub fn feature_view<P: DataProvider>(
         colour: state.colour,
         depths,
         selection,
-        brush: brush.as_ref(),
         time,
         same_shank_clusters,
     };
@@ -2753,51 +3052,25 @@ pub fn feature_view<P: DataProvider>(
     } else {
         update_alts(state, &set, &fit, km_key, selection, &paint, jobs)
     };
-    let cells_key = (set.generation, paint.key(), state.preview_gen);
-    if !freeze_preview && !matches!(&state.cells, Some((k, ..)) if *k == cells_key) {
-        let preview = state.preview.as_ref().and_then(|(c, idx)| {
-            let slot = selection.iter().position(|s| s == c)?;
-            Some((slot as u16, idx))
-        });
-        if set.points.len() < 4096 {
-            state.cells_gen += 1;
-            let (cells, shown) = cell_vertices(&set, &paint, preview);
-            state.cells = Some((cells_key, state.cells_gen, cells));
-            state.shown = Arc::new(shown);
-        } else {
-            let owned_set = Arc::clone(&set);
-            let owned_selection = selection.to_vec();
-            let owned_brush = brush.clone();
-            let owned_depths = depths.filter(|_| state.colour == ColourBy::Depth).cloned();
-            let owned_preview = state.preview.clone();
-            let colour = state.colour;
-            if let Some(built) =
-                state
-                    .cell_jobs
-                    .ensure_owned(cells_key, jobs.repaint(), move |cancel| {
-                        let paint = Paint {
-                            dark,
-                            colour,
-                            selection: &owned_selection,
-                            brush: owned_brush.as_ref(),
-                            depths: owned_depths.as_ref(),
-                            time,
-                            same_shank_clusters,
-                        };
-                        let preview = owned_preview.as_ref().and_then(|(c, indices)| {
-                            let slot = owned_selection.iter().position(|s| s == c)?;
-                            Some((slot as u16, indices))
-                        });
-                        let (cells, shown) =
-                            cell_vertices_cancellable(&owned_set, &paint, preview, cancel);
-                        Arc::new((cells, Arc::new(shown)))
-                    })
-            {
-                state.cells_gen += 1;
-                state.cells = Some((cells_key, state.cells_gen, built.0.clone()));
-                state.shown = Arc::clone(&built.1);
-            }
-        }
+    if !freeze_preview {
+        ensure_base_cells(state, &set, &paint, jobs);
+    }
+    let brushed_overlay = state
+        .brushed_overlay
+        .ensure(&set, &bound_key, brush, jobs)
+        .filter(|overlay| !overlay.set.points.is_empty());
+    if state.mode == ViewMode::Two {
+        ensure_brush_cells(
+            state,
+            &set,
+            &paint,
+            brush,
+            brushed_overlay.as_ref(),
+            &alts,
+            &jobs.egui,
+        );
+    } else {
+        state.brush_cell_jobs.cancel();
     }
     let ghost = ghost_cells(
         state,
@@ -2818,13 +3091,25 @@ pub fn feature_view<P: DataProvider>(
         time,
         jobs,
     );
-    let shown = Arc::clone(&state.shown);
+    let (cells_gen, base_cells, shown) = current_base_cells(state, &set)
+        .map(|(generation, built)| (generation, built.0.clone(), Arc::clone(&built.1)))
+        .unwrap_or_default();
     let hover_pt = brushes.hover.and_then(|h| {
-        let slot = selection.iter().position(|&c| c == h.cluster)? as u16;
+        let slot = selection.iter().position(|&c| c == h.cluster)?;
+        if state.brush_cells.is_some() && brush.is_some_and(|b| b.contains(h.cluster, h.local)) {
+            if let Some(i) = brushed_overlay
+                .as_ref()
+                .and_then(|o| o.set.row_for_local(slot, h.local))
+            {
+                return Some((true, i));
+            }
+            return set.row_for_local(slot, h.local).map(|i| (false, i));
+        }
         shown
             .iter()
             .copied()
-            .find(|&i| set.points[i].slot == slot && set.points[i].local == h.local)
+            .find(|&i| set.points[i].slot as usize == slot && set.points[i].local == h.local)
+            .map(|i| (false, i))
     });
     let windowed = windowed_points(session, selection, &set, &shown, window);
     let c = Ctx {
@@ -2838,12 +3123,13 @@ pub fn feature_view<P: DataProvider>(
         coll,
         theme,
         dark,
-        cells: state
-            .cells
+        base_cells,
+        cells_gen,
+        brush_cells: state
+            .brush_cells
             .as_ref()
-            .map(|(_, _, c)| c.clone())
-            .unwrap_or_default(),
-        cells_gen: state.cells_gen,
+            .map(|(_, generation, cells)| (*generation, Arc::clone(cells))),
+        brushed_overlay,
         alts,
         time,
         hover_pt,
@@ -2959,15 +3245,11 @@ fn ghost_cells<P: DataProvider>(
         ..key.clone()
     };
     let job_key = gkey.clone();
-    let loaded = state
-        .ghost
-        .memo
-        .ensure(gkey, &jobs.session, jobs.repaint(), move |s, cancel| {
-            let basis = Arc::new(Mutex::new(None));
-            let scalars = Arc::new(Mutex::new(None));
-            Arc::new(compute(s, &job_key, &basis, &scalars, cancel))
-        })
-        .cloned()?;
+    let loaded = state.ghost.memo.ensure(gkey, jobs, move |s, cancel| {
+        let basis = Arc::new(Mutex::new(None));
+        let scalars = Arc::new(Mutex::new(None));
+        compute(s, &job_key, &basis, &scalars, cancel).map(Arc::new)
+    })?;
     let built_key = (loaded.generation, set.generation, dark);
     if !matches!(&state.ghost.built, Some((k, ..)) if *k == built_key) {
         // Weak grey at half alpha.
@@ -3036,7 +3318,9 @@ fn windowed_points<P: DataProvider>(
         .iter()
         .copied()
         .filter(|&i| {
-            let p = &set.points[i];
+            let Some(p) = set.points.get(i) else {
+                return false;
+            };
             ranges
                 .get(p.slot as usize)
                 .is_some_and(|r| r.contains(&p.local))
@@ -3071,6 +3355,16 @@ fn sync_brush(
     version: u64,
     brushes: &mut Brushes,
 ) {
+    if std::mem::take(&mut state.lasso_edited)
+        && brushes
+            .spikes
+            .as_ref()
+            .is_some_and(|brush| brush.source == BrushSource::CcgBin)
+    {
+        // K can arrive in the same frame as a lasso edit, before exact hits
+        // are ready. It should not cut the previously highlighted CCG bin.
+        brushes.spikes = None;
+    }
     if (!state.live_tracking && state.limits.active.is_drafting())
         || (state.computed_has_any_closed()
             && current_hits(state, set, selection).is_none()
@@ -3110,6 +3404,206 @@ fn sync_brush(
     }
 }
 
+fn current_base_cells<'a>(
+    state: &'a FeatureViewState,
+    set: &FeatureSet,
+) -> Option<(u64, &'a CellBuild)> {
+    let (key, generation, built) = state.base_cells.as_ref()?;
+    (key.0 == set.generation).then_some((*generation, built.as_ref()))
+}
+
+fn ensure_base_cells<P: DataProvider>(
+    state: &mut FeatureViewState,
+    set: &Arc<FeatureSet>,
+    paint: &Paint,
+    jobs: &JobCtx<Session<P>>,
+) {
+    let key = (set.generation, paint.key(), state.preview_gen);
+    if matches!(&state.base_cells, Some((k, ..)) if *k == key) {
+        state.cell_jobs.cancel();
+        return;
+    }
+    let preview = state.preview.as_ref().and_then(|(c, idx)| {
+        let slot = paint.selection.iter().position(|s| s == c)?;
+        Some((slot as u16, idx))
+    });
+    let built = if set.points.len() < 4096 {
+        state.cell_jobs.cancel();
+        let (cells, shown) =
+            cell_vertices_cancellable(set, paint, preview, &AtomicBool::new(false));
+        Arc::new((cells, Arc::new(shown)))
+    } else {
+        let set = Arc::clone(set);
+        let selection = paint.selection.to_vec();
+        let depths = paint
+            .depths
+            .filter(|_| paint.colour == ColourBy::Depth)
+            .cloned();
+        let preview = state.preview.clone();
+        let (dark, colour, time, same_shank_clusters) = (
+            paint.dark,
+            paint.colour,
+            paint.time,
+            paint.same_shank_clusters,
+        );
+        let Some(built) = state
+            .cell_jobs
+            .ensure_owned(key, jobs.repaint(), move |cancel| {
+                let paint = Paint {
+                    dark,
+                    colour,
+                    selection: &selection,
+                    depths: depths.as_ref(),
+                    time,
+                    same_shank_clusters,
+                };
+                let preview = preview.as_ref().and_then(|(c, indices)| {
+                    let slot = selection.iter().position(|s| s == c)?;
+                    Some((slot as u16, indices))
+                });
+                let (cells, shown) = cell_vertices_cancellable(&set, &paint, preview, cancel);
+                Arc::new((cells, Arc::new(shown)))
+            })
+        else {
+            return;
+        };
+        Arc::clone(built)
+    };
+    state.cells_gen += 1;
+    state.base_cells = Some((key, state.cells_gen, built));
+}
+
+fn ensure_brush_cells(
+    state: &mut FeatureViewState,
+    set: &Arc<FeatureSet>,
+    paint: &Paint,
+    brush: Option<&SpikeBrush>,
+    overlay: Option<&Arc<BrushedFeatureOverlay>>,
+    alts: &AltsView,
+    ctx: &egui::Context,
+) {
+    let Some(brush) = brush else {
+        state.brush_cells = None;
+        state.brush_cell_jobs.cancel();
+        return;
+    };
+    let alt_projections = alts.alts.as_ref().filter(|_| state.alts_open);
+    let key = (
+        (set.generation, brush.key()),
+        paint.dark,
+        time_key(paint.time),
+        overlay.map(|o| o.set.generation),
+        alt_projections.map(|_| alts.generation),
+    );
+    if matches!(&state.brush_cells, Some((k, ..)) if *k == key) {
+        state.brush_cell_jobs.cancel();
+        return;
+    }
+    state.brush_cells = None;
+    let params = (paint.dark, paint.time);
+    let cells = if brush.len() <= SYNC_BRUSH_LIMIT {
+        state.brush_cell_jobs.cancel();
+        build_brush_cells(
+            set,
+            paint.selection,
+            brush,
+            overlay,
+            alt_projections,
+            params,
+            &AtomicBool::new(false),
+        )
+    } else {
+        let (set, selection, brush) = (Arc::clone(set), paint.selection.to_vec(), brush.clone());
+        let (overlay, alt_projections) = (overlay.cloned(), alt_projections.cloned());
+        let ctx = ctx.clone();
+        let Some(cells) = state.brush_cell_jobs.ensure_owned(
+            key,
+            move || ctx.request_repaint(),
+            move |cancel| {
+                build_brush_cells(
+                    &set,
+                    &selection,
+                    &brush,
+                    overlay.as_ref(),
+                    alt_projections.as_ref(),
+                    params,
+                    cancel,
+                )
+            },
+        ) else {
+            return;
+        };
+        Arc::clone(cells)
+    };
+    state.brush_cells_gen += 1;
+    state.brush_cells = Some((key, state.brush_cells_gen, cells));
+}
+
+fn build_brush_cells(
+    set: &FeatureSet,
+    selection: &[ClusterId],
+    brush: &SpikeBrush,
+    overlay: Option<&Arc<BrushedFeatureOverlay>>,
+    alts: Option<&Arc<Vec<Alt>>>,
+    (dark, time): (bool, Option<TimeBrush>),
+    cancel: &AtomicBool,
+) -> BrushCells {
+    let rgb = if dark { 255 } else { 20 };
+    let points: Vec<_> = set
+        .brush_rows(selection, brush, cancel)
+        .map(|i| (set, i))
+        .chain(
+            overlay
+                .into_iter()
+                .flat_map(|o| (0..o.set.points.len()).map(|i| (&o.set, i))),
+        )
+        .enumerate()
+        .take_while(|(i, _)| i % 1024 != 0 || !cancel.load(Ordering::Relaxed))
+        .filter_map(|(_, (source, i))| {
+            let alpha = time_alpha(time, source.points[i].t)?;
+            Some((source, i, pack_rgba(rgb, rgb, rgb, (240.0 * alpha) as u8)))
+        })
+        .collect();
+    Arc::new(
+        set.grid()
+            .into_iter()
+            .flatten()
+            .chain(
+                alts.into_iter()
+                    .flat_map(|alts| alts.iter())
+                    .map(|a| (a.x, a.y)),
+            )
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
+            .map(|(dx, dy)| {
+                let (vertices, points): (Vec<_>, Vec<_>) = points
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, _)| i % 1024 != 0 || !cancel.load(Ordering::Relaxed))
+                    .filter_map(|(_, &(s, i, color))| {
+                        let (x, y) = (s.value(i, dx), s.value(i, dy));
+                        (x.is_finite() && y.is_finite())
+                            .then(|| (ScatterVertex { pos: [x, y], color }, s.points[i]))
+                    })
+                    .unzip();
+                let by_x = if points.len() > SYNC_BRUSH_LIMIT && !cancel.load(Ordering::Relaxed) {
+                    let mut order: Vec<u32> = (0..points.len() as u32).collect();
+                    order.sort_unstable_by(|&a, &b| {
+                        vertices[a as usize].pos[0].total_cmp(&vertices[b as usize].pos[0])
+                    });
+                    order
+                } else {
+                    Vec::new()
+                };
+                BrushCell {
+                    vertices: Arc::new(vertices),
+                    points,
+                    by_x,
+                }
+            })
+            .collect(),
+    )
+}
+
 /// The 3-D scene with the k-means part and all active/committed limits drawn into it.
 fn show_3d<P: DataProvider>(
     ui: &mut Ui,
@@ -3138,6 +3632,7 @@ fn show_3d<P: DataProvider>(
         km_part: c.coll.as_ref().map(|k| &k.fit.parts[k.part][..]),
         limits,
         km_parts: c.fit.as_ref().map(|f| &f.parts[..]),
+        brushed: c.brushed_overlay.as_ref().map(|o| &o.set),
     };
     let show_limits = !state.limits.is_empty() || state.limits.active_op == LimitOp::Exclude;
     let colour = match state.colour {
@@ -3165,6 +3660,7 @@ fn show_3d<P: DataProvider>(
                 brushes,
                 depths,
                 colour,
+                &mut state.seek,
             );
         });
         ui.horizontal(|ui| {
@@ -3192,6 +3688,7 @@ fn show_3d<P: DataProvider>(
             brushes,
             depths,
             colour,
+            &mut state.seek,
         );
     }
 }
@@ -3438,18 +3935,24 @@ fn alternatives<P: DataProvider>(
         );
         painter.rect_filled(plot, 0.0, theme.plot_bg);
         let (x, y) = (set.bound(alt.x), set.bound(alt.y));
-        for (layer, vertices, radius) in [
-            ("alt-bg", &alt.verts[0], 0.5),
-            ("alt-sel", &alt.verts[1], (state.marker * 0.6).max(1.2)),
-            ("alt-brush", &alt.verts[2], (state.marker * 0.6).max(1.2)),
-        ] {
+        let radius = (state.marker * 0.6).max(1.2);
+        let ink = c.brush_cells.as_ref().and_then(|(generation, cells)| {
+            Some((cells.get(GRID.len() * GRID[0].len() + slot)?, *generation))
+        });
+        for (layer, vertices, radius, generation) in [
+            ("alt-bg", &alt.verts[0], 0.5, c.alts.generation),
+            ("alt-sel", &alt.verts[1], radius, c.alts.generation),
+        ]
+        .into_iter()
+        .chain(ink.map(|(cell, generation)| ("alt-brush", &cell.vertices, radius, generation)))
+        {
             ui.painter()
                 .add(eframe::egui_wgpu::Callback::new_paint_callback(
                     plot,
                     ScatterCallback {
                         id: ui.id().with((layer, slot)).value(),
                         vertices: Arc::clone(vertices),
-                        generation: c.alts.generation,
+                        generation,
                         x,
                         y,
                         radius,
@@ -3473,6 +3976,29 @@ fn alternatives<P: DataProvider>(
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, access.clone())
         });
+        let under = resp.hover_pos().and_then(|at| {
+            let data_x = |px| x.0 + (px - plot.left()) / plot.width() * (x.1 - x.0);
+            let to_screen = |p: [f32; 2]| {
+                egui::pos2(
+                    plot.left() + (p[0] - x.0) / (x.1 - x.0) * plot.width(),
+                    plot.bottom() - (p[1] - y.0) / (y.1 - y.0) * plot.height(),
+                )
+            };
+            let pts = brush_pick_candidates(
+                ink.map(|(cell, _)| cell),
+                [data_x(at.x - HOVER_PX), data_x(at.x + HOVER_PX)],
+                to_screen,
+            );
+            nearest_spike(pts.filter(|(_, p)| plot.contains(*p)), at, HOVER_PX)
+                .and_then(|p| hover_spike(c.session, c.selection, p))
+        });
+        if let Some(h) = under {
+            state.hover_out = Some(h);
+            if resp.clicked() && ui.input(|i| i.modifiers.alt) {
+                state.seek = Some(h.sample);
+                continue;
+            }
+        }
         if state.alts.armed.as_deref() == Some(&name(alt)) {
             painter.rect_stroke(
                 plot,
@@ -3590,6 +4116,15 @@ fn refresh_link<P: DataProvider>(
     brushes: &Brushes,
     version: u64,
 ) {
+    if brushes
+        .spikes
+        .as_ref()
+        .is_some_and(|b| b.source.is_diagnostic())
+        && !state.link.spikes.is_empty()
+    {
+        state.link.spikes.clear();
+        state.link_key = 0;
+    }
     if !state.live_tracking && state.limits.active.is_drafting() {
         return;
     }
@@ -3625,8 +4160,9 @@ fn refresh_link<P: DataProvider>(
         state.link_key = link_key;
         // The indices address the buckets of this curation version only.
         state.link.version = version;
-        // Whatever brush exists shows in Waveforms, from any view.
+        // Diagnostic brushes are extracted in Waveforms directly.
         state.link.spikes = match (&brushes.spikes, &state.preview, own_lasso) {
+            (Some(b), ..) if b.source.is_diagnostic() => Vec::new(),
             (Some(b), ..) => b.spikes.iter().map(|(c, v)| (*c, thin(v))).collect(),
             (None, Some((cluster, members)), false) => {
                 let mut v: Vec<u32> = members.iter().copied().collect();
@@ -3641,9 +4177,8 @@ fn refresh_link<P: DataProvider>(
     let mut basis = Vec::new();
     if set.basis == FeatureBasis::Pc2Ch {
         if set.computed {
-            let fitted = state.basis.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((_, b)) = fitted.as_ref().filter(|((c, ..), _)| *c == cfg) {
-                basis.extend(highlight.iter().map(|&ch| (ch, Arc::clone(b))));
+            if let Some(pcs) = &set.fitted_pcs {
+                basis.extend(highlight.iter().map(|&ch| (ch, Arc::clone(pcs))));
             }
         } else {
             state.basis_jobs.retain(|c, _| highlight.contains(c));
@@ -3858,9 +4393,7 @@ fn draw_cell<P: DataProvider>(
     // Background first (1 px, faint), the merge ghost (grey, a little
     // smaller), the selection (scatter points or density/contour texture)
     // and the brushed spikes (ink) ALWAYS on top.
-    if let (Some([background, selected, brushed]), Some(gpu)) =
-        (c.cells.get(cell), scatter_viewport(rect, viewport, x, y))
-    {
+    if let Some(gpu) = scatter_viewport(rect, viewport, x, y) {
         let ghost = c.ghost.as_ref().map(|(_, gen, cells)| (&cells[cell], *gen));
         let draw_scatter =
             |layer: &str, vertices: &Arc<Vec<ScatterVertex>>, generation: u64, radius: f32| {
@@ -3877,12 +4410,14 @@ fn draw_cell<P: DataProvider>(
                     },
                 ));
             };
-        draw_scatter(
-            "feature-bg",
-            background,
-            c.cells_gen,
-            if c.dark { 0.75 } else { BACKGROUND_RADIUS },
-        );
+        if let Some([background, _]) = c.base_cells.get(cell) {
+            draw_scatter(
+                "feature-bg",
+                background,
+                c.cells_gen,
+                if c.dark { 0.75 } else { BACKGROUND_RADIUS },
+            );
+        }
         if let Some((ghost_verts, ghost_gen)) = ghost {
             draw_scatter(
                 "feature-ghost",
@@ -3900,19 +4435,19 @@ fn draw_cell<P: DataProvider>(
             painter
                 .with_clip_rect(rect)
                 .image(tex.id(), tex_rect, uv, Color32::WHITE);
-        } else {
+        } else if let Some([_, selected]) = c.base_cells.get(cell) {
             draw_scatter("feature-cell", selected, c.cells_gen, state.marker);
         }
-        draw_scatter("feature-brush", brushed, c.cells_gen, state.marker + 0.5);
-    } else if let Some((tex, x_bound, y_bound)) = density_tex {
-        let tex_rect = Rect::from_two_pos(
-            to_screen([x_bound.0, y_bound.1]),
-            to_screen([x_bound.1, y_bound.0]),
-        );
-        let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-        painter
-            .with_clip_rect(rect)
-            .image(tex.id(), tex_rect, uv, Color32::WHITE);
+        if let Some((generation, cells)) = &c.brush_cells {
+            if let Some(brushed) = cells.get(cell) {
+                draw_scatter(
+                    "feature-brush",
+                    &brushed.vertices,
+                    *generation,
+                    state.marker + 0.5,
+                );
+            }
+        }
     }
     painter.rect_stroke(
         rect,
@@ -3947,7 +4482,16 @@ fn draw_cell<P: DataProvider>(
         }
     }
     // The spike hovered in any view: the accent ring.
-    if let Some(p) = c.hover_pt.and_then(screen_of) {
+    if let Some(p) = c.hover_pt.and_then(|(overlay, i)| {
+        let source = if overlay {
+            &c.brushed_overlay.as_ref()?.set
+        } else {
+            set
+        };
+        time_alpha(c.time, source.points[i].t)?;
+        let pos = to_screen([source.value(i, dx), source.value(i, dy)]);
+        (pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
+    }) {
         inner.circle_stroke(
             p,
             HOVER_PX,
@@ -4050,26 +4594,23 @@ fn draw_cell<P: DataProvider>(
         .hover_pos()
         .filter(|_| !resp.dragged() && !state.limits.active.is_drafting())
         .and_then(|at| {
-            let pts = c.shown.iter().filter_map(|&i| {
-                time_alpha(c.time, set.points[i].t)?;
-                Some((i, to_screen([set.value(i, dx), set.value(i, dy)])))
-            });
+            let ink = c
+                .brush_cells
+                .as_ref()
+                .and_then(|(_, cells)| cells.get(cell));
+            let x = [at.x - HOVER_PX, at.x + HOVER_PX].map(|x| to_data(egui::pos2(x, at.y))[0]);
+            let pts =
+                brush_pick_candidates(ink, x, to_screen).chain(c.shown.iter().filter_map(|&i| {
+                    time_alpha(c.time, set.points[i].t)?;
+                    Some((set.points[i], screen_of(i)?))
+                }));
             nearest_spike(
-                pts.filter(|(_, p)| p.x.is_finite() && p.y.is_finite()),
+                pts.filter(|(_, p)| rect.contains(*p) && viewport.contains(*p)),
                 at,
                 HOVER_PX,
             )
         })
-        .and_then(|i| {
-            let p = &set.points[i];
-            let cluster = *c.selection.get(p.slot as usize)?;
-            let sample = c.session.spike_times(cluster).get(p.local as usize)?.0;
-            Some(HoverSpike {
-                cluster,
-                local: p.local,
-                sample,
-            })
-        });
+        .and_then(|p| hover_spike(c.session, c.selection, p));
     if under.is_some() {
         state.hover_out = under;
     }
@@ -4808,6 +5349,8 @@ fn apply_part(state: &mut FeatureViewState, set: &FeatureSet, fit: &KmFit, ancho
     let part = state.km.part.min(fit.parts.len() - 1);
     state.limits.active = fit.lassos[part].clone();
     state.limits.active_op = LimitOp::Include;
+    // Claim Split even when the full feature set has not arrived yet.
+    state.lasso_edited = true;
     state.km.lasso_auto = true;
     state.preview = Some((
         anchor,
@@ -4858,10 +5401,12 @@ fn ensure_lasso_hits<P: DataProvider>(
         || !state.computed_has_any_closed()
         || current_hits(state, set, selection).is_some()
     {
+        state.hit_jobs.cancel();
         return;
     }
     let key_data = state.computed_key_data(set);
     if key_data.is_empty() {
+        state.hit_jobs.cancel();
         return;
     }
     let key = HitKey {
@@ -4872,6 +5417,7 @@ fn ensure_lasso_hits<P: DataProvider>(
     let eval_limits = state.computed_limit_set();
     let active_axes = state.computed_active_axes(set);
     if set.points.len() < 4096 {
+        state.hit_jobs.cancel();
         state.hits = Some(compute_lasso_hits(
             set,
             &key,
@@ -5090,16 +5636,15 @@ fn display_order_cancellable(
     order.into_iter().map(|(i, ..)| i).collect()
 }
 
-/// `[background, selected, brushed]` vertices of `order` in the `dx` × `dy`
-/// plane: the brushed spikes are drawn again on top in ink, and spikes
-/// outside a time brush fade (or drop out).
+/// `[background, selected]` vertices of `order` in the `dx` × `dy` plane.
+/// Spikes outside a time brush fade (or drop out).
 fn layer_vertices(
     set: &FeatureSet,
     order: &[usize],
     (dx, dy): (Dim, Dim),
     paint: &Paint,
     previewed: &dyn Fn(usize) -> bool,
-) -> [Arc<Vec<ScatterVertex>>; 3] {
+) -> [Arc<Vec<ScatterVertex>>; 2] {
     layer_vertices_cancellable(
         set,
         order,
@@ -5117,7 +5662,7 @@ fn layer_vertices_cancellable(
     paint: &Paint,
     previewed: &dyn Fn(usize) -> bool,
     cancel: &AtomicBool,
-) -> [Arc<Vec<ScatterVertex>>; 3] {
+) -> [Arc<Vec<ScatterVertex>>; 2] {
     let dark = paint.dark;
     // Faint background: gray(170)@~0.47 in dark, gray(190)@0.5 in light.
     let background = if dark {
@@ -5125,7 +5670,7 @@ fn layer_vertices_cancellable(
     } else {
         pack_rgba(190, 190, 190, 128)
     };
-    // The previewed split and the brushed spikes: brush ink.
+    // The proposed split is independent of the global spike brush.
     let ink = if dark { [255, 255, 255] } else { [20, 20, 20] };
     // `order` is sorted background-first, so a stable partition keeps the
     // previewed split last within the selection.
@@ -5138,8 +5683,7 @@ fn layer_vertices_cancellable(
                 .filter_map(|(_, &i)| {
                     let p = &set.points[i];
                     let bg = p.slot == BACKGROUND;
-                    let brushed = !bg && paint.brushed(p);
-                    if (which == 0) != bg || (which == 2 && !brushed) {
+                    if (which == 0) != bg {
                         return None;
                     }
                     let (x, y) = (set.value(i, dx), set.value(i, dy));
@@ -5165,7 +5709,6 @@ fn layer_vertices_cancellable(
                             };
                             return Some(ScatterVertex { pos: [x, y], color });
                         }
-                        2 => (ink, 240.0),
                         _ if previewed(i) => (ink, 240.0),
                         _ => {
                             let c = paint.point_colour(p, set.time_range);
@@ -5180,33 +5723,22 @@ fn layer_vertices_cancellable(
                 .collect(),
         )
     };
-    [layer(0), layer(1), layer(2)]
+    [layer(0), layer(1)]
 }
 
 /// Per-cell vertex buffers: background first, then each cluster thinned to
 /// at most [`N_DISPLAY`] points; and the non-background points drawn.
-fn cell_vertices(
-    set: &FeatureSet,
-    paint: &Paint,
-    preview: Option<(u16, &std::collections::HashSet<u32>)>,
-) -> (CellVertices, Vec<usize>) {
-    cell_vertices_cancellable(set, paint, preview, &AtomicBool::new(false))
-}
-
 fn cell_vertices_cancellable(
     set: &FeatureSet,
     paint: &Paint,
     preview: Option<(u16, &std::collections::HashSet<u32>)>,
     cancel: &AtomicBool,
-) -> (CellVertices, Vec<usize>) {
+) -> (BaseVertices, Vec<usize>) {
     let previewed = |i: usize| {
         let p = &set.points[i];
         preview.is_some_and(|(slot, idx)| p.slot == slot && idx.contains(&p.local))
     };
-    // Brushed spikes survive the thinning, so a brush made elsewhere (ISI
-    // violators, an Amplitudes lasso) shows every spike it holds.
-    let kept = |i: usize| previewed(i) || paint.brushed(&set.points[i]);
-    let order = display_order_cancellable(set, N_DISPLAY, false, &kept, cancel);
+    let order = display_order_cancellable(set, N_DISPLAY, false, &previewed, cancel);
     let grid = set.grid();
     let cells = grid
         .iter()
@@ -5214,7 +5746,7 @@ fn cell_vertices_cancellable(
         .take_while(|_| !cancel.load(Ordering::Relaxed))
         .map(|&dims| {
             if !set.has_dim(dims.0) || !set.has_dim(dims.1) {
-                [Arc::default(), Arc::default(), Arc::default()]
+                [Arc::default(), Arc::default()]
             } else {
                 layer_vertices_cancellable(set, &order, dims, paint, &previewed, cancel)
             }
@@ -5524,10 +6056,9 @@ fn prepare_density_textures<P: DataProvider>(
     jobs: &JobCtx<Session<P>>,
 ) {
     if state.mode != ViewMode::Two || mode == FeatureDisplayMode::Points {
-        if state.density_tex_key.is_some() || !state.density_textures.is_empty() {
-            state.density_textures.clear();
-            state.density_tex_key = None;
-        }
+        state.density_jobs.cancel();
+        state.density_textures.clear();
+        state.density_tex_key = None;
         return;
     }
     let key = DensityKey {
@@ -5540,6 +6071,7 @@ fn prepare_density_textures<P: DataProvider>(
             .map(|t| (t.start.to_bits(), t.end.to_bits(), t.only)),
     };
     if state.density_tex_key.as_ref() == Some(&key) {
+        state.density_jobs.cancel();
         return;
     }
     if state
@@ -5577,13 +6109,183 @@ fn prepare_density_textures<P: DataProvider>(
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Only missing brushed locals are projected; the base set and its bounds
+/// remain authoritative for the grid, lasso, densities and 3-D scene.
+fn project_brush_overlay<P: DataProvider>(
+    session: &Session<P>,
+    set: &FeatureSet,
+    key: &FeatureKey,
+    brush: &SpikeBrush,
+    partial: Option<&FeatureSet>,
+    cancel: &AtomicBool,
+) -> Option<BrushedFeatureOverlay> {
+    let build = |points, feats, incomplete| BrushedFeatureOverlay {
+        set: FeatureSet::new_cancellable_with_basis(
+            set.basis,
+            set.channels.clone(),
+            true,
+            false,
+            points,
+            feats,
+            set.time_range,
+            cancel,
+        ),
+        incomplete,
+    };
+    let empty = || build(Vec::new(), Vec::new(), false);
+    let provider = &session.provider;
+    let nc = provider.n_channels() as usize;
+    if key.version != session.version() || brush.version != key.version {
+        return None;
+    }
+    if nc == 0 {
+        return Some(empty());
+    }
+    let index = session.cluster_index();
+    let times = index.all_spike_times();
+    let mut picked = Vec::new();
+    for (slot, &c) in key.selection.iter().enumerate() {
+        let globals = index.global_indices(c);
+        let mut missing = Vec::new();
+        for (i, &local) in brush.of(c).iter().enumerate() {
+            if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(&g) = globals.get(local as usize) {
+                if set.row_for_local(slot, local).is_none() {
+                    missing.push((local, g));
+                }
+            }
+        }
+        let take = missing.len().min(MAX_OVERLAY_PER_CLUSTER);
+        picked.extend((0..take).map(|i| {
+            let (local, g) = missing[i * missing.len() / take];
+            (slot as u16, local, g)
+        }));
+    }
+    if picked.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Some(empty());
+    }
+    let sr = provider.sample_rate().max(1.0);
+    let window = sorrel_render::spike_window(provider, waveform_window_samples(sr));
+    let stored = provider.stored_snippet_window().is_some();
+    let scalar = scalar_kind(set.basis);
+    if scalar.is_none() && set.fitted_pcs.is_none() {
+        return Some(empty());
+    }
+    let channels: Vec<_> = set
+        .channels
+        .iter()
+        .map(|&c| {
+            if scalar.is_some() {
+                (c as usize).min(nc - 1)
+            } else {
+                c as usize
+            }
+        })
+        .collect();
+    if channels.is_empty() || channels.iter().any(|&ch| ch >= nc) {
+        return Some(empty());
+    }
+    let valid: Vec<_> = picked
+        .into_iter()
+        .filter(|&(_, _, g)| {
+            stored
+                || trace_window(provider.n_samples(), sr, times[g as usize], window, key.cfg)
+                    .is_some()
+        })
+        .collect();
+    let width = set.width();
+    let n = channels.len();
+    let prior =
+        |slot, local| partial.and_then(|p| Some(p.row(p.row_for_local(slot as usize, local)?)));
+    sorrel_render::prefetch_snippets(
+        provider,
+        valid.iter().filter_map(|&(slot, local, g)| {
+            prior(slot, local).is_none().then_some(times[g as usize])
+        }),
+        window,
+        key.cfg,
+    );
+    let missed = AtomicBool::new(false);
+    let rows: Vec<_> = valid
+        .par_iter()
+        .filter_map(|&(slot, local, g)| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut features = [0.0; 2 * MAX_SET];
+            if let Some(prior) = prior(slot, local) {
+                features[..width].copy_from_slice(prior);
+            } else {
+                let Some(snip) = extract_display_snippet(
+                    provider,
+                    times[g as usize],
+                    window,
+                    key.cfg,
+                    &key.shanks,
+                    &channels,
+                ) else {
+                    missed.store(true, Ordering::Relaxed);
+                    return None;
+                };
+                for (i, v) in features[..width].iter_mut().enumerate() {
+                    *v = if let Some(pcs) = &set.fitted_pcs {
+                        pc_projection(&snip, n, &pcs[i / n], i % n)
+                    } else {
+                        let values = waveform_scalars(&snip, n, i);
+                        match scalar? {
+                            ScalarFeature::Energy => values[0],
+                            ScalarFeature::Peak => values[1],
+                            ScalarFeature::Valley => values[2],
+                        }
+                    };
+                }
+            }
+            let point = FeaturePoint {
+                slot,
+                local,
+                t: index.display_time(g, key.reorder).0 as f32 / sr,
+            };
+            Some((point, features))
+        })
+        .collect();
+    let mut points = Vec::with_capacity(rows.len());
+    let mut feats = Vec::with_capacity(rows.len() * width);
+    for (point, features) in rows {
+        points.push(point);
+        feats.extend_from_slice(&features[..width]);
+    }
+    Some(build(points, feats, missed.load(Ordering::Relaxed)))
+}
+
+fn waveform_scalars(snip: &[f32], nc: usize, ch: usize) -> [f32; 3] {
+    let (mut sum_sq, mut peak, mut valley) = (0.0f64, f32::NEG_INFINITY, f32::INFINITY);
+    let samples = snip.chunks_exact(nc);
+    let len = samples.len();
+    for row in samples {
+        let x = row[ch];
+        sum_sq += f64::from(x) * f64::from(x);
+        peak = peak.max(x);
+        valley = valley.min(x);
+    }
+    [(sum_sq / len as f64).sqrt() as f32, peak, valley]
+}
+
+fn pc_projection(snip: &[f32], nc: usize, pc: &[f32], ch: usize) -> f32 {
+    pc.iter()
+        .enumerate()
+        .map(|(t, w)| w * snip[t * nc + ch])
+        .sum()
+}
+
 pub(crate) fn compute<P: DataProvider>(
     s: &Session<P>,
     key: &FeatureKey,
     basis: &Basis,
     scalar_cache: &ScalarCache,
     cancel: &AtomicBool,
-) -> FeatureSet {
+) -> Result<FeatureSet, MissingBasis> {
     let raw_scalar = scalar_kind(key.basis);
     let computed = raw_scalar.is_some() || !s.has_pc_features();
     let full = key.full || s.provider.stored_snippet_window().is_some();
@@ -5602,7 +6304,7 @@ pub(crate) fn compute<P: DataProvider>(
             key.basis,
             vec![0, 0],
             computed,
-            full,
+            false,
             Vec::new(),
             Vec::new(),
             time_range,
@@ -5643,7 +6345,7 @@ pub(crate) fn compute<P: DataProvider>(
     let mut picked: Vec<(u32, u32, u16, u32)> = Vec::new();
     for (g, c) in clusters.iter().enumerate() {
         if g % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-            return cancelled_set();
+            return Ok(cancelled_set());
         }
         match slot_of.get(c) {
             Some(&slot) => {
@@ -5674,10 +6376,20 @@ pub(crate) fn compute<P: DataProvider>(
     }
     let t_of = |g: u32| s.cluster_index().display_time(g, key.reorder).0 as f32 / sr;
 
+    let fitted_pcs = if computed && raw_scalar.is_none() {
+        let window = sorrel_render::spike_window(&s.provider, waveform_window_samples(sr));
+        let Some(fitted) = fitted_basis(s, key, basis, window, cancel)? else {
+            return Ok(cancelled_set());
+        };
+        Some(fitted)
+    } else {
+        None
+    };
+    let incomplete = AtomicBool::new(false);
     let (channels, mut points, mut feats, mut bg_clusters) = if let Some(kind) = raw_scalar {
-        scalar_features(s, key, kind, scalar_cache, &picked, cancel)
-    } else if computed {
-        computed_features(s, key, basis, &picked, cancel)
+        scalar_features(s, key, kind, scalar_cache, &picked, cancel, &incomplete)
+    } else if let Some(pcs) = &fitted_pcs {
+        computed_features(s, key, pcs, &picked, cancel, &incomplete)
     } else {
         let channels = set_channels(key.channels.clone(), || s.best_channels(&key.selection));
         let n = channels.len();
@@ -5690,7 +6402,7 @@ pub(crate) fn compute<P: DataProvider>(
         };
         for (i, &(g, local, slot, bg_tag)) in picked.iter().enumerate() {
             if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-                return cancelled_set();
+                return Ok(cancelled_set());
             }
             let missing = if slot == BACKGROUND { f32::NAN } else { 0.0 };
             points.push(FeaturePoint {
@@ -5708,7 +6420,7 @@ pub(crate) fn compute<P: DataProvider>(
         (channels, points, feats, bg_clusters)
     };
     if cancel.load(Ordering::Relaxed) {
-        return cancelled_set();
+        return Ok(cancelled_set());
     }
     // Background spikes without any feature are dropped.
     let width = cpc * channels.len();
@@ -5716,7 +6428,7 @@ pub(crate) fn compute<P: DataProvider>(
     let has_bg_clusters = !bg_clusters.is_empty();
     for i in 0..points.len() {
         if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-            return cancelled_set();
+            return Ok(cancelled_set());
         }
         if points[i].slot != BACKGROUND
             || feats[i * width..(i + 1) * width]
@@ -5738,19 +6450,22 @@ pub(crate) fn compute<P: DataProvider>(
     if has_bg_clusters {
         bg_clusters.truncate(kept);
     }
+    let incomplete = incomplete.load(Ordering::Relaxed);
     let mut set = FeatureSet::new_cancellable_with_basis(
         key.basis,
         channels,
         computed,
-        full || !computed,
+        (full || !computed) && !incomplete,
         points,
         feats,
         time_range,
         cancel,
     );
+    set.incomplete = incomplete;
     set.bg_clusters = bg_clusters;
+    set.fitted_pcs = fitted_pcs;
     if key.keep_order || set.n() < 3 || key.selection.len() < 2 || cancel.load(Ordering::Relaxed) {
-        return set;
+        return Ok(set);
     }
     // A and B: the channel pair that separates the selected clusters best.
     let labels = labels_for(&set, &Labels::Clusters);
@@ -5773,7 +6488,7 @@ pub(crate) fn compute<P: DataProvider>(
     let best = (0..pairs.len())
         .filter(|&k| scores[k].is_finite())
         .max_by(|&x, &y| scores[x].total_cmp(&scores[y]).then(y.cmp(&x)));
-    match best {
+    Ok(match best {
         Some(k) if pairs[k] != [0, 1] => {
             let [a, b] = pairs[k];
             let order: Vec<usize> = [a, b]
@@ -5783,7 +6498,7 @@ pub(crate) fn compute<P: DataProvider>(
             set.permuted(&order)
         }
         _ => set,
-    }
+    })
 }
 
 /// The channel set to compute: `requested` (or `auto`'s first four when
@@ -5840,6 +6555,7 @@ fn scalar_features<P: DataProvider>(
     scalar_cache: &ScalarCache,
     picked: &[(u32, u32, u16, u32)],
     cancel: &AtomicBool,
+    incomplete: &AtomicBool,
 ) -> (Vec<u32>, Vec<FeaturePoint>, Vec<f32>, Vec<u32>) {
     let p = &s.provider;
     let sr = p.sample_rate().max(1.0);
@@ -5883,7 +6599,6 @@ fn scalar_features<P: DataProvider>(
     }
 
     let times = s.cluster_index().all_spike_times();
-    let len = pre as usize + post as usize + 1;
     sorrel_render::prefetch_snippets(
         p,
         picked.iter().map(|&(g, ..)| times[g as usize]),
@@ -5900,151 +6615,161 @@ fn scalar_features<P: DataProvider>(
 
     type ScalarRow = (FeaturePoint, u32, Vec<[f32; 3]>);
 
-    let compute_ch = |snip: &[f32], ch: usize| -> [f32; 3] {
-        let mut sum_sq = 0.0f64;
-        let mut peak = f32::NEG_INFINITY;
-        let mut valley = f32::INFINITY;
-        for t in 0..len {
-            let x = snip[t * nc + ch];
-            sum_sq += (x as f64) * (x as f64);
-            if x > peak {
-                peak = x;
-            }
-            if x < valley {
-                valley = x;
-            }
-        }
-        let rms = (sum_sq / len as f64).sqrt() as f32;
-        [rms, peak, valley]
-    };
+    let compute_ch = |snip: &[f32], ch: usize| waveform_scalars(snip, nc, ch);
+    let snippet = |g: u32| raw_feature_snippet(p, key, times[g as usize], (pre, post), incomplete);
 
-    let (channels, points, bg_clusters, energy, peak, valley) = if let Some(channels) =
-        known_channels
-    {
-        let n = channels.len();
-        let rows: Vec<ScalarRow> = picked
-            .par_iter()
-            .filter_map(|&(g, local, slot, bg_tag)| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
+    let (channels, points, bg_clusters, energy, peak, valley) =
+        if let Some(channels) = known_channels {
+            let n = channels.len();
+            let rows: Vec<ScalarRow> = picked
+                .par_iter()
+                .filter_map(|&(g, local, slot, bg_tag)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let snip = snippet(g)?;
+                    let mut vals = Vec::with_capacity(n);
+                    for &ch in &channels {
+                        let ch = (ch as usize).min(nc - 1);
+                        vals.push(compute_ch(&snip, ch));
+                    }
+                    Some((
+                        FeaturePoint {
+                            local,
+                            slot,
+                            t: s.cluster_index().display_time(g, key.reorder).0 as f32 / sr,
+                        },
+                        bg_tag,
+                        vals,
+                    ))
+                })
+                .collect();
+            if cancel.load(Ordering::Relaxed) {
+                return (channels, Vec::new(), Vec::new(), Vec::new());
+            }
+            let mut points = Vec::with_capacity(rows.len());
+            let mut bg_clusters = if key.same_shank_clusters {
+                Vec::with_capacity(rows.len())
+            } else {
+                Vec::new()
+            };
+            let mut energy = Vec::with_capacity(rows.len() * n);
+            let mut peak = Vec::with_capacity(rows.len() * n);
+            let mut valley = Vec::with_capacity(rows.len() * n);
+            for (pt, bg_tag, vals) in rows {
+                points.push(pt);
+                if key.same_shank_clusters {
+                    bg_clusters.push(bg_tag);
                 }
-                let snip = extract_snippet(p, times[g as usize], pre, post, key.cfg, &key.shanks)?;
-                let mut vals = Vec::with_capacity(n);
+                for [e, pk, vl] in vals {
+                    energy.push(e);
+                    peak.push(pk);
+                    valley.push(vl);
+                }
+            }
+            (channels, points, bg_clusters, energy, peak, valley)
+        } else {
+            // No template/PC best_channels: extract all channels in a single pass
+            // and select the top 4 by mean RMS energy over the anchor cluster.
+            let rows: Vec<ScalarRow> = picked
+                .par_iter()
+                .filter_map(|&(g, local, slot, bg_tag)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let snip = snippet(g)?;
+                    let vals: Vec<[f32; 3]> = (0..nc).map(|ch| compute_ch(&snip, ch)).collect();
+                    Some((
+                        FeaturePoint {
+                            local,
+                            slot,
+                            t: s.cluster_index().display_time(g, key.reorder).0 as f32 / sr,
+                        },
+                        bg_tag,
+                        vals,
+                    ))
+                })
+                .collect();
+            if cancel.load(Ordering::Relaxed) {
+                return (vec![0, 0], Vec::new(), Vec::new(), Vec::new());
+            }
+            let mut score = vec![0.0f64; nc];
+            for (pt, _, vals) in &rows {
+                if pt.slot == 0 {
+                    for (ch, &[e, _, _]) in vals.iter().enumerate() {
+                        score[ch] += e as f64;
+                    }
+                }
+            }
+            let mut order: Vec<usize> = (0..nc).collect();
+            order.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
+            let channels = set_channels(None, || order.into_iter().map(|c| c as u32).collect());
+            let n = channels.len();
+            let mut points = Vec::with_capacity(rows.len());
+            let mut bg_clusters = if key.same_shank_clusters {
+                Vec::with_capacity(rows.len())
+            } else {
+                Vec::new()
+            };
+            let mut energy = Vec::with_capacity(rows.len() * n);
+            let mut peak = Vec::with_capacity(rows.len() * n);
+            let mut valley = Vec::with_capacity(rows.len() * n);
+            for (pt, bg_tag, vals) in rows {
+                points.push(pt);
+                if key.same_shank_clusters {
+                    bg_clusters.push(bg_tag);
+                }
                 for &ch in &channels {
-                    let ch = (ch as usize).min(nc - 1);
-                    vals.push(compute_ch(&snip, ch));
+                    let [e, pk, vl] = vals[(ch as usize).min(nc - 1)];
+                    energy.push(e);
+                    peak.push(pk);
+                    valley.push(vl);
                 }
-                Some((
-                    FeaturePoint {
-                        local,
-                        slot,
-                        t: s.cluster_index().display_time(g, key.reorder).0 as f32 / sr,
-                    },
-                    bg_tag,
-                    vals,
-                ))
-            })
-            .collect();
-        if cancel.load(Ordering::Relaxed) {
-            return (channels, Vec::new(), Vec::new(), Vec::new());
-        }
-        let mut points = Vec::with_capacity(rows.len());
-        let mut bg_clusters = if key.same_shank_clusters {
-            Vec::with_capacity(rows.len())
-        } else {
-            Vec::new()
+            }
+            (channels, points, bg_clusters, energy, peak, valley)
         };
-        let mut energy = Vec::with_capacity(rows.len() * n);
-        let mut peak = Vec::with_capacity(rows.len() * n);
-        let mut valley = Vec::with_capacity(rows.len() * n);
-        for (pt, bg_tag, vals) in rows {
-            points.push(pt);
-            if key.same_shank_clusters {
-                bg_clusters.push(bg_tag);
-            }
-            for [e, pk, vl] in vals {
-                energy.push(e);
-                peak.push(pk);
-                valley.push(vl);
-            }
-        }
-        (channels, points, bg_clusters, energy, peak, valley)
-    } else {
-        // No template/PC best_channels: extract all channels in a single pass
-        // and select the top 4 by mean RMS energy over the anchor cluster.
-        let rows: Vec<ScalarRow> = picked
-            .par_iter()
-            .filter_map(|&(g, local, slot, bg_tag)| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let snip = extract_snippet(p, times[g as usize], pre, post, key.cfg, &key.shanks)?;
-                let vals: Vec<[f32; 3]> = (0..nc).map(|ch| compute_ch(&snip, ch)).collect();
-                Some((
-                    FeaturePoint {
-                        local,
-                        slot,
-                        t: s.cluster_index().display_time(g, key.reorder).0 as f32 / sr,
-                    },
-                    bg_tag,
-                    vals,
-                ))
-            })
-            .collect();
-        if cancel.load(Ordering::Relaxed) {
-            return (vec![0, 0], Vec::new(), Vec::new(), Vec::new());
-        }
-        let mut score = vec![0.0f64; nc];
-        for (pt, _, vals) in &rows {
-            if pt.slot == 0 {
-                for (ch, &[e, _, _]) in vals.iter().enumerate() {
-                    score[ch] += e as f64;
-                }
-            }
-        }
-        let mut order: Vec<usize> = (0..nc).collect();
-        order.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
-        let channels = set_channels(None, || order.into_iter().map(|c| c as u32).collect());
-        let n = channels.len();
-        let mut points = Vec::with_capacity(rows.len());
-        let mut bg_clusters = if key.same_shank_clusters {
-            Vec::with_capacity(rows.len())
-        } else {
-            Vec::new()
-        };
-        let mut energy = Vec::with_capacity(rows.len() * n);
-        let mut peak = Vec::with_capacity(rows.len() * n);
-        let mut valley = Vec::with_capacity(rows.len() * n);
-        for (pt, bg_tag, vals) in rows {
-            points.push(pt);
-            if key.same_shank_clusters {
-                bg_clusters.push(bg_tag);
-            }
-            for &ch in &channels {
-                let [e, pk, vl] = vals[(ch as usize).min(nc - 1)];
-                energy.push(e);
-                peak.push(pk);
-                valley.push(vl);
-            }
-        }
-        (channels, points, bg_clusters, energy, peak, valley)
-    };
 
     let feats = match kind {
         ScalarFeature::Energy => energy.clone(),
         ScalarFeature::Peak => peak.clone(),
         ScalarFeature::Valley => valley.clone(),
     };
-    let block = Arc::new(ScalarBlock {
-        channels: channels.clone(),
-        points: points.clone(),
-        bg_clusters: bg_clusters.clone(),
-        energy,
-        peak,
-        valley,
-    });
-    *scalar_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((block_key, block));
+    if !incomplete.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        let block = Arc::new(ScalarBlock {
+            channels: channels.clone(),
+            points: points.clone(),
+            bg_clusters: bg_clusters.clone(),
+            energy,
+            peak,
+            valley,
+        });
+        *scalar_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((block_key, block));
+    }
     (channels, points, feats, bg_clusters)
+}
+
+fn raw_feature_snippet<P: DataProvider>(
+    provider: &P,
+    key: &FeatureKey,
+    time: SampleIndex,
+    (pre, post): (u32, u32),
+    incomplete: &AtomicBool,
+) -> Option<Vec<f32>> {
+    let snippet = extract_snippet(provider, time, pre, post, key.cfg, &key.shanks);
+    if snippet.is_none()
+        && (provider.stored_snippet_window().is_some()
+            || trace_window(
+                provider.n_samples(),
+                provider.sample_rate(),
+                time,
+                (pre, post),
+                key.cfg,
+            )
+            .is_some())
+    {
+        incomplete.store(true, Ordering::Relaxed);
+    }
+    snippet
 }
 
 /// `(channels, points, flat features, bg_clusters)` of `picked` projected on the fitted
@@ -6052,9 +6777,10 @@ fn scalar_features<P: DataProvider>(
 fn computed_features<P: DataProvider>(
     s: &Session<P>,
     key: &FeatureKey,
-    basis: &Basis,
+    pcs: &[Vec<f32>; 2],
     picked: &[(u32, u32, u16, u32)],
     cancel: &AtomicBool,
+    incomplete: &AtomicBool,
 ) -> (Vec<u32>, Vec<FeaturePoint>, Vec<f32>, Vec<u32>) {
     let cpc = if key.basis == FeatureBasis::Pc2Ch {
         2
@@ -6066,17 +6792,8 @@ fn computed_features<P: DataProvider>(
     let nc = p.n_channels() as usize;
     let (pre, post) = sorrel_render::spike_window(p, waveform_window_samples(sr));
     let times = s.cluster_index().all_spike_times();
-    let Some(b) = fitted_basis(s, key, basis, (pre, post), cancel) else {
-        return (vec![0, 0], Vec::new(), Vec::new(), Vec::new());
-    };
+    let project = |snip: &[f32], pc: usize, ch: usize| pc_projection(snip, nc, &pcs[pc], ch);
     let snippet = |g: u32| extract_snippet(p, times[g as usize], pre, post, key.cfg, &key.shanks);
-    let project = |snip: &[f32], pc: usize, ch: usize| -> f32 {
-        b[pc]
-            .iter()
-            .enumerate()
-            .map(|(t, w)| w * snip[t * nc + ch])
-            .sum()
-    };
     sorrel_render::prefetch_snippets(
         p,
         picked.iter().map(|&(g, ..)| times[g as usize]),
@@ -6110,7 +6827,7 @@ fn computed_features<P: DataProvider>(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let snip = snippet(g)?;
+            let snip = raw_feature_snippet(p, key, times[g as usize], (pre, post), incomplete)?;
             let mut f = [0.0; 2 * MAX_SET];
             for (i, v) in f.iter_mut().enumerate().take(width) {
                 *v = project(&snip, i / n, channels[i % n] as usize);
@@ -6151,27 +6868,44 @@ fn fitted_basis<P: DataProvider>(
     basis: &Basis,
     (pre, post): (u32, u32),
     cancel: &AtomicBool,
-) -> Option<Arc<[Vec<f32>; 2]>> {
+) -> Result<Option<Arc<[Vec<f32>; 2]>>, MissingBasis> {
     let mut guard = basis.lock().unwrap_or_else(|p| p.into_inner());
-    let basis_key = (key.cfg, pre, post);
-    if let Some((k, b)) = guard.as_ref() {
-        if *k == basis_key {
-            return Some(Arc::clone(b));
-        }
+    if let Some(b) = guard
+        .as_ref()
+        .filter(|b| b.matches(key.cfg, &key.shanks, (pre, post)))
+    {
+        return Ok(Some(Arc::clone(&b.pcs)));
     }
     let p = &s.provider;
     let nc = p.n_channels() as usize;
     let len = pre as usize + post as usize + 1;
     let times = s.cluster_index().all_spike_times();
     let step = (times.len() / N_FIT).max(1);
-    let rows: Vec<Vec<f64>> = times
-        .par_iter()
+    let stored = p.stored_snippet_window().is_some();
+    let valid: Vec<_> = times
+        .iter()
         .step_by(step)
+        .copied()
+        .filter(|&t| {
+            stored
+                || trace_window(p.n_samples(), p.sample_rate(), t, (pre, post), key.cfg).is_some()
+        })
+        .collect();
+    if nc == 0 || valid.len() < 3 || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    sorrel_render::prefetch_snippets(p, valid.iter().copied(), (pre, post), key.cfg);
+    let missed = AtomicBool::new(false);
+    let rows: Vec<Vec<f64>> = valid
+        .par_iter()
         .filter_map(|&t| {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let snip = extract_snippet(p, t, pre, post, key.cfg, &key.shanks)?;
+            let Some(snip) = extract_snippet(p, t, pre, post, key.cfg, &key.shanks) else {
+                missed.store(true, Ordering::Relaxed);
+                return None;
+            };
             let ptp = |ch: usize| {
                 let col = (0..len).map(|i| snip[i * nc + ch]);
                 col.clone().fold(f32::MIN, f32::max) - col.fold(f32::MAX, f32::min)
@@ -6180,15 +6914,26 @@ fn fitted_basis<P: DataProvider>(
             Some((0..len).map(|i| snip[i * nc + peak] as f64).collect())
         })
         .collect();
-    if cancel.load(Ordering::Relaxed) || rows.len() < 3 {
-        return None;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if missed.load(Ordering::Relaxed) {
+        return Err(MissingBasis);
     }
     let flat: Vec<f64> = rows.concat();
     let top = covariance(&flat, rows.len(), len).top_eigenvectors(2);
     let as_f32 = |v: &Vec<f64>| v.iter().map(|&x| x as f32).collect::<Vec<f32>>();
-    let b = Arc::new([as_f32(top.first()?), as_f32(top.get(1)?)]);
-    *guard = Some((basis_key, Arc::clone(&b)));
-    Some(b)
+    let [a, b, ..] = top.as_slice() else {
+        return Ok(None);
+    };
+    let b = Arc::new([as_f32(a), as_f32(b)]);
+    *guard = Some(FittedBasis {
+        cfg: key.cfg,
+        shanks: key.shanks.clone(),
+        window: (pre, post),
+        pcs: Arc::clone(&b),
+    });
+    Ok(Some(b))
 }
 
 #[cfg(test)]
@@ -6242,6 +6987,368 @@ mod tests {
         assert!(has_raw_trace(&mut state, &session));
     }
 
+    fn fixture_key(basis: FeatureBasis, version: u64) -> FeatureKey {
+        FeatureKey {
+            basis,
+            selection: vec![ClusterId(0)],
+            channels: Some(vec![0, 1, 2, 3]),
+            keep_order: true,
+            version,
+            cfg: TracePreproc::Off,
+            shanks: Vec::new(),
+            full: false,
+            reorder: false,
+            same_shank_clusters: false,
+            channel_shanks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn leaving_density_cancels_its_worker_in_points_and_3d() {
+        use crate::waveform_view::test_trace::trace_session;
+        use std::sync::{mpsc, RwLock};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(trace_session(&dir.path().join("journal")))),
+            egui: egui::Context::default(),
+        };
+        let set = Arc::new(blobs(4));
+        let key = DensityKey {
+            set_gen: set.generation,
+            mode: FeatureDisplayMode::Density,
+            n_slots: 2,
+            dark: true,
+            time: None,
+        };
+        for (view, display) in [
+            (ViewMode::Two, FeatureDisplayMode::Points),
+            (ViewMode::Three, FeatureDisplayMode::Density),
+        ] {
+            let mut state = FeatureViewState::default();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (cancelled_tx, cancelled_rx) = mpsc::channel();
+            state.density_jobs.ensure_owned(
+                key.clone(),
+                || {},
+                move |cancel| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    cancelled_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
+                    Arc::new(DensityResult { cells: Vec::new() })
+                },
+            );
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            prepare_density_textures(
+                &jobs.egui,
+                &mut state,
+                &set,
+                2,
+                FeatureDisplayMode::Density,
+                true,
+                None,
+                &jobs,
+            );
+            assert!(state.density_jobs.pending());
+            state.mode = view;
+            prepare_density_textures(&jobs.egui, &mut state, &set, 2, display, true, None, &jobs);
+            assert!(!state.density_jobs.pending());
+            release_tx.send(()).unwrap();
+            assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+    }
+
+    #[test]
+    fn base_cells_and_shown_indices_never_use_an_old_set_while_the_worker_is_pending() {
+        use crate::waveform_view::test_trace::trace_session;
+        use std::sync::RwLock;
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(trace_session(&dir.path().join("journal")))),
+            egui: egui::Context::default(),
+        };
+        let old = blobs(6000);
+        let new = Arc::new(blobs(4100));
+        let mut state = FeatureViewState {
+            base_cells: Some((
+                (old.generation, 0, 0),
+                1,
+                Arc::new((Vec::new(), Arc::new(vec![5000]))),
+            )),
+            ..Default::default()
+        };
+        let selection = [ClusterId(0), ClusterId(1)];
+        let paint = Paint {
+            dark: true,
+            colour: ColourBy::Cluster,
+            depths: None,
+            selection: &selection,
+            time: None,
+            same_shank_clusters: false,
+        };
+        assert_eq!(*current_base_cells(&state, &old).unwrap().1 .1, [5000]);
+        ensure_base_cells(&mut state, &new, &paint, &jobs);
+        assert!(current_base_cells(&state, &new).is_none());
+        state.cell_jobs.settle_test_job();
+        ensure_base_cells(&mut state, &new, &paint, &jobs);
+        let (_, built) = current_base_cells(&state, &new).unwrap();
+        assert!(!built.0.is_empty() && !built.1.is_empty());
+        assert!(built.1.iter().all(|&i| i < new.points.len()));
+        assert!(current_base_cells(&state, &old).is_none());
+    }
+
+    #[test]
+    fn reverting_base_paint_cancels_the_superseded_worker_on_cache_hit() {
+        use crate::waveform_view::test_trace::trace_session;
+        use std::sync::RwLock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(trace_session(&dir.path().join("journal")))),
+            egui: egui::Context::default(),
+        };
+        let set = Arc::new(blobs(4100));
+        let mut state = FeatureViewState::default();
+        let paint = Paint {
+            dark: true,
+            colour: ColourBy::Cluster,
+            depths: None,
+            selection: &[ClusterId(0), ClusterId(1)],
+            time: None,
+            same_shank_clusters: false,
+        };
+        ensure_base_cells(&mut state, &set, &paint, &jobs);
+        state.cell_jobs.settle_test_job();
+        ensure_base_cells(&mut state, &set, &paint, &jobs);
+        let generation = state.cells_gen;
+        let changed = Paint {
+            dark: false,
+            ..paint
+        };
+        ensure_base_cells(&mut state, &set, &changed, &jobs);
+        ensure_base_cells(&mut state, &set, &paint, &jobs);
+        assert!(!state.cell_jobs.pending());
+        assert_eq!(state.cells_gen, generation);
+    }
+
+    #[test]
+    fn partial_raw_scalar_and_pc_projections_cannot_authorize_a_full_split() {
+        use crate::waveform_view::test_trace::trace_session;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = trace_session(&dir.path().join("journal"));
+        let basis = Basis::default();
+        let scalars = ScalarCache::default();
+        let cancel = AtomicBool::new(false);
+        let mut key = fixture_key(FeatureBasis::Pc0_4Ch, s.version());
+        key.full = true;
+        // Fit while all reads work to isolate a miss during projection.
+        assert!(fitted_basis(&s, &key, &basis, (1, 1), &cancel)
+            .unwrap()
+            .is_some());
+        for basis_kind in [FeatureBasis::Pc0_4Ch, FeatureBasis::Energy4Ch] {
+            key.basis = basis_kind;
+            s.provider.unavailable.store(1 << 19, Ordering::Relaxed);
+            let partial = compute(&s, &key, &basis, &scalars, &cancel).unwrap();
+            assert!(partial.incomplete && !partial.full);
+            assert!(partial.row_for_local(0, 1).is_some());
+            assert!(partial.row_for_local(0, 2).is_none());
+
+            s.provider.unavailable.store(0, Ordering::Relaxed);
+            let complete = compute(&s, &key, &basis, &scalars, &cancel).unwrap();
+            assert!(complete.full && !complete.incomplete);
+            assert!(complete.row_for_local(0, 2).is_some());
+        }
+    }
+
+    #[test]
+    fn features_and_raw_overlay_discard_workers_that_read_a_different_version() {
+        use crate::waveform_view::test_trace::{edit, trace_session};
+        use sorrel_data::CurationCommand;
+        use std::sync::RwLock;
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = trace_session(&dir.path().join("snapshot"));
+        let mut s = trace_session(&dir.path().join("edited"));
+        edit(&mut s);
+        let key = fixture_key(FeatureBasis::Energy4Ch, snapshot.version());
+        assert_ne!(s.version(), key.version);
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(s)),
+            egui: egui::Context::default(),
+        };
+        let built = Arc::new(one_point_set(true, false));
+        let brush =
+            SpikeBrush::new(BrushSource::CcgBin, key.version, [(ClusterId(0), vec![1])]).unwrap();
+        let mut memo = FeatureMemo {
+            memo: Memo::with_history(),
+            ..Default::default()
+        };
+        let mut overlay = BrushOverlayCache::default();
+        let request = |memo: &mut FeatureMemo| {
+            let built = Arc::clone(&built);
+            memo.ensure(key.clone(), &jobs, move |_, _| Ok(built))
+        };
+        assert!(request(&mut memo).is_none());
+        memo.memo.settle_test_job();
+        assert!(memo.memo.last().is_none());
+        assert!(overlay.ensure(&built, &key, Some(&brush), &jobs).is_none());
+        overlay.memo.settle_test_job();
+        assert!(overlay.memo.last().is_none() && overlay.lru.is_empty());
+        crate::jobs::write(&jobs.session)
+            .dispatch(CurationCommand::Undo)
+            .unwrap();
+        assert!(request(&mut memo).is_none());
+        memo.memo.settle_test_job();
+        assert!(Arc::ptr_eq(&built, &request(&mut memo).unwrap()));
+    }
+
+    #[test]
+    fn raw_feature_misses_keep_rows_without_caching_a_partial_set_or_pc_basis() {
+        use crate::waveform_view::test_trace::trace_session;
+        use std::sync::RwLock;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let session = trace_session(&dir.path().join("journal"));
+        let key = fixture_key(FeatureBasis::Energy4Ch, session.version());
+        session
+            .provider
+            .unavailable
+            .store(1 << 19, Ordering::Relaxed);
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(session)),
+            egui: egui::Context::default(),
+        };
+        let set = Arc::new(FeatureSet::new_with_basis(
+            key.basis,
+            vec![0, 1, 2, 3],
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            (0.0, 0.064),
+        ));
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            key.version,
+            [(ClusterId(0), vec![0, 1, 2, 4])],
+        )
+        .unwrap();
+        let mut cache = BrushOverlayCache::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut loaded = || cache.ensure(&set, &key, Some(&brush), &jobs);
+        let partial = loop {
+            if let Some(loaded) = loaded() {
+                break loaded;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert!(partial.incomplete);
+        assert_eq!(
+            partial
+                .set
+                .points
+                .iter()
+                .map(|p| p.local)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(cache.lru.is_empty() && cache.memo.last().is_none());
+
+        let s = crate::jobs::read(&jobs.session);
+        let cancel = AtomicBool::new(false);
+        let pc_key = fixture_key(FeatureBasis::Pc0_4Ch, s.version());
+        let basis = Basis::default();
+        assert!(matches!(
+            fitted_basis(&s, &pc_key, &basis, (1, 1), &cancel),
+            Err(MissingBasis)
+        ));
+        assert!(basis.lock().unwrap().is_none());
+        assert!(matches!(
+            fitted_basis(&s, &pc_key, &basis, (40, 40), &cancel),
+            Ok(None)
+        ));
+        s.provider.unavailable.store(1 << 9, Ordering::Relaxed);
+        s.provider.pending.store(1, Ordering::Relaxed);
+        drop(s);
+
+        let complete = loop {
+            if let Some(loaded) = cache.ensure(&set, &key, Some(&brush), &jobs) {
+                if !loaded.incomplete {
+                    break loaded;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert_eq!(
+            complete
+                .set
+                .points
+                .iter()
+                .map(|p| p.local)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(complete.set.row(0), partial.set.row(0));
+        assert_eq!(cache.lru.len(), 1);
+        let s = crate::jobs::read(&jobs.session);
+        s.provider.unavailable.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            fitted_basis(&s, &pc_key, &basis, (1, 1), &cancel),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn large_brush_geometry_is_a_cancellable_job_independent_of_base_cells() {
+        let set = Arc::new(blobs(SYNC_BRUSH_LIMIT as u32 + 1));
+        let mut state = FeatureViewState {
+            base_cells: Some((
+                (set.generation, 0, 0),
+                1,
+                Arc::new((Vec::new(), Arc::new(vec![0]))),
+            )),
+            ..Default::default()
+        };
+        let base = state.base_cells.as_ref().unwrap().2.clone();
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            0,
+            [(ClusterId(1), (0..SYNC_BRUSH_LIMIT as u32 + 1).collect())],
+        )
+        .unwrap();
+        let selection = [ClusterId(0), ClusterId(1)];
+        let paint = Paint {
+            dark: true,
+            colour: ColourBy::Cluster,
+            depths: None,
+            selection: &selection,
+            time: None,
+            same_shank_clusters: false,
+        };
+        let alts = AltsView {
+            alts: None,
+            generation: 0,
+            text: String::new(),
+        };
+        let ctx = egui::Context::default();
+        ensure_brush_cells(&mut state, &set, &paint, Some(&brush), None, &alts, &ctx);
+        assert!(state.brush_cells.is_none());
+        ensure_brush_cells(&mut state, &set, &paint, None, None, &alts, &ctx);
+        assert!(!state.brush_cell_jobs.pending());
+        ensure_brush_cells(&mut state, &set, &paint, Some(&brush), None, &alts, &ctx);
+        state.brush_cell_jobs.settle_test_job();
+        ensure_brush_cells(&mut state, &set, &paint, Some(&brush), None, &alts, &ctx);
+        let ink = &state.brush_cells.as_ref().unwrap().2[0];
+        assert_eq!(ink.by_x.len(), brush.len());
+        assert_eq!(ink.candidates([0.8, 1.0]).count(), brush.len());
+        assert_eq!(ink.candidates([0.0, 0.5]).count(), 0);
+        assert!(Arc::ptr_eq(&base, &state.base_cells.as_ref().unwrap().2));
+    }
+
     #[test]
     fn stored_pcs_project_every_pool_spike_even_with_the_sample_request() {
         let n = N_COMPUTED * 2 + 3;
@@ -6266,14 +7373,12 @@ mod tests {
             &basis,
             &ScalarCache::default(),
             &AtomicBool::new(false),
-        );
+        )
+        .unwrap();
         assert!(set.full && set.computed);
         assert_eq!(set.points.len(), n);
         assert_eq!(set.points.last().unwrap().local as usize, n - 1);
-        assert_eq!(
-            basis.lock().unwrap().as_ref().unwrap().0,
-            (TracePreproc::Off, 7, 24)
-        );
+        assert_eq!(basis.lock().unwrap().as_ref().unwrap().window, (7, 24));
         let zero = set.channels.iter().position(|&ch| ch == 1).unwrap() as u8;
         for i in 0..n {
             assert_eq!(set.value(i, pc(zero, 0)), 0.0);
@@ -6303,7 +7408,7 @@ mod tests {
         for choice in FeatureBasis::ALL {
             let reads = session.provider.read_count();
             key.basis = choice;
-            let set = compute(&session, &key, &basis, &scalar_cache, &cancel);
+            let set = compute(&session, &key, &basis, &scalar_cache, &cancel).unwrap();
             assert!(set.full && set.computed);
             assert_eq!(set.points.len(), 3);
             assert_eq!(set.channels, [0, 1]);
@@ -6364,13 +7469,13 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while st
                 .memo
-                .ensure(old_key.clone(), &session, || {}, |_, _| Arc::new(blobs(30)))
+                .ensure(old_key.clone(), &jobs, |_, _| Ok(Arc::new(blobs(30))))
                 .is_none()
             {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            assert!(st.memo.last().is_some());
+            assert!(st.memo.memo.last().is_some());
             let key = FeatureKey {
                 selection: selection.clone(),
                 ..old_key
@@ -6378,21 +7483,16 @@ mod tests {
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let (finished_tx, finished_rx) = mpsc::channel();
-            st.memo.ensure(
-                key,
-                &session,
-                || {},
-                move |_, cancel| {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    finished_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
-                    Arc::new(one_point_set(true, false))
-                },
-            );
+            st.memo.ensure(key, &jobs, move |_, cancel| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                finished_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
+                Ok(Arc::new(one_point_set(true, false)))
+            });
             started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             st.link.spikes = vec![(ClusterId(0), Arc::from([0, 1]))];
             st.link.set = vec![0, 1];
-            st.shown = Arc::new(vec![0, 500]);
+            st.base_cells = Some(((0, 0, 0), 1, Arc::new((Vec::new(), Arc::new(vec![0, 500])))));
             brushes.spikes =
                 SpikeBrush::new(BrushSource::FeatureLasso, 0, [(ClusterId(0), vec![0])]);
             let mut params = FeatureParams::default();
@@ -6415,7 +7515,7 @@ mod tests {
                 )
                 .is_none());
             });
-            assert!(st.shown.is_empty() && st.cells.is_none());
+            assert!(st.base_cells.is_none());
             assert!(st.link.spikes.is_empty() && st.link.set.is_empty());
             assert!(brushes.spikes.is_none());
             // A cancelled worker is not allowed to publish after a later edit.
@@ -6462,14 +7562,14 @@ mod tests {
                 sample: 10,
             });
             st.seek = Some(10);
-            st.shown = Arc::new(vec![0, 1]);
+            st.base_cells = Some(((0, 0, 0), 1, Arc::new((Vec::new(), Arc::new(vec![0, 1])))));
             let mut brushes = Brushes {
                 spikes: SpikeBrush::new(BrushSource::FeatureLasso, 0, [(ClusterId(7), vec![0, 1])]),
                 ..Default::default()
             };
             st.sync_membership(&selection, version, &mut brushes);
             assert!(!st.lasso_active() && !st.want_full);
-            assert!(st.preview.is_none() && st.hits.is_none() && st.shown.is_empty());
+            assert!(st.preview.is_none() && st.hits.is_none() && st.base_cells.is_none());
             assert!(st.link.spikes.is_empty() && st.link.set.is_empty());
             assert!(st.hover_out.is_none() && st.seek.is_none());
             assert!(brushes.spikes.is_none());
@@ -6541,7 +7641,7 @@ mod tests {
             });
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while st.memo.last().is_none() {
+        while st.memo.memo.last().is_none() {
             frame(&mut st);
             assert!(
                 Instant::now() < deadline,
@@ -6549,8 +7649,8 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        let set = Arc::clone(st.memo.last().unwrap());
-        let key = st.memo.requested_key().unwrap().clone();
+        let set = Arc::clone(st.memo.memo.last().unwrap().0.as_ref().unwrap());
+        let key = st.memo.memo.requested_key().unwrap().clone();
         let reads = crate::jobs::read(&jobs.session).provider.read_count();
         assert!(reads > 0 && set.full && set.computed && !key.full);
         let close_lasso = |st: &mut FeatureViewState| {
@@ -6560,7 +7660,7 @@ mod tests {
         };
         let mut check_frame = |st: &mut FeatureViewState| {
             frame(st);
-            let requested = st.memo.requested_key().unwrap();
+            let requested = st.memo.memo.requested_key().unwrap();
             assert!(
                 !requested.full,
                 "stored snippets already project every spike"
@@ -6570,7 +7670,8 @@ mod tests {
                 "lasso must not pin or change the memo key"
             );
             assert!(!st.want_full && !st.memo.pending());
-            assert!(Arc::ptr_eq(st.memo.last().unwrap(), &set));
+            let current = st.memo.memo.last().unwrap().0.as_ref().unwrap();
+            assert!(Arc::ptr_eq(current, &set));
             assert_eq!(
                 crate::jobs::read(&jobs.session).provider.read_count(),
                 reads
@@ -7131,6 +8232,55 @@ mod tests {
         let brush = b.spikes.as_ref().expect("published from the full set");
         assert_eq!(brush.of(ClusterId(7)), &[3]);
         assert_eq!(brush.source, BrushSource::FeatureLasso);
+    }
+
+    #[test]
+    fn editing_a_feature_lasso_replaces_the_ccg_brush_even_if_hits_are_pending() {
+        let mut state = FeatureViewState::default();
+        let set = one_point_set(true, true);
+        let selection = [ClusterId(7)];
+        let mut brushes = Brushes::default();
+        state.limits.active = Lasso::new(0, vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        lasso_hits_cached(&mut state, &set, &selection);
+        sync_brush(&mut state, &set, &selection, 2, &mut brushes);
+        assert_eq!(
+            brushes.spikes.as_ref().unwrap().source,
+            BrushSource::FeatureLasso
+        );
+
+        brushes.spikes = SpikeBrush::new(BrushSource::CcgBin, 2, [(selection[0], vec![4])]);
+        // Merely rendering an old lasso must not get in the way of a CCG cut.
+        sync_brush(&mut state, &set, &selection, 2, &mut brushes);
+        assert_eq!(brushes.spikes.as_ref().unwrap().source, BrushSource::CcgBin);
+        state.limits.active.points[0] = [-1.0, -1.0];
+        state.lasso_edited();
+        sync_brush(&mut state, &set, &selection, 2, &mut brushes);
+        assert!(brushes.spikes.is_none());
+        lasso_hits_cached(&mut state, &set, &selection);
+        sync_brush(&mut state, &set, &selection, 2, &mut brushes);
+        let brush = brushes.spikes.as_ref().unwrap();
+        assert_eq!(brush.source, BrushSource::FeatureLasso);
+        assert_eq!(brush.of(selection[0]), &[3]);
+    }
+
+    #[test]
+    fn choosing_a_kmeans_part_supersedes_ccg_while_full_features_load() {
+        let mut state = FeatureViewState::default();
+        let set = one_point_set(true, false);
+        let cluster = ClusterId(7);
+        let mut brushes = Brushes {
+            spikes: SpikeBrush::new(BrushSource::CcgBin, 2, [(cluster, vec![4])]),
+            ..Brushes::default()
+        };
+        let fit = KmFit {
+            parts: vec![vec![0]],
+            lassos: vec![Lasso::default()],
+            hits: Vec::new(),
+        };
+        apply_part(&mut state, &set, &fit, cluster);
+        sync_brush(&mut state, &set, &[cluster], 2, &mut brushes);
+        assert!(brushes.spikes.is_none());
+        assert!(state.can_split());
     }
 
     /// Three channels; clusters 0 and 1 differ only on channels 20 (PC1) and
@@ -8364,6 +9514,304 @@ mod tests {
     }
 
     #[test]
+    fn brush_ink_keeps_base_cells_and_projects_only_missing_raw_spikes() {
+        use std::sync::{atomic::AtomicUsize, RwLock};
+        use std::time::{Duration, Instant};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut samples = vec![0i16; 60 * 4];
+        for (t, ch3, ch1) in [(10, 11, 7), (20, 19, 14), (30, 23, 17)] {
+            samples[t * 4 + 3] = ch3;
+            samples[t * 4 + 1] = ch1;
+        }
+        let provider = CountingTraceProvider {
+            sr: 1000.0,
+            n_channels: 4,
+            n_samples: 60,
+            data: samples,
+            spikes: vec![vec![10.into(), 20.into(), 30.into()]],
+            trace_calls: Arc::clone(&calls),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let journal = sorrel_data::Journal::open(&dir.path().join("journal")).unwrap();
+        let session = Session::new(provider, journal);
+        let key = FeatureKey {
+            basis: FeatureBasis::Energy4Ch,
+            selection: vec![ClusterId(0)],
+            channels: Some(vec![1, 3]),
+            keep_order: true,
+            version: session.version(),
+            cfg: TracePreproc::Off,
+            shanks: Vec::new(),
+            full: false,
+            reorder: false,
+            same_shank_clusters: false,
+            channel_shanks: Vec::new(),
+        };
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(session)),
+            egui: egui::Context::default(),
+        };
+        let set = Arc::new(FeatureSet::new_with_basis(
+            key.basis,
+            vec![3, 1],
+            true,
+            false,
+            vec![FeaturePoint {
+                slot: 0,
+                local: 0,
+                t: 0.010,
+            }],
+            vec![11.0, 7.0],
+            (0.0, 0.060),
+        ));
+        let paint = Paint {
+            dark: true,
+            colour: ColourBy::Cluster,
+            depths: None,
+            selection: &key.selection,
+            time: None,
+            same_shank_clusters: false,
+        };
+        let (x, y) = set.cell_dims(0);
+        let alts = AltsView {
+            alts: Some(Arc::new(vec![Alt {
+                x,
+                y,
+                score: 1.0,
+                verts: Default::default(),
+            }])),
+            generation: 1,
+            text: String::new(),
+        };
+        let mut state = FeatureViewState::default();
+        ensure_base_cells(&mut state, &set, &paint, &jobs);
+        let base_vertices = Arc::clone(&state.base_cells.as_ref().unwrap().2 .0[0][1]);
+        let base_generation = state.cells_gen;
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            key.version,
+            [(ClusterId(0), vec![0, 1])],
+        )
+        .unwrap();
+        ensure_brush_cells(
+            &mut state,
+            &set,
+            &paint,
+            Some(&brush),
+            None,
+            &alts,
+            &jobs.egui,
+        );
+        let initial_ink = state.brush_cells.as_ref().unwrap();
+        assert_eq!(initial_ink.2[0].vertices.len(), 1);
+        assert_eq!(initial_ink.2.len(), GRID.len() * GRID[0].len());
+        let initial_generation = initial_ink.1;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let overlay = loop {
+            if let Some(result) = state
+                .brushed_overlay
+                .ensure(&set, &key, Some(&brush), &jobs)
+            {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "read only the missing brushed spike"
+        );
+        assert_eq!(overlay.set.points.len(), 1);
+        assert_eq!(
+            (overlay.set.points[0].slot, overlay.set.points[0].local),
+            (0, 1)
+        );
+        assert_eq!(overlay.set.points[0].t, 0.020);
+        assert_eq!(
+            overlay.set.row(0),
+            [
+                (361.0f64 / 3.0).sqrt() as f32,
+                (196.0f64 / 3.0).sqrt() as f32
+            ],
+            "use displayed channel order"
+        );
+        ensure_brush_cells(
+            &mut state,
+            &set,
+            &paint,
+            Some(&brush),
+            Some(&overlay),
+            &alts,
+            &jobs.egui,
+        );
+        let ink = state.brush_cells.as_ref().unwrap();
+        assert!(ink.1 > initial_generation);
+        assert_eq!(ink.2[0].vertices.len(), 2);
+        assert_eq!(set.points.len(), 1);
+        let s = crate::jobs::read(&jobs.session);
+        let to_screen = |[x, y]: [f32; 2]| egui::pos2(x * 1000.0, y);
+        for (i, (local, sample)) in [(0, 10), (1, 20)].into_iter().enumerate() {
+            let points = brush_pick_candidates(ink.2.first(), [0.0, 1.0], to_screen);
+            let at = to_screen(ink.2[0].vertices[i].pos);
+            let picked = nearest_spike(points, at, HOVER_PX)
+                .and_then(|p| hover_spike(&s, &key.selection, p));
+            assert_eq!(
+                picked,
+                Some(HoverSpike {
+                    cluster: ClusterId(0),
+                    local,
+                    sample
+                })
+            );
+        }
+        drop(s);
+        let mut time = TimeBrush::new(0.0, 0.015).unwrap();
+        state.alts_open = true;
+        let update = |state: &mut FeatureViewState, time| {
+            let timed = Paint {
+                time: Some(time),
+                ..paint
+            };
+            ensure_brush_cells(
+                state,
+                &set,
+                &timed,
+                Some(&brush),
+                Some(&overlay),
+                &alts,
+                &jobs.egui,
+            );
+        };
+        update(&mut state, time);
+        let faded = &state.brush_cells.as_ref().unwrap().2;
+        let alt_cell = GRID.len() * GRID[0].len();
+        assert_eq!(faded.len(), alt_cell + 1);
+        assert_eq!(faded[alt_cell].vertices[0].color.to_le_bytes()[3], 240);
+        assert_eq!(faded[alt_cell].vertices[1].color.to_le_bytes()[3], 48);
+        time.only = true;
+        update(&mut state, time);
+        let only = &state.brush_cells.as_ref().unwrap().2;
+        assert_eq!(only[alt_cell].vertices.len(), 1);
+        assert_eq!(only[0].vertices.len(), 1);
+        assert!(only[alt_cell]
+            .candidates([0.0, 1.0])
+            .all(|(p, _)| p.local == 0));
+        assert!(Arc::ptr_eq(
+            &overlay,
+            &state
+                .brushed_overlay
+                .ensure(&set, &key, Some(&brush), &jobs)
+                .unwrap()
+        ));
+
+        let other =
+            SpikeBrush::new(BrushSource::CcgBin, key.version, [(ClusterId(0), vec![2])]).unwrap();
+        assert!(state
+            .brushed_overlay
+            .ensure(&set, &key, Some(&other), &jobs)
+            .is_none());
+        state.cancel();
+        assert!(!state.brushed_overlay.memo.pending());
+        ensure_brush_cells(
+            &mut state,
+            &set,
+            &paint,
+            Some(&other),
+            None,
+            &alts,
+            &jobs.egui,
+        );
+        assert!(state.brush_cells.as_ref().unwrap().2[0].vertices.is_empty());
+        ensure_base_cells(&mut state, &set, &paint, &jobs);
+        assert_eq!(state.cells_gen, base_generation);
+        assert!(Arc::ptr_eq(
+            &state.base_cells.as_ref().unwrap().2 .0[0][1],
+            &base_vertices
+        ));
+
+        let pc_key = FeatureKey {
+            basis: FeatureBasis::Pc0_4Ch,
+            ..key
+        };
+        let mut pc_set = FeatureSet::new_with_basis(
+            pc_key.basis,
+            vec![3, 1],
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            set.time_range,
+        );
+        pc_set.fitted_pcs = Some(Arc::new([vec![0., 1., 0.], vec![0., -2., 0.]]));
+        let result = project_brush_overlay(
+            &crate::jobs::read(&jobs.session),
+            &pc_set,
+            &pc_key,
+            &other,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.set.row(0), [23.0, 17.0]);
+    }
+
+    #[test]
+    fn refresh_link_clears_previous_local_spikes_for_ccg_even_during_a_frozen_draft() {
+        use crate::waveform_view::test_trace::trace_session;
+        use std::sync::RwLock;
+        let dir = tempfile::tempdir().unwrap();
+        let s = trace_session(&dir.path().join("journal"));
+        let version = s.version();
+        let selection = [ClusterId(0)];
+        let jobs = JobCtx {
+            session: Arc::new(RwLock::new(s)),
+            egui: egui::Context::default(),
+        };
+        let set = Arc::new(FeatureSet::new_with_basis(
+            FeatureBasis::Energy4Ch,
+            vec![0, 1],
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            (0., 1.),
+        ));
+        let mut state = FeatureViewState::default();
+        let mut brushes = Brushes {
+            spikes: SpikeBrush::new(
+                BrushSource::FeatureLasso,
+                version,
+                [(selection[0], vec![1])],
+            ),
+            ..Default::default()
+        };
+        let refresh = |state: &mut FeatureViewState, brushes: &Brushes| {
+            refresh_link(
+                state,
+                &set,
+                &selection,
+                &jobs,
+                TracePreproc::Off,
+                &[],
+                false,
+                brushes,
+                version,
+            );
+        };
+        refresh(&mut state, &brushes);
+        assert_eq!(state.link.spikes[0].1.as_ref(), [1]);
+        state.live_tracking = false;
+        state.limits.active = Lasso::new(0, vec![[0., 0.], [1., 1.]]);
+        state.limits.active.set_test_drafting(true);
+        brushes.spikes = SpikeBrush::new(BrushSource::CcgBin, version, [(selection[0], vec![2])]);
+        refresh(&mut state, &brushes);
+        assert!(state.link.spikes.is_empty());
+        assert_eq!(state.link.set, [0, 1]);
+    }
+
+    #[test]
     fn single_pass_scalar_extraction_computes_exact_values_and_reuses_cache_across_scalar_bases() {
         use std::sync::atomic::AtomicUsize;
 
@@ -8441,7 +9889,8 @@ mod tests {
             &basis_cache,
             &scalar_cache,
             &cancel,
-        );
+        )
+        .unwrap();
         let calls_after_energy = trace_calls.load(Ordering::SeqCst);
         assert_eq!(calls_after_energy, 2, "one trace read per spike");
         assert_eq!(energy_set.points.len(), 2);
@@ -8453,14 +9902,16 @@ mod tests {
             &basis_cache,
             &scalar_cache,
             &cancel,
-        );
+        )
+        .unwrap();
         let valley_set = compute(
             &session,
             &make_key(FeatureBasis::Valley4Ch),
             &basis_cache,
             &scalar_cache,
             &cancel,
-        );
+        )
+        .unwrap();
         assert_eq!(
             trace_calls.load(Ordering::SeqCst),
             calls_after_energy,
@@ -8499,7 +9950,8 @@ mod tests {
             &basis_cache,
             &scalar_cache,
             &cancel,
-        );
+        )
+        .unwrap();
         assert_eq!(pc_set.points.len(), 2);
         assert_eq!(pc_set.channels, [0, 1, 2, 3]);
         assert_eq!(trace_calls.load(Ordering::SeqCst), calls_after_energy);
@@ -8806,7 +10258,6 @@ mod tests {
             colour: ColourBy::Cluster,
             depths: None,
             selection: &selection,
-            brush: None,
             time: None,
             same_shank_clusters: true,
         };

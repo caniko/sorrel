@@ -15,8 +15,9 @@
 //! those ranking loops.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 /// Read-lock helper that survives a poisoned lock (a panicking worker
 /// must not take the UI down with it).
@@ -47,6 +48,38 @@ pub struct Job<K, T> {
     key: K,
     rx: Receiver<T>,
     cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+pub(crate) enum JobPoll<T> {
+    Pending,
+    Ready(T),
+    Disconnected,
+}
+
+fn run_worker<T>(
+    tx: Sender<T>,
+    cancel: &AtomicBool,
+    done: &AtomicBool,
+    repaint: impl FnOnce(),
+    work: impl FnOnce() -> Option<T>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(out) = work().filter(|_| !cancel.load(Ordering::Relaxed)) {
+            let _ = tx.send(out);
+        }
+    }));
+    // Publish the result or disconnection before waking the UI. The owning
+    // pane may be hidden, so clearing "working…" must not depend on polling.
+    drop(tx);
+    done.store(true, Ordering::Release);
+    repaint();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 impl<K, T> Job<K, T> {
@@ -58,25 +91,24 @@ impl<K, T> Job<K, T> {
         F: FnOnce(&AtomicBool) -> T + Send + 'static,
     {
         let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let flag = Arc::clone(&cancel);
+        let finished = Arc::clone(&done);
         std::thread::Builder::new()
             .name("sorrel-preview".into())
-            .spawn(move || {
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                let out = f(&flag);
-                if !flag.load(Ordering::Relaxed) && tx.send(out).is_ok() {
-                    repaint();
-                }
-            })
+            .spawn(move || run_worker(tx, &flag, &finished, repaint, || Some(f(&flag))))
             .expect("spawn sorrel preview thread");
-        Self { key, rx, cancel }
+        Self {
+            key,
+            rx,
+            cancel,
+            done,
+        }
     }
 
     /// Spawn `f` on a worker thread holding a read lock on `session`.
-    /// `repaint` is called when the result is ready so an idle UI wakes up.
+    /// `repaint` is called when the worker finishes so an idle UI wakes up.
     pub fn spawn<S, F>(
         key: K,
         session: Arc<RwLock<S>>,
@@ -89,23 +121,26 @@ impl<K, T> Job<K, T> {
         F: FnOnce(&S, &AtomicBool) -> T + Send + 'static,
     {
         let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let flag = Arc::clone(&cancel);
+        let finished = Arc::clone(&done);
         std::thread::Builder::new()
             .name("sorrel-job".into())
             .spawn(move || {
-                let guard = read(&session);
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                let out = f(&guard, &flag);
-                drop(guard);
-                if !flag.load(Ordering::Relaxed) && tx.send(out).is_ok() {
-                    repaint();
-                }
+                run_worker(tx, &flag, &finished, repaint, || {
+                    let guard = read(&session);
+                    // Acquiring the lock can outlast cancellation.
+                    (!flag.load(Ordering::Relaxed)).then(|| f(&guard, &flag))
+                })
             })
             .expect("spawn sorrel job thread");
-        Self { key, rx, cancel }
+        Self {
+            key,
+            rx,
+            cancel,
+            done,
+        }
     }
 
     pub fn key(&self) -> &K {
@@ -116,9 +151,24 @@ impl<K, T> Job<K, T> {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub fn is_running(&self) -> bool {
+        !self.done.load(Ordering::Acquire)
+    }
+
     /// The result, once the worker delivered it.
     pub fn try_take(&self) -> Option<T> {
-        self.rx.try_recv().ok()
+        match self.poll_result() {
+            JobPoll::Ready(value) => Some(value),
+            JobPoll::Pending | JobPoll::Disconnected => None,
+        }
+    }
+
+    pub(crate) fn poll_result(&self) -> JobPoll<T> {
+        match self.rx.try_recv() {
+            Ok(value) => JobPoll::Ready(value),
+            Err(TryRecvError::Empty) => JobPoll::Pending,
+            Err(TryRecvError::Disconnected) => JobPoll::Disconnected,
+        }
     }
 }
 
@@ -135,7 +185,8 @@ pub struct Memo<K, T> {
     /// restores an earlier key and must not recompute it from scratch.
     previous: Option<(K, T)>,
     history: bool,
-    job: Option<Job<K, T>>,
+    job: Option<Job<K, Option<T>>>,
+    failed_key: Option<K>,
 }
 
 impl<K, T> Default for Memo<K, T> {
@@ -145,6 +196,7 @@ impl<K, T> Default for Memo<K, T> {
             previous: None,
             history: false,
             job: None,
+            failed_key: None,
         }
     }
 }
@@ -160,17 +212,30 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
     }
 
     /// Take a finished job's value; with history, keep the value it replaces.
-    fn settle_job(&mut self) {
-        let Some(job) = &self.job else { return };
-        let Some(value) = job.try_take() else { return };
+    fn settle_job(&mut self, cacheable: impl FnOnce(&T) -> bool) -> Option<(K, T)> {
+        let job = self.job.as_ref()?;
+        let value = match job.poll_result() {
+            JobPoll::Pending => return None,
+            JobPoll::Ready(value) => value,
+            JobPoll::Disconnected => {
+                self.failed_key = Some(job.key().clone());
+                self.job = None;
+                return None;
+            }
+        };
         let key = job.key().clone();
+        self.job = None;
+        let value = value?;
+        if !cacheable(&value) {
+            return Some((key, value));
+        }
         if let Some(old) = self.value.take() {
             if self.history && old.0 != key {
                 self.previous = Some(old);
             }
         }
         self.value = Some((key, value));
-        self.job = None;
+        None
     }
 
     /// Make a kept superseded value current again (Undo), cancelling any job
@@ -196,7 +261,25 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
         T: Send + 'static,
         F: FnOnce(&AtomicBool) -> T + Send + 'static,
     {
-        self.settle_job();
+        self.ensure_owned_optional(key, repaint, move |cancel| Some(f(cancel)))
+    }
+
+    /// `None` means superseded: never admit it to current or Undo history.
+    pub fn ensure_owned_optional<F>(
+        &mut self,
+        key: K,
+        repaint: impl Fn() + Send + 'static,
+        f: F,
+    ) -> Option<&T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&AtomicBool) -> Option<T> + Send + 'static,
+    {
+        self.settle_job(|_| true);
+        if self.failed_key.as_ref() == Some(&key) {
+            return None;
+        }
+        self.failed_key = None;
         if self.value.as_ref().is_some_and(|(k, _)| *k == key) {
             self.job = None;
             return self.value.as_ref().map(|(_, value)| value);
@@ -215,8 +298,8 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
     }
 
     /// Make sure a value for `key` exists or is being computed. Returns
-    /// the value when it is current; `None` means a job is running (show
-    /// a spinner). A finished job for another key is kept as the value so
+    /// the value when it is current; use [`Self::pending`] to tell whether
+    /// a job is still running. A finished job for another key is kept so
     /// flipping back to it is instant, but a new job is started.
     pub fn ensure<S, F>(
         &mut self,
@@ -230,14 +313,55 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
         T: Send + 'static,
         F: FnOnce(&S, &AtomicBool) -> T + Send + 'static,
     {
-        self.settle_job();
+        self.ensure_optional(key, session, repaint, move |s, cancel| Some(f(s, cancel)))
+    }
+
+    pub fn ensure_optional<S, F>(
+        &mut self,
+        key: K,
+        session: &Arc<RwLock<S>>,
+        repaint: impl Fn() + Send + 'static,
+        f: F,
+    ) -> Option<&T>
+    where
+        S: Send + Sync + 'static,
+        T: Send + 'static,
+        F: FnOnce(&S, &AtomicBool) -> Option<T> + Send + 'static,
+    {
+        self.ensure_classified(key, session, repaint, f, |_| true)
+            .and_then(Result::ok)
+    }
+
+    /// Return a transient result once, without putting it in current or
+    /// Undo history. Callers can display it and bound any retries separately.
+    pub fn ensure_classified<S, F>(
+        &mut self,
+        key: K,
+        session: &Arc<RwLock<S>>,
+        repaint: impl Fn() + Send + 'static,
+        f: F,
+        cacheable: impl FnOnce(&T) -> bool,
+    ) -> Option<Result<&T, T>>
+    where
+        S: Send + Sync + 'static,
+        T: Send + 'static,
+        F: FnOnce(&S, &AtomicBool) -> Option<T> + Send + 'static,
+    {
+        let transient = self.settle_job(cacheable);
+        if self.failed_key.as_ref() == Some(&key) {
+            return None;
+        }
+        self.failed_key = None;
+        if let Some((_, value)) = transient.filter(|(k, _)| *k == key) {
+            return Some(Err(value));
+        }
         if self.value.as_ref().is_some_and(|(k, _)| *k == key) {
             // Current: drop any job still chasing an older key.
             self.job = None;
-            return self.value.as_ref().map(|(_, v)| v);
+            return self.value.as_ref().map(|(_, v)| Ok(v));
         }
         if self.recall_previous(&key) {
-            return self.value.as_ref().map(|(_, v)| v);
+            return self.value.as_ref().map(|(_, v)| Ok(v));
         }
         if !matches!(&self.job, Some(j) if *j.key() == key) {
             self.job = Some(Job::spawn(key, Arc::clone(session), repaint, f));
@@ -257,7 +381,7 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
     }
 
     pub fn pending(&self) -> bool {
-        self.job.is_some()
+        self.job.as_ref().is_some_and(Job::is_running)
     }
 
     #[cfg(test)]
@@ -274,11 +398,100 @@ impl<K: PartialEq + Clone, T> Memo<K, T> {
         self.job = None;
         self.value = None;
         self.previous = None;
+        self.failed_key = None;
     }
 
     /// Cancel the running job but keep the value.
     pub fn cancel(&mut self) {
         self.job = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_test_job(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.job.is_some() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            self.settle_job(|_| true);
+            std::thread::yield_now();
+        }
+    }
+}
+
+const TRACE_RETRIES: usize = 5;
+const TRACE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Keep partial trace results separate from the permanent cache. Recent
+/// failed keys remember their retry budget even when hover changes keys.
+pub(crate) struct TraceRetries<K, T>(Vec<(K, Instant, usize, T)>);
+
+impl<K, T> Default for TraceRetries<K, T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: PartialEq, T> TraceRetries<K, T> {
+    pub fn partial(&self, key: &K) -> Option<&T> {
+        self.0.iter().find(|(k, ..)| k == key).map(|e| &e.3)
+    }
+
+    pub fn ready(&self, key: &K, now: Instant, ctx: Option<&egui::Context>) -> bool {
+        let Some((_, next, failures, _)) = self.0.iter().find(|(k, ..)| k == key) else {
+            return true;
+        };
+        if *failures > TRACE_RETRIES {
+            return false;
+        }
+        if let Some(delay) = next.checked_duration_since(now).filter(|d| !d.is_zero()) {
+            if let Some(ctx) = ctx {
+                ctx.request_repaint_after(delay);
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn exhausted(&self, key: &K) -> bool {
+        self.0
+            .iter()
+            .any(|(k, _, failures, _)| k == key && *failures > TRACE_RETRIES)
+    }
+
+    pub fn missed(
+        &mut self,
+        key: K,
+        now: Instant,
+        fetching: bool,
+        partial: T,
+        score: impl Fn(&T) -> usize,
+    ) {
+        let (failures, partial) = if let Some(i) = self.0.iter().position(|(k, ..)| *k == key) {
+            let (_, _, failures, old) = self.0.remove(i);
+            (
+                failures,
+                if score(&old) >= score(&partial) {
+                    old
+                } else {
+                    partial
+                },
+            )
+        } else {
+            if self.0.len() == 16 {
+                self.0.remove(0);
+            }
+            (0, partial)
+        };
+        let failures = failures + usize::from(!fetching);
+        let delay = if fetching {
+            TRACE_RETRY_DELAY
+        } else {
+            TRACE_RETRY_DELAY * (1 << (failures - 1).min(5))
+        };
+        self.0.push((key, now + delay, failures, partial));
+    }
+
+    pub fn clear(&mut self, key: &K) {
+        self.0.retain(|(k, ..)| k != key);
     }
 }
 
@@ -296,12 +509,177 @@ mod tests {
     }
 
     #[test]
+    fn trace_retries_back_off_and_stop_per_key_without_losing_partial() {
+        let mut retry = TraceRetries::default();
+        let now = Instant::now();
+        assert!(retry.ready(&1, now, None));
+        for n in 0..=TRACE_RETRIES {
+            let now = now + Duration::from_secs(10 * n as u64);
+            assert!(retry.ready(&1, now, None));
+            retry.missed(1, now, false, 11 - n, |&size| size);
+            assert!(!retry.ready(&1, now, None));
+            assert!(retry.ready(&2, now, None));
+        }
+        assert!(retry.exhausted(&1));
+        assert!(!retry.ready(&1, now + Duration::from_secs(1000), None));
+        assert_eq!(retry.partial(&1), Some(&11));
+        retry.clear(&1);
+        assert!(retry.ready(&1, now, None));
+    }
+
+    #[test]
+    fn in_flight_trace_fetches_do_not_spend_the_terminal_retry_budget() {
+        let mut retry = TraceRetries::default();
+        let mut now = Instant::now();
+        for _ in 0..(TRACE_RETRIES * 3) {
+            assert!(retry.ready(&1, now, None));
+            retry.missed(1, now, true, 10, |&size| size);
+            assert!(!retry.ready(&1, now, None));
+            assert!(!retry.exhausted(&1));
+            now += TRACE_RETRY_DELAY;
+        }
+        // The fetch can finish and the next attempt is still allowed.
+        assert!(retry.ready(&1, now, None));
+        assert_eq!(retry.partial(&1), Some(&10));
+        // Only subsequent misses without an active fetch count.
+        for _ in 0..=TRACE_RETRIES {
+            assert!(retry.ready(&1, now, None));
+            retry.missed(1, now, false, 0, |&size| size);
+            now += Duration::from_secs(10);
+        }
+        assert!(retry.exhausted(&1));
+    }
+
+    #[test]
+    fn finished_hidden_memo_is_not_pending_and_can_still_settle() {
+        let mut memo = Memo::new();
+        let (repaint_tx, repaint_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        assert!(memo
+            .ensure_owned(
+                1,
+                move || repaint_tx.send(()).unwrap(),
+                move |_| {
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    42
+                },
+            )
+            .is_none());
+        assert!(memo.pending());
+        release_tx.send(()).unwrap();
+        repaint_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!memo.pending());
+        assert!(memo.job.is_some() && memo.last().is_none());
+        memo.settle_test_job();
+        assert_eq!(memo.last(), Some(&42));
+    }
+
+    #[test]
+    fn a_worker_without_a_result_clears_pending_and_repaints() {
+        let (tx, rx) = channel::<Option<u32>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut memo = Memo {
+            job: Some(Job {
+                key: 1,
+                rx,
+                cancel: Arc::clone(&cancel),
+                done: Arc::clone(&done),
+            }),
+            ..Memo::default()
+        };
+        assert!(memo.pending());
+        let mut repainted = false;
+        run_worker(
+            tx,
+            &cancel,
+            &done,
+            || {
+                repainted = true;
+                assert!(!memo.pending());
+                assert!(memo.job.is_some());
+            },
+            || None,
+        );
+        assert!(repainted);
+        memo.settle_test_job();
+        assert!(memo.last().is_none());
+    }
+
+    #[test]
+    fn a_worker_cancelled_before_start_reports_completion() {
+        let (tx, rx) = channel::<()>();
+        let cancel = AtomicBool::new(true);
+        let done = AtomicBool::new(false);
+        run_worker(
+            tx,
+            &cancel,
+            &done,
+            || {
+                assert!(done.load(Ordering::Acquire));
+                assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            },
+            || panic!("cancelled work must not start"),
+        );
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panicking_worker_wakes_the_ui_and_memo_clears_the_disconnected_job() {
+        let mut memo: Memo<u32, u32> = Memo::new();
+        let (repaint_tx, repaint_rx) = channel();
+        let (start_tx, start_rx) = channel();
+        memo.ensure_owned(
+            1,
+            move || repaint_tx.send(()).unwrap(),
+            move |_| {
+                start_rx.recv().unwrap();
+                panic!("test worker panic");
+            },
+        );
+        memo.settle_job(|_| true);
+        assert!(memo.pending(), "an empty channel is not a disconnection");
+        start_tx.send(()).unwrap();
+        repaint_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!memo.pending());
+        assert!(memo.job.is_some());
+        memo.settle_job(|_| true);
+        assert!(memo.job.is_none());
+        assert!(memo.last().is_none());
+
+        for _ in 0..3 {
+            assert_eq!(memo.ensure_owned(1, || {}, |_| 0), None);
+            assert!(memo.job.is_none());
+        }
+        memo.ensure_owned(2, || {}, |_| 21);
+        memo.settle_test_job();
+        assert_eq!(memo.last(), Some(&21));
+        memo.ensure_owned(1, || {}, |_| 42);
+        memo.settle_test_job();
+        assert_eq!(memo.last(), Some(&42));
+    }
+
+    #[test]
+    fn classified_memo_retries_a_failed_key_only_after_invalidation() {
+        let session = Arc::new(RwLock::new(()));
+        let mut memo: Memo<u32, u32> = Memo::new();
+        memo.ensure(1, &session, || {}, |_, _| panic!("test worker panic"));
+        memo.settle_test_job();
+        assert_eq!(memo.ensure(1, &session, || {}, |_, _| 0), None);
+        assert!(memo.job.is_none());
+
+        memo.invalidate();
+        memo.ensure(1, &session, || {}, |_, _| 42);
+        memo.settle_test_job();
+        assert_eq!(memo.last(), Some(&42));
+    }
+
+    #[test]
     fn memo_delivers_result_and_discards_stale_key() {
         let session = Arc::new(RwLock::new(10u32));
         let mut memo: Memo<u32, u32> = Memo::new();
         // First ask: spawns, nothing yet.
         assert!(memo.ensure(1, &session, || {}, |s, _| *s * 2).is_none());
-        assert!(memo.pending());
         wait_until(|| memo.ensure(1, &session, || {}, |s, _| *s * 2).is_some());
         assert_eq!(memo.last(), Some(&20));
         // Different key: the old value is not reported as current.
