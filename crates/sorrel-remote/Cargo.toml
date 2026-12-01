@@ -47,7 +47,7 @@ tokio = { version = "1", features = [
 futures = "0.3"
 argon2 = "0.5"
 serde_bytes = "0.11"
-getrandom = "0.3"
+getrandom = { version = "0.3", features = ["std"] }
 
 [dev-dependencies]
 tempfile.workspace = true
