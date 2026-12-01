@@ -3460,6 +3460,87 @@ mod tests {
     }
 
     #[test]
+    fn share_rejects_conflicting_or_invalid_transport_options() {
+        use clap::error::ErrorKind;
+        let addr = "/ip4/127.0.0.1/tcp/7373";
+        assert_eq!(
+            parse(&["share", "DIR", "--relay", addr, "--port", "7373"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            parse(&["share", "DIR", "--port", "65536"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse(&["share", "DIR", "--relay", "not-a-multiaddr"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert!(matches!(
+            parse(&["share", "DIR"]).unwrap().cmd,
+            Some(Cmd::Share {
+                port: 7373,
+                relay: None,
+                ..
+            })
+        ));
+        assert!(parse(&["share", "DIR", "--relay", addr]).is_ok());
+    }
+
+    #[test]
+    fn join_rejects_conflicting_transports_and_missing_code() {
+        use clap::error::ErrorKind;
+        let code = "absorb abstract absurd abuse access accident";
+        let addr = "/ip4/127.0.0.1/tcp/7373";
+        assert_eq!(
+            parse(&["join", code, "--direct", addr, "--relay", addr])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            parse(&["join", code, "--direct", "not-a-multiaddr"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            parse(&["join"]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse(&["join", code, "--direct", addr, "--into", "DIR"]).is_ok());
+    }
+
+    #[test]
+    fn share_rejects_unsupported_backends_before_opening_a_dataset() {
+        let Some(Cmd::Share { open, port, relay }) =
+            parse(&["share", "missing.ntt", "--backend", "neuralynx"])
+                .unwrap()
+                .cmd
+        else {
+            panic!("expected share");
+        };
+        assert_eq!(
+            run_share(&open, port, relay).unwrap_err().to_string(),
+            "remote share supports kilosort/phy datasets"
+        );
+    }
+
+    #[test]
+    fn join_rejects_a_malformed_pairing_code_before_creating_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = dir.path().join("destination");
+        let err = run_join("too short", None, None, Some(into.clone())).unwrap_err();
+        assert_eq!(err.to_string(), "pairing code must be 6 words, got 2");
+        assert!(!into.exists());
+    }
+
+    #[test]
     fn auto_llm_backend_parses() {
         let llm = |args: &[&str]| match parse(args).unwrap().cmd {
             Some(Cmd::Auto {
