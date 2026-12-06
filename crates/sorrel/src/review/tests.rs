@@ -329,6 +329,10 @@ fn cli_snapshot_replays_phy_without_writing() -> anyhow::Result<()> {
                 if entry.file_type()?.is_dir() {
                     dirs.push(path.clone());
                     files.insert(path, None);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("lock") {
+                    // Windows mandatory file locks reject reading `sorrel.journal.lock`
+                    // while `writer` holds it open; still track its presence.
+                    files.insert(path, None);
                 } else {
                     files.insert(path.clone(), Some(fs::read(path)?));
                 }
