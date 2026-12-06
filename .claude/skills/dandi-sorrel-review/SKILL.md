@@ -238,16 +238,70 @@ unmapped quality labels or cell classes.
 The audit requires a version-matched inventory snapshot with `embargo_status:
 "OPEN"`. Keep each asset's artifacts under `artifacts/<archive-relative
 asset path>/`, and keep the NWB provenance from `describe --json` and the QC
-sidecar. A verified finding on a human Dandiset still needs a separate privacy
-review. For threshold findings, cite the baseline QC field for every claimed
-Sorrel cluster and record the metric, configured threshold, cluster IDs, and
-count. For merge or split findings, run `sorrel call --raw … probe
+sidecar. Spike-integrity blockers (`NON_INCREASING_SOURCE_SPIKES`,
+`EQUAL_CONSECUTIVE_SOURCE_SPIKES`, `IDENTICAL_CROSS_UNIT_SPIKE_VECTORS`) remain
+recorded on the asset and block spike-dependent findings (`qc.*`, `curation.*`,
+or any finding citing `cluster_qc*`), while allowing independent schema or
+metadata findings (`nwb.*`, `meta.*`) to clear once human-verified. A verified
+finding on a human Dandiset still needs a separate privacy review. For
+threshold findings, cite the baseline QC field for every claimed Sorrel cluster
+and record the metric, configured threshold, cluster IDs, and count. For merge
+or split findings, run `sorrel call --raw … probe
 '{"q":["waveform 1","waveform 2"]}'` with the same open options and the
 claimed Sorrel cluster IDs. Save the raw reply under `probe_reply` in a JSON
 receipt with `kind: "waveform"`, the pinned `asset_id`, and the command's
 `exit_code`. Place the receipt under a named key (e.g. `receipt`) in the
 asset's artifact directory and cite `/receipt`. The audit checks that the
 probe read complete windows for every claimed cluster.
+
+### Record human verification and pack a superseding bundle
+
+Do not edit an installed bundle to toggle `human_verified`. Instead, generate a
+decision sheet from the active bundle, fill in `verify`, `reject`, or `hold`
+for each finding with observed source evidence (and no emails or private
+identifiers), and stage or pack a superseding bundle:
+
+```sh
+python3 "$kit" verification-template "$BUNDLE" --out "$WORK/decisions.json"
+# Edit decisions.json: set reviewers, verified_at (UTC), decision, and observed values.
+python3 "$kit" apply-verification "$BUNDLE" --decisions "$WORK/decisions.json" \
+  --stage-out "$STAGE_VERIFIED" --drop-unverified --normalize-artifact-paths \
+  --store "$STORE" --pack
+python3 "$kit" audit-review "$STORE" --json-out "$OUT/audit.json" --md-out "$OUT/audit.md"
+```
+
+`apply-verification` rejects unverified `verify` entries without observed notes,
+writes a canonical `artifacts/verification.json` receipt, prunes dropped finding
+IDs from `improvements[].addresses`, updates `report.md` and any `report.md`
+evidence hashes, sets `supersedes` to the predecessor review ID, and preflights
+`pack` before installing into `$STORE`. Omit `--pack` to inspect the staged
+directory first; omit `--drop-unverified` to retain `hold` findings as
+`human_verified: false`.
+
+### Upload to Beloda Nexus (optional)
+
+Offline contributors do not need Nexus credentials: contribute the validated
+`reviews/<dandiset_id>/<review_id>/` bundle directory directly. Contributors
+with a Beloda Kanidm account (`beloda-reviewers`) or a provisioned workload
+token (`NEXUS_TOKEN`) can upload privately from any connected machine using
+`nexus-upload`:
+
+```sh
+nexus-upload login --remote https://nexus.beloda.co \
+  --oidc-issuer https://id.tartanoglu.com/oauth2/openid/beloda-upload \
+  --client-id beloda-upload
+nexus-upload whoami --remote https://nexus.beloda.co
+nexus-upload verify --config nexus.toml --track sorrel "$BUNDLE"
+nexus-upload upload-review --remote https://nexus.beloda.co --track sorrel \
+  --skip-feedback "$BUNDLE"
+```
+
+Uploads default to **private** (HTTP 404 publicly) and never send outreach or
+publish a review. Publication and disclosure moderation happen separately in
+the authenticated admin console at `https://nexus.beloda.co/admin/sorrel`. Pass
+`--skip-feedback` unless uploading an explicitly reviewed, redacted feedback
+record. When uploading a superseding bundle, upload its predecessor first (or
+pass the track store directory so `nexus-upload` orders predecessors first).
 
 ### Offline or older Sorrel
 
