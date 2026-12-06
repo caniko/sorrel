@@ -4163,6 +4163,8 @@ dependencies = [
 [[package]]
 name = "nexus-review"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcaeb594488ded812fe7773f24937f256650f4f33a53995ea4859804273b8217"
 dependencies = [
  "askama",
  "axum",
