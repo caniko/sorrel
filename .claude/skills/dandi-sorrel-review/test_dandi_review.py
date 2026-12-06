@@ -862,6 +862,9 @@ class ReviewKitTest(unittest.TestCase):
             self.assertIn(url, guide)
         self.assertIn("https://sorrel.beloda.co)", guide)
         self.assertIn("https://beloda.co)", guide)
+        self.assertIn("verification-template", guide)
+        self.assertIn("apply-verification", guide)
+        self.assertIn("nexus-upload upload-review", guide)
 
     def test_summarize_real_qc_describe_clusters_and_inspector(self):
         self.assertEqual(len(QC_FIELDS), 41)
@@ -1505,3 +1508,144 @@ class ReviewKitTest(unittest.TestCase):
         with patch.object(kit, "api_json", side_effect=replies) as fetch:
             self.cli("pin", "000006", "--api-base", base, ok=False, error="unsafe DANDI pagination")
             self.assertEqual(fetch.call_count, 2)
+
+    def test_audit_scopes_spike_integrity_blockers_to_spike_findings(self):
+        doc = self.audit_fixture(verified=True)
+        asset = doc["assets"][0]
+        asset_dir = self.stage / "artifacts" / asset["path"]
+        (asset_dir / "describe.json").write_text(json.dumps({
+            "provenance": {
+                "mode": "trace",
+                "source_diagnostics": [
+                    {"code": "non_increasing_source_spikes", "unit_id": 2, "descending_pairs": 0, "equal_pairs": 3},
+                    {"code": "identical_cross_unit_spike_vectors", "unit_ids": [10, 11], "n_spikes": 1},
+                ],
+            }
+        }))
+        schema_finding = {
+            "id": "f02", "code": "nwb.dandi_profile_violation", "severity": "major",
+            "scope": "asset", "asset_id": asset["asset_id"],
+            "statement_md": "Sleep interval has start_time == stop_time.", "human_verified": True,
+        }
+        self.cite(schema_finding, asset_dir / "nwb_inspector.json", {"messages": [{
+            "check_function_name": "check_time_interval_time_columns",
+            "importance": "BEST_PRACTICE_VIOLATION", "message": "stop_time equals start_time",
+        }]}, "/messages/0")
+        doc["findings"].append(schema_finding)
+
+        mixed = self.audited(doc)
+        self.assertLessEqual(
+            {"NON_INCREASING_SOURCE_SPIKES", "EQUAL_CONSECUTIVE_SOURCE_SPIKES", "IDENTICAL_CROSS_UNIT_SPIKE_VECTORS"},
+            set(mixed["assets"][0]["blockers"]),
+        )
+        by_id = {f["finding_id"]: f for f in mixed["findings"]}
+        self.assertEqual(by_id["f01"]["verdict"], "blocked")
+        self.assertIn("NON_INCREASING_SOURCE_SPIKES", by_id["f01"]["blockers"])
+        self.assertEqual(by_id["f02"]["verdict"], "outreach_ready")
+        self.assertEqual(by_id["f02"]["blockers"], [])
+        self.assertEqual(mixed["verdict"], "blocked")
+
+        # Once spike-dependent findings are dropped, a verified schema-only bundle clears
+        # while the asset record still discloses the source spike defects.
+        doc["findings"] = [schema_finding]
+        schema_only = self.audited(doc)
+        self.assertEqual(schema_only["verdict"], "outreach_ready")
+        self.assertEqual(schema_only["findings"][0]["verdict"], "outreach_ready")
+        self.assertIn("NON_INCREASING_SOURCE_SPIKES", schema_only["assets"][0]["blockers"])
+
+        # Asset integrity blockers (pin mismatch) still block schema findings and the bundle.
+        doc["assets"][0]["sha256"] = "b" * 64
+        broken_pin = self.audited(doc)
+        self.assertEqual(broken_pin["verdict"], "blocked")
+        self.assertIn("PIN_ASSET_MISMATCH", broken_pin["findings"][0]["blockers"])
+
+    def test_verification_template_and_apply_verification_workflow(self):
+        doc = self.audit_fixture(verified=False)
+        doc["mode"] = "agent"
+        doc["models"] = [{"role": "report", "provider": "openai", "model_id": "test-model"}]
+        asset = doc["assets"][0]
+        asset_dir = self.stage / "artifacts" / asset["path"]
+        (asset_dir / "describe.json").write_text(json.dumps({
+            "provenance": {
+                "mode": "trace",
+                "source_diagnostics": [
+                    {"code": "non_increasing_source_spikes", "unit_id": 2, "descending_pairs": 0, "equal_pairs": 2},
+                ],
+            }
+        }))
+        schema_finding = {
+            "id": "f02", "code": "nwb.dandi_profile_violation", "severity": "major",
+            "scope": "asset", "asset_id": asset["asset_id"],
+            "statement_md": "Zero-length sleep interval.", "human_verified": False,
+        }
+        self.cite(schema_finding, asset_dir / "nwb_inspector.json", {"messages": [{
+            "check_function_name": "check_time_interval_time_columns",
+            "importance": "BEST_PRACTICE_VIOLATION", "message": "stop_time equals start_time",
+        }]}, "/messages/0")
+        report_file = self.stage / "report.md"
+        report_file.write_text("# Review\n\nBaseline summary line.\n", encoding="utf-8")
+        meta_finding = {
+            "id": "f03", "code": "meta.no_sorter_provenance", "severity": "info",
+            "scope": "dandiset", "asset_id": None,
+            "statement_md": "Sorter provenance absent.", "human_verified": False,
+            "evidence": [{"artifact_sha256": kit.digest_file(report_file)[0], "pointer": "L3"}],
+        }
+        doc["findings"].extend([schema_finding, meta_finding])
+        doc["improvements"] = [
+            {"id": "i01", "kind": "relabel", "addresses": ["f01"], "description_md": "Inspect RP unit."},
+            {"id": "i02", "kind": "nwb_fix", "addresses": ["f01", "f02"], "description_md": "Fix sleep interval."},
+        ]
+        # Move artifacts to a legacy flat-stem layout to exercise --normalize-artifact-paths.
+        legacy_dir = self.stage / "artifacts" / "sub-a"
+        for child in list(asset_dir.iterdir()):
+            shutil.move(child, legacy_dir / child.name)
+        asset_dir.rmdir()
+        predecessor = self.pack(doc)
+
+        sheet_path = self.root / "decisions.json"
+        self.cli("verification-template", predecessor, "--out", sheet_path)
+        sheet = json.loads(sheet_path.read_text())
+        self.assertEqual(sheet["predecessor_review_id"], predecessor.name)
+        self.assertEqual([d["decision"] for d in sheet["decisions"]], ["hold", "hold", "hold"])
+
+        # Validation guards: empty reviewers, verify without observed, email in reviewer, missing finding.
+        stage_bad = self.root / "stage-bad"
+        self.cli("apply-verification", predecessor, "--decisions", sheet_path, "--stage-out", stage_bad,
+                 ok=False, error="reviewers")
+        sheet["reviewers"] = ["reviewer@example.com"]
+        sheet["verified_at"] = "2026-12-06T14:00:00Z"
+        sheet_path.write_text(json.dumps(sheet))
+        self.cli("apply-verification", predecessor, "--decisions", sheet_path, "--stage-out", stage_bad,
+                 ok=False, error="private identifiers")
+        sheet["reviewers"] = ["Can", "Dejana"]
+        sheet["decisions"][1]["decision"] = "verify"
+        sheet_path.write_text(json.dumps(sheet))
+        self.cli("apply-verification", predecessor, "--decisions", sheet_path, "--stage-out", stage_bad,
+                 ok=False, error="observed")
+
+        # Complete valid decisions: reject f01 (spike QC), verify f02 (NWB schema), verify f03 (cites report.md).
+        sheet["decisions"][0].update(decision="reject", observed="Confounded by equal consecutive source spikes.")
+        sheet["decisions"][1].update(decision="verify", observed="Confirmed start_time == stop_time in /intervals/sleep row 0.")
+        sheet["decisions"][2].update(decision="verify", observed="Confirmed no sorter provenance field in NWB metadata.")
+        sheet_path.write_text(json.dumps(sheet))
+
+        stage_ok = self.root / "stage-verified"
+        packed_out = self.cli(
+            "apply-verification", predecessor, "--decisions", sheet_path,
+            "--stage-out", stage_ok, "--drop-unverified", "--normalize-artifact-paths",
+            "--store", self.store, "--pack",
+        )
+        new_id = packed_out.split()[0]
+        new_bundle = self.store / "reviews" / "000006" / new_id
+        self.cli("validate", self.store)
+        new_doc = json.loads((new_bundle / "review.json").read_text())
+        self.assertEqual(new_doc["supersedes"], predecessor.name)
+        self.assertEqual(new_doc["mode"], "hybrid")
+        self.assertEqual([f["id"] for f in new_doc["findings"]], ["f02", "f03"])
+        self.assertTrue(all(f["human_verified"] for f in new_doc["findings"]))
+        self.assertEqual([(i["id"], i["addresses"]) for i in new_doc["improvements"]], [("i02", ["f02"])])
+        self.assertIn("artifacts/verification.json", {f["path"] for f in new_doc["files"]})
+        self.assertIn("artifacts/sub-a/sub-a.nwb/describe.json", {f["path"] for f in new_doc["files"]})
+        audit = json.loads(self.cli("audit-review", self.store))
+        self.assertEqual(audit["dandisets"][0]["verdict"], "outreach_ready")
+        self.assertEqual(audit["summary"]["findings"]["outreach_ready"], 2)

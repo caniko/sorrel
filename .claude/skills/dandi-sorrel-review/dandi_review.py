@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import contextlib
+import copy
 import csv
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -1825,6 +1826,17 @@ PRIVATE_TEXT = re.compile(
     r"|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I
 )
 AUDIT_VERDICTS = ("outreach_ready", "needs_human_review", "blocked")
+SPIKE_INTEGRITY_BLOCKERS = frozenset({
+    "NON_INCREASING_SOURCE_SPIKES",
+    "EQUAL_CONSECUTIVE_SOURCE_SPIKES",
+    "IDENTICAL_CROSS_UNIT_SPIKE_VECTORS",
+})
+
+
+def is_spike_dependent_finding(finding: Doc, qc_digests: set[str]) -> bool:
+    if finding["code"].startswith(("qc.", "curation.")):
+        return True
+    return any(ref.get("artifact_sha256") in qc_digests for ref in (finding.get("evidence") or ()))
 
 
 def audit_text(text: str) -> set[str]:
@@ -2279,6 +2291,7 @@ def audit_bundle(bundle: Path, doc: Doc, snapshot: Any, inventory: dict[str, Doc
     def read_evidence(name: str) -> Any:
         return read_json(bundle / name, qc=True)
 
+    all_qc_digests = {f["sha256"] for f in doc["files"] if f["kind"] in {"cluster_qc_before", "cluster_qc_after"}}
     findings = []
     for f in sorted(doc["findings"], key=lambda f: f["id"]):
         claim = f["statement_md"]
@@ -2307,8 +2320,11 @@ def audit_bundle(bundle: Path, doc: Doc, snapshot: Any, inventory: dict[str, Doc
             else:
                 risks.add(claim_issue)
         sources = [asset] if asset else assets if f["scope"] == "dandiset" else []
+        asset_qc_digests = {digests[files[k]] for k in ("cluster_qc.before.json", "cluster_qc.after.json") if k in files}
+        spike_dependent = is_spike_dependent_finding(f, asset_qc_digests if asset else all_qc_digests)
         for row in sources:
-            b.update(row["blockers"])
+            asset_blockers = set(row["blockers"])
+            b.update(asset_blockers if spike_dependent else asset_blockers - SPIKE_INTEGRITY_BLOCKERS)
             risks.update(set(row["warnings"]) & {"NWB_PROVENANCE_MISSING", "CONFLICTING_AUTHOR_LABELS"})
         if code.startswith("nwb."):
             inspector = files.get("nwb_inspector.json")
@@ -2375,7 +2391,10 @@ def audit_bundle(bundle: Path, doc: Doc, snapshot: Any, inventory: dict[str, Doc
         warnings.add("UNVERIFIED_CONFIRMATION_WORDING")
     if not findings:
         warnings.add("NO_FINDINGS_TO_SEND")
-    for row in [*assets, *findings]:
+    for row in assets:
+        warnings.update(row["warnings"])
+        blockers.update(set(row["blockers"]) - SPIKE_INTEGRITY_BLOCKERS)
+    for row in findings:
         warnings.update(row["warnings"])
         blockers.update(row["blockers"])
     hold = bool(warnings - {"ASSETS_EXCLUDED", "CROSS_ARCHIVE_SAME_PATH",
@@ -2490,6 +2509,272 @@ def audit_review(args: argparse.Namespace) -> None:
         emit(result, args.json_out)
 
 
+VERIFICATION_DECISIONS = ("verify", "reject", "hold")
+
+
+def verification_template(args: argparse.Namespace) -> None:
+    bundle = args.bundle.resolve()
+    doc = bundle_doc(bundle, bundle.name)
+    asset_paths = {a["asset_id"]: a["path"] for a in doc["assets"]}
+    template = {
+        "schema_version": "1",
+        "predecessor_review_id": bundle.name,
+        "dandiset_id": doc["dandiset"]["id"],
+        "dandiset_version": doc["dandiset"]["version"],
+        "reviewers": [],
+        "verified_at": None,
+        "sorrel_check": {"version": None, "rev": None, "sha256": None},
+        "decisions": [
+            {
+                "finding_id": f["id"],
+                "code": f["code"],
+                "asset_id": f.get("asset_id"),
+                "asset_path": asset_paths.get(f["asset_id"]) if f.get("asset_id") else None,
+                "decision": "hold",
+                "observed": "",
+                "nwb_unit_ids": None,
+                "caveats": "",
+                "statement_md": None,
+            }
+            for f in sorted(doc["findings"], key=lambda row: row["id"])
+        ],
+    }
+    emit(template, args.out)
+
+
+def check_verification_sheet(sheet: Any, review_id: str, doc: Doc) -> tuple[Doc, datetime, dict[str, Doc]]:
+    require(isinstance(sheet, dict), "verification decisions must be a JSON object")
+    require(sheet.get("schema_version") == "1", "verification decisions require schema_version '1'")
+    require(sheet.get("predecessor_review_id") == review_id,
+            f"predecessor_review_id must match bundle {review_id}")
+    require(sheet.get("dandiset_id") == doc["dandiset"]["id"],
+            f"dandiset_id must match bundle Dandiset {doc['dandiset']['id']}")
+    raw_reviewers = sheet.get("reviewers")
+    require(isinstance(raw_reviewers, list) and raw_reviewers, "reviewers must be a non-empty array")
+    reviewers = []
+    for name in raw_reviewers:
+        require(isinstance(name, str) and name.strip(), "each reviewer must be a non-empty string")
+        cleaned = name.strip()
+        require(not PRIVATE_TEXT.search(cleaned), "reviewer names must not contain emails or private identifiers")
+        reviewers.append(cleaned)
+    unique(reviewers, "reviewer")
+    verified_at = timestamp(sheet.get("verified_at"))
+    sorrel_check = sheet.get("sorrel_check")
+    normalized_check: Doc | None = None
+    if sorrel_check is not None:
+        require(isinstance(sorrel_check, dict), "sorrel_check must be an object or null")
+        require(sorrel_check.keys() <= {"version", "rev", "sha256"}, "unexpected keys in sorrel_check")
+        normalized_check = {}
+        for key in ("version", "rev", "sha256"):
+            val = sorrel_check.get(key)
+            require(val is None or (isinstance(val, str) and val.strip()),
+                    f"sorrel_check.{key} must be a non-empty string or null")
+            if val is not None:
+                normalized_check[key] = val.strip()
+    raw_decisions = sheet.get("decisions")
+    require(isinstance(raw_decisions, list), "decisions must be an array")
+    expected_ids = {f["id"] for f in doc["findings"]}
+    by_finding: dict[str, Doc] = {}
+    for entry in raw_decisions:
+        require(isinstance(entry, dict), "each verification decision must be an object")
+        fid = entry.get("finding_id")
+        require(isinstance(fid, str) and fid in expected_ids, f"unknown finding_id in decisions: {fid!r}")
+        require(fid not in by_finding, f"duplicate decision for finding {fid}")
+        decision = entry.get("decision")
+        require(decision in VERIFICATION_DECISIONS, f"{fid}: decision must be one of {', '.join(VERIFICATION_DECISIONS)}")
+        observed = entry.get("observed", "")
+        caveats = entry.get("caveats", "")
+        statement_md = entry.get("statement_md")
+        nwb_unit_ids = entry.get("nwb_unit_ids")
+        require(isinstance(observed, str), f"{fid}: observed must be a string")
+        require(isinstance(caveats, str), f"{fid}: caveats must be a string")
+        if decision == "verify":
+            require(observed.strip(), f"{fid}: verify decision requires non-empty observed evidence")
+        if statement_md is not None:
+            require(isinstance(statement_md, str) and statement_md.strip(),
+                    f"{fid}: statement_md override must be a non-empty string or null")
+        if nwb_unit_ids is not None:
+            require(isinstance(nwb_unit_ids, list)
+                    and all((type(u) is int or (isinstance(u, str) and u.strip())) for u in nwb_unit_ids),
+                    f"{fid}: nwb_unit_ids must be a list of integers/strings or null")
+        for label, text in (("observed", observed), ("caveats", caveats), ("statement_md", statement_md or "")):
+            require(not PRIVATE_TEXT.search(text),
+                    f"{fid}: {label} must not contain emails or private identifiers")
+        by_finding[fid] = {
+            "finding_id": fid,
+            "decision": decision,
+            "observed": observed.strip(),
+            "caveats": caveats.strip(),
+            **({"nwb_unit_ids": nwb_unit_ids} if nwb_unit_ids is not None else {}),
+            **({"statement_md": statement_md.strip()} if statement_md is not None else {}),
+        }
+    missing = sorted(expected_ids - by_finding.keys())
+    require(not missing, f"missing decisions for findings: {', '.join(missing)}")
+    receipt = {
+        "schema_version": "1",
+        "predecessor_review_id": review_id,
+        "dandiset_id": doc["dandiset"]["id"],
+        "dandiset_version": doc["dandiset"]["version"],
+        "reviewers": reviewers,
+        "verified_at": utc(verified_at),
+        **({"sorrel_check": normalized_check} if normalized_check else {}),
+        "decisions": [by_finding[fid] for fid in sorted(by_finding)],
+    }
+    return receipt, verified_at, by_finding
+
+
+def apply_verification(args: argparse.Namespace) -> None:
+    bundle = args.bundle.resolve()
+    doc = bundle_doc(bundle, bundle.name)
+    require(not args.pack or args.store is not None, "--pack requires --store")
+    stage = args.stage_out
+    require(not stage.is_symlink(), f"stage-out must not be a symlink: {stage}")
+    stage_resolved = stage.resolve()
+    require(not stage_resolved.is_relative_to(bundle), "stage-out must not be inside the predecessor bundle")
+    if args.store is not None:
+        store_resolved = args.store.resolve()
+        require(not store_resolved.is_relative_to(stage_resolved), "store must not be inside stage-out")
+        for name in ("reviews", "feedback", "dandisets"):
+            require(not stage_resolved.is_relative_to((args.store / name).resolve()),
+                    "stage-out must not be inside the store's reviews/, feedback/, or dandisets/")
+    if stage.exists():
+        directory(stage)
+        require(not any(stage.iterdir()), f"stage-out must be empty: {stage}")
+    sheet = read_json(args.decisions)
+    receipt, verified_at, by_finding = check_verification_sheet(sheet, bundle.name, doc)
+    receipt["drop_unverified"] = bool(args.drop_unverified)
+
+    # Refuse to overwrite an existing artifacts/verification.json if a kept finding cites it directly.
+    old_verif_sha = next((f["sha256"] for f in doc["files"] if f["path"] == "artifacts/verification.json"), None)
+    old_report_sha = next((f["sha256"] for f in doc["files"] if f["path"] == "report.md"), None)
+
+    remap: dict[str, str] = {}
+    if args.normalize_artifact_paths:
+        listed = {f["path"] for f in doc["files"]}
+        asset_paths = {a["path"] for a in doc["assets"]}
+        mapped, ambiguous = audit_artifact_paths(asset_paths, listed)
+        for asset_path, files in mapped.items():
+            if asset_path in ambiguous:
+                continue
+            for name, old_rel in files.items():
+                remap[old_rel] = (PurePosixPath("artifacts") / asset_path / name).as_posix()
+
+    new_doc = copy.deepcopy(doc)
+    new_doc["supersedes"] = bundle.name
+    new_doc["created_at"] = utc(verified_at)
+    if new_doc["mode"] == "agent":
+        new_doc["mode"] = "hybrid"
+
+    kept_findings = []
+    counts = {"verified": 0, "rejected": 0, "held": 0}
+    for finding in doc["findings"]:
+        item = by_finding[finding["id"]]
+        decision = item["decision"]
+        if decision == "verify":
+            counts["verified"] += 1
+            updated = copy.deepcopy(finding)
+            updated["human_verified"] = True
+            if "statement_md" in item:
+                updated["statement_md"] = item["statement_md"]
+            kept_findings.append(updated)
+        elif decision == "reject":
+            counts["rejected"] += 1
+        else:
+            counts["held"] += 1
+            if not args.drop_unverified:
+                updated = copy.deepcopy(finding)
+                updated["human_verified"] = False
+                if "statement_md" in item:
+                    updated["statement_md"] = item["statement_md"]
+                kept_findings.append(updated)
+    if old_verif_sha is not None:
+        require(not any(ref["artifact_sha256"] == old_verif_sha for f in kept_findings for ref in f.get("evidence", ())),
+                "cannot overwrite artifacts/verification.json while a kept finding cites it")
+        require(not any(imp.get("deliverable_sha256") == old_verif_sha for imp in doc["improvements"]),
+                "cannot overwrite artifacts/verification.json while an improvement deliverable references it")
+    kept_ids = {f["id"] for f in kept_findings}
+    new_doc["findings"] = kept_findings
+
+    kept_improvements = []
+    for imp in doc["improvements"]:
+        updated = copy.deepcopy(imp)
+        if imp["addresses"]:
+            updated["addresses"] = [fid for fid in imp["addresses"] if fid in kept_ids]
+            if not updated["addresses"]:
+                continue
+        kept_improvements.append(updated)
+    new_doc["improvements"] = kept_improvements
+
+    meta = dict(new_doc.get("unique_metadata") or {})
+    meta["verification"] = {
+        "predecessor_review_id": bundle.name,
+        "reviewers": receipt["reviewers"],
+        "verified_at": receipt["verified_at"],
+        "receipt": "artifacts/verification.json",
+        "drop_unverified": bool(args.drop_unverified),
+        "counts": {**counts, "kept": len(kept_findings)},
+    }
+    new_doc["unique_metadata"] = meta
+
+    hints = []
+    seen_targets: set[str] = set()
+    copy_plan: list[tuple[Path, str]] = []
+    for row in doc["files"]:
+        old_rel = row["path"]
+        if old_rel == "artifacts/verification.json":
+            continue
+        new_rel = remap.get(old_rel, old_rel)
+        require(new_rel not in seen_targets, f"normalized artifact path collision: {new_rel}")
+        seen_targets.add(new_rel)
+        copy_plan.append((bundle / old_rel, new_rel))
+        default_kind = ARTIFACT_KINDS.get(PurePosixPath(new_rel).name, "other")
+        if new_rel != "report.md" and row["kind"] != default_kind:
+            hints.append({"path": new_rel, "kind": row["kind"]})
+    new_doc["files"] = sorted(hints, key=lambda h: h["path"])
+
+    stage.mkdir(parents=True, exist_ok=True)
+    for src, rel in copy_plan:
+        dest = stage / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+    receipt_path = stage / "artifacts" / "verification.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    emit(receipt, receipt_path)
+
+    report_path = stage / "report.md"
+    existing_report = report_path.read_text(encoding="utf-8").rstrip()
+    summary_section = "\n".join([
+        "",
+        "## Human Verification Record",
+        "",
+        f"- Verified at: `{receipt['verified_at']}`",
+        f"- Reviewers: {', '.join(receipt['reviewers'])}",
+        f"- Predecessor review: `{bundle.name}`",
+        f"- Decisions: {counts['verified']} verified, {counts['rejected']} rejected, {counts['held']} held "
+        f"({len(kept_findings)} kept in superseding bundle; `drop_unverified={str(bool(args.drop_unverified)).lower()}`).",
+        "- Full structured receipt: `artifacts/verification.json`.",
+        "",
+    ])
+    atomic_write(report_path, (existing_report + "\n" + summary_section).encode("utf-8"))
+    new_report_sha = digest_file(report_path)[0]
+    if old_report_sha is not None and old_report_sha != new_report_sha:
+        for finding in new_doc["findings"]:
+            for ref in finding.get("evidence", ()):
+                if ref["artifact_sha256"] == old_report_sha:
+                    ref["artifact_sha256"] = new_report_sha
+        for imp in new_doc["improvements"]:
+            if imp.get("deliverable_sha256") == old_report_sha:
+                imp["deliverable_sha256"] = new_report_sha
+    emit(new_doc, stage / "review.json")
+
+    if args.pack:
+        pack(argparse.Namespace(staging_dir=stage, store=args.store, dry_run=False))
+    elif args.store is not None:
+        pack(argparse.Namespace(staging_dir=stage, store=args.store, dry_run=True))
+    else:
+        print(f"staged\t{stage}")
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
@@ -2507,6 +2792,22 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--md-out", type=Path)
     cmd.add_argument("--batch-summary", type=Path, action="append", help="cross-check active review IDs cited in a batch summary")
     cmd.set_defaults(handler=audit_review)
+
+    cmd = sub.add_parser("verification-template", help="emit a structured human-verification decision sheet for a packed bundle")
+    cmd.add_argument("bundle", type=Path, help="packed review bundle directory")
+    cmd.add_argument("--out", type=Path)
+    cmd.set_defaults(handler=verification_template)
+
+    cmd = sub.add_parser("apply-verification", help="stage or pack a superseding bundle from human verification decisions")
+    cmd.add_argument("bundle", type=Path, help="packed predecessor review bundle directory")
+    cmd.add_argument("--decisions", type=Path, required=True, help="JSON decision sheet produced from verification-template")
+    cmd.add_argument("--stage-out", type=Path, required=True, help="new or empty staging directory for the superseding bundle")
+    cmd.add_argument("--drop-unverified", action="store_true", help="omit held findings so the superseding bundle keeps only verified findings")
+    cmd.add_argument("--normalize-artifact-paths", action="store_true",
+                     help="move unambiguous legacy flat-stem artifact directories under artifacts/<asset-path>/")
+    cmd.add_argument("--store", type=Path, help="review store for dry-run preflight or --pack installation")
+    cmd.add_argument("--pack", action="store_true", help="pack the staged superseding bundle into --store")
+    cmd.set_defaults(handler=apply_verification)
 
     cmd = sub.add_parser("pin")
     cmd.add_argument("dandiset_id")
