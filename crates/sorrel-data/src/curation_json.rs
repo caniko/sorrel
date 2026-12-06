@@ -532,6 +532,39 @@ where
 /// `current` maps a cluster to its present label string (`"good"`, ...).
 /// Unknown unit ids, invalid tags and units in two merge groups are errors:
 /// a partially applied import would be worse than none.
+/// Exact-first resolver mapping curation unit IDs to provider cluster slots,
+/// falling back to `provider.unit_id(c)` when exact display text does not match.
+#[cfg(feature = "native")]
+pub(crate) struct UnitIdResolver {
+    by_text: std::collections::HashMap<String, sorrel_io::ClusterId>,
+    by_num: std::collections::HashMap<u32, sorrel_io::ClusterId>,
+}
+
+#[cfg(feature = "native")]
+impl UnitIdResolver {
+    pub(crate) fn new<P: DataProvider>(provider: &P) -> Self {
+        let clusters = (0..provider.n_clusters()).map(sorrel_io::ClusterId);
+        let by_text = clusters
+            .clone()
+            .filter_map(|c| {
+                Some((
+                    sorrel_io::curation_json::unit_id_text(&provider.unit_id_json(c))?,
+                    c,
+                ))
+            })
+            .collect();
+        let by_num = clusters.map(|c| (provider.unit_id(c), c)).collect();
+        Self { by_text, by_num }
+    }
+
+    pub(crate) fn resolve(&self, uid: &str) -> Option<sorrel_io::ClusterId> {
+        self.by_text
+            .get(uid)
+            .or_else(|| self.by_num.get(&uid.parse().ok()?))
+            .copied()
+    }
+}
+
 #[cfg(feature = "native")]
 pub fn import_commands<P: DataProvider>(
     session: &Session<P>,
@@ -541,28 +574,13 @@ pub fn import_commands<P: DataProvider>(
     use crate::rules::label_op;
     use anyhow::bail;
     use sorrel_io::kilosort::valid_tag;
-    use sorrel_io::ClusterId;
     use std::collections::HashSet;
 
     let p = &session.provider;
-    let clusters = (0..p.n_clusters()).map(ClusterId);
-    // The backend's own id text first, then the number a string reads as.
-    let by_text: std::collections::HashMap<String, ClusterId> = clusters
-        .clone()
-        .filter_map(|c| {
-            Some((
-                sorrel_io::curation_json::unit_id_text(&p.unit_id_json(c))?,
-                c,
-            ))
-        })
-        .collect();
-    let by_num: std::collections::HashMap<u32, ClusterId> =
-        clusters.map(|c| (p.unit_id(c), c)).collect();
+    let resolver = UnitIdResolver::new(p);
     let cluster = |uid: &str| {
-        by_text
-            .get(uid)
-            .or_else(|| by_num.get(&uid.parse().ok()?))
-            .copied()
+        resolver
+            .resolve(uid)
             .with_context(|| format!("unit id {uid} is not in this dataset"))
     };
     let mut merges = Vec::new();

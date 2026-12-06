@@ -71,6 +71,15 @@ pub fn acg_or_compute<P: DataProvider>(
     )
 }
 
+pub(crate) fn acg_uncached(times: &[SampleIndex], bin: u32, window: u32) -> Vec<u32> {
+    let bins = histogram_bins(window, bin);
+    if times.is_empty() || bins == 0 {
+        Vec::new()
+    } else {
+        auto_correlogram(times, u64::from(window), bins)
+    }
+}
+
 pub fn ccg_or_compute<P: DataProvider>(
     session: &Session<P>,
     a: ClusterId,

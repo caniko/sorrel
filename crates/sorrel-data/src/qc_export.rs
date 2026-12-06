@@ -319,6 +319,21 @@ pub fn collect_qc_rows<P: DataProvider>(session: &Session<P>) -> Vec<QcRow> {
     collect_qc_rows_with(session, None)
 }
 
+/// Same metrics as [`collect_qc_rows_with`], without opening or writing disk caches.
+#[cfg(feature = "native")]
+pub(crate) fn collect_qc_rows_read_only<P: DataProvider>(
+    session: &Session<P>,
+    positions: Option<&[[f32; 2]]>,
+) -> Vec<QcRow> {
+    collect_qc(
+        session,
+        positions,
+        RefractoryWindows::Session(session.refractory()),
+        false,
+        |_, _| {},
+    )
+}
+
 /// Compute QC rows for every cluster in the session. `positions` (one
 /// `(x, y)` µm row per channel, e.g. `HasGeometry::channel_positions`)
 /// enables the footprint columns.
@@ -338,13 +353,14 @@ pub(crate) fn collect_qc_rows_with_windows<P: DataProvider>(
     positions: Option<&[[f32; 2]]>,
     windows: RefractoryWindows<'_>,
 ) -> Vec<QcRow> {
-    collect_qc(session, positions, windows, |_, _| {})
+    collect_qc(session, positions, windows, true, |_, _| {})
 }
 
 fn collect_qc<P: DataProvider>(
     session: &Session<P>,
     positions: Option<&[[f32; 2]]>,
     windows: RefractoryWindows<'_>,
+    use_cache: bool,
     mut record_terms: impl FnMut(ClusterId, &QualityBreakdown),
 ) -> Vec<QcRow> {
     use sorrel_compute::{
@@ -368,7 +384,7 @@ fn collect_qc<P: DataProvider>(
         let total_seconds = span.duration_seconds(sample_rate);
         let exposed = span.metric_spikes(times);
         let amps = session.spike_amplitudes(c);
-        let q = cluster_quality_with(session, c, refractory_samples);
+        let q = cluster_quality_with(session, c, refractory_samples, use_cache);
         record_terms(c, &q);
         let firing_rate = exposed.len() as f32 / total_seconds;
         let isi_v = isi_violations(&exposed, refractory_samples) as u32;
@@ -418,14 +434,23 @@ fn collect_qc<P: DataProvider>(
             #[cfg(feature = "native")]
             RefractoryWindows::Learn => Vec::new(), // not a versioned model feature
         };
+        let compute_acg = || {
+            sorrel_compute::auto_correlogram(
+                times,
+                acg_window as u64,
+                (2 * u64::from(acg_window)).div_ceil(u64::from(acg_bin)) as usize,
+            )
+        };
         #[cfg(feature = "native")]
-        let acg = acg_or_compute(session, c, acg_bin, acg_window);
+        let acg = if use_cache {
+            acg_or_compute(session, c, acg_bin, acg_window)
+        } else if times.is_empty() || acg_window == 0 {
+            Vec::new()
+        } else {
+            compute_acg()
+        };
         #[cfg(not(feature = "native"))]
-        let acg = sorrel_compute::auto_correlogram(
-            times,
-            acg_window as u64,
-            (2 * u64::from(acg_window)).div_ceil(u64::from(acg_bin)) as usize,
-        );
+        let acg = compute_acg();
         // ponytail: evenly strided to <= 5000 points to bound the O(n log n)
         // sort per cluster; a rare second mode in a huge cluster can thin out.
         let dip_amps: Vec<f32> = amps
@@ -554,6 +579,7 @@ pub fn export_qc<P: DataProvider>(
         session,
         positions,
         RefractoryWindows::Session(session.refractory()),
+        true,
         |c, q| {
             terms.insert(
                 c.0,

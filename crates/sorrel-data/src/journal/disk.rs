@@ -262,6 +262,36 @@ impl Journal {
         read_records(path, false, false)
     }
 
+    /// Copy an existing sealed journal into memory, without locking, upgrading
+    /// or truncating it. No journal yet means an empty in-memory history.
+    pub fn open_read_only(path: &Path, expected_baseline: u64, n_clusters: u32) -> Result<Self> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::in_memory(expected_baseline, n_clusters));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("open journal {}", path.display()));
+            }
+        };
+        let (legacy, baseline, stored_clusters, _) = read_header_from(&mut file, path)?;
+        ensure!(
+            !legacy,
+            "{}: pre-v3 journal; open the dataset normally to upgrade it",
+            path.display()
+        );
+        ensure!(
+            baseline == expected_baseline && stored_clusters == n_clusters,
+            "{}: journal baseline does not match the dataset",
+            path.display()
+        );
+        let mut journal = Self::in_memory(baseline, n_clusters);
+        for record in read_records_from(file, path, false, true)? {
+            journal.append(&record)?;
+        }
+        Ok(journal)
+    }
+
     /// Alias of [`Self::read_only_records`]; only the writer cuts back a torn tail.
     pub fn replay_at(path: &Path) -> Result<Vec<Record>> {
         Self::read_only_records(path)
@@ -448,6 +478,10 @@ impl JournalBackend for DiskJournal {
 /// unknown magic and versions.
 fn read_header(path: &Path) -> Result<(bool, u64, u32, u32)> {
     let mut f = File::open(path).with_context(|| format!("open journal {}", path.display()))?;
+    read_header_from(&mut f, path)
+}
+
+fn read_header_from(f: &mut File, path: &Path) -> Result<(bool, u64, u32, u32)> {
     let mut header = [0u8; HEADER_SIZE as usize];
     f.read_exact(&mut header)
         .with_context(|| format!("read journal header {}", path.display()))?;
@@ -477,7 +511,16 @@ fn read_records<T: serde::de::DeserializeOwned>(
     truncate: bool,
     strict: bool,
 ) -> Result<Vec<T>> {
-    let mut f = File::open(path).with_context(|| format!("open journal {}", path.display()))?;
+    let f = File::open(path).with_context(|| format!("open journal {}", path.display()))?;
+    read_records_from(f, path, truncate, strict)
+}
+
+fn read_records_from<T: serde::de::DeserializeOwned>(
+    mut f: File,
+    path: &Path,
+    truncate: bool,
+    strict: bool,
+) -> Result<Vec<T>> {
     let total = f.metadata()?.len();
     if total < HEADER_SIZE {
         bail!("{}: journal smaller than header", path.display());
@@ -498,10 +541,11 @@ fn read_records<T: serde::de::DeserializeOwned>(
         }
         let len = u32::from_le_bytes(len_bytes) as u64;
         if pos + 4 + len > total {
-            // Partial payload — never durable. Truncate.
+            // Partial payload — never durable; readers leave the file alone.
             log::warn!(
-                "{}: truncating partial record at offset {pos}",
-                path.display()
+                "{}: {} partial record at offset {pos}",
+                path.display(),
+                if truncate { "truncating" } else { "ignoring" }
             );
             break;
         }

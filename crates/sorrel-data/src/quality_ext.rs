@@ -9,7 +9,7 @@ use crate::cache::{
     pc_subspace,
 };
 use crate::feature_subspace::{
-    collect_pc_subspace, DEFAULT_CHANNEL_IDX, DEFAULT_D, DEFAULT_MAX_BACKGROUND,
+    collect_pc_subspace_with_cache, DEFAULT_CHANNEL_IDX, DEFAULT_D, DEFAULT_MAX_BACKGROUND,
 };
 use crate::session::Session;
 #[cfg(feature = "native")]
@@ -27,13 +27,19 @@ pub fn cluster_quality<P: DataProvider>(
     cluster: ClusterId,
 ) -> QualityBreakdown {
     let sr = session.provider.sample_rate().max(1.0);
-    cluster_quality_with(session, cluster, session.refractory().fixed_samples(sr))
+    cluster_quality_with(
+        session,
+        cluster,
+        session.refractory().fixed_samples(sr),
+        true,
+    )
 }
 
 pub(crate) fn cluster_quality_with<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
     refractory_samples: u64,
+    use_cache: bool,
 ) -> QualityBreakdown {
     let sr = session.provider.sample_rate().max(1.0);
     let mut q = quality_breakdown(
@@ -44,7 +50,11 @@ pub(crate) fn cluster_quality_with<P: DataProvider>(
         sr,
         50,
     );
-    q.isolation = compute_isolation(session, cluster);
+    q.isolation = if use_cache {
+        compute_isolation(session, cluster)
+    } else {
+        compute_isolation_from_features(session, cluster, false)
+    };
     q
 }
 
@@ -100,7 +110,7 @@ pub fn compute_isolation<P: DataProvider>(
                     }
                 }
 
-                let metrics = compute_isolation_uncached(session, cluster)?;
+                let metrics = compute_isolation_from_features(session, cluster, true)?;
                 let value = CachedIsolationMetrics::from_metrics(metrics);
                 if let Err(err) = store.put(&cache_key, &value) {
                     log::debug!(
@@ -121,19 +131,21 @@ pub fn compute_isolation<P: DataProvider>(
         }
     }
 
-    compute_isolation_uncached(session, cluster)
+    compute_isolation_from_features(session, cluster, true)
 }
 
-fn compute_isolation_uncached<P: DataProvider>(
+fn compute_isolation_from_features<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
+    use_cache: bool,
 ) -> Option<IsolationMetrics> {
-    let sub = collect_pc_subspace(
+    let sub = collect_pc_subspace_with_cache(
         session,
         cluster,
         DEFAULT_D,
         DEFAULT_CHANNEL_IDX,
         DEFAULT_MAX_BACKGROUND,
+        use_cache,
     )?;
     let m = isolation_metrics(&sub.features, &sub.is_in_cluster, sub.d, DEFAULT_K_NN);
     Some(m)

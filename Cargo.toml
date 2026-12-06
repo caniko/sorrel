@@ -28,6 +28,7 @@ repository = "https://github.com/caniko/sorrel"
 name = "sorrel"
 
 [workspace.dependencies]
+nexus-review = "0.1.1"
 sorrel-io = { version = "0.5.1", path = "crates/sorrel-io", default-features = false }
 sorrel-cache = { version = "0.5.1", path = "crates/sorrel-cache" }
 sorrel-compute = { version = "0.5.1", path = "crates/sorrel-compute", default-features = false }

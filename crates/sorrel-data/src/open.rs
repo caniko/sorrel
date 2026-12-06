@@ -111,10 +111,34 @@ pub fn open_phy(
     params: KilosortOpenParams,
     opts: &JournalOpts,
 ) -> Result<Session<KilosortProvider>> {
+    open_phy_inner(root, params, opts, false)
+}
+
+/// Open the phy root and replayable history without touching either on disk.
+pub fn open_phy_read_only(
+    root: &Path,
+    params: KilosortOpenParams,
+    opts: &JournalOpts,
+) -> Result<Session<KilosortProvider>> {
+    open_phy_inner(root, params, opts, true)
+}
+
+fn open_phy_inner(
+    root: &Path,
+    params: KilosortOpenParams,
+    opts: &JournalOpts,
+    read_only: bool,
+) -> Result<Session<KilosortProvider>> {
     let path = journal_path(opts, root, "sorrel");
     // Held from here (before anything is set aside) until the session drops.
-    let lock = lock_journal(&path)?;
-    discard_journal(opts, &path, false)?;
+    let lock = if read_only {
+        anyhow::ensure!(!opts.discard, "review does not support --discard-journal");
+        None
+    } else {
+        let lock = lock_journal(&path)?;
+        discard_journal(opts, &path, false)?;
+        Some(lock)
+    };
     let snap = root.join(ROOT_DIR);
     if snap.exists() {
         // ponytail: the snapshot does not record its journal, so any alternate
@@ -135,25 +159,36 @@ pub fn open_phy(
             );
         }
         if !path.exists() || !snap.join(ROOT_MANIFEST).exists() {
+            anyhow::ensure!(
+                !read_only,
+                "the phy snapshot has no usable journal or manifest; review will not retire it"
+            );
             retire_snapshot(root)?;
         }
     }
     // Rolls an interrupted save forward, then reads the root.
-    let provider = KilosortProvider::open(root, params)?;
+    let provider = if read_only {
+        KilosortProvider::open_read_only(root, params)?
+    } else {
+        KilosortProvider::open(root, params)?
+    };
     let view = RootView::open(root)?;
     let clusters_path = view.path("spike_clusters.npy");
     let baseline = baseline_hash(
         &std::fs::read(&clusters_path)
             .with_context(|| format!("read {}", clusters_path.display()))?,
     );
-    let journal = open_journal_locked(
-        lock,
-        opts,
-        &path,
-        baseline,
-        provider.n_clusters(),
-        DEFAULT_JOURNAL_SOURCE,
-    )?;
+    let journal = match lock {
+        Some(lock) => open_journal_locked(
+            lock,
+            opts,
+            &path,
+            baseline,
+            provider.n_clusters(),
+            DEFAULT_JOURNAL_SOURCE,
+        )?,
+        None => Journal::open_read_only(&path, baseline, provider.n_clusters())?,
+    };
     // Every cluster_*.tsv counts: a phy edit to a custom label file is as
     // real as one to cluster_group.tsv.
     let names = artifact_names(root, &view, &[])?;
@@ -278,31 +313,57 @@ pub fn open_sorting_analyzer(
     root: &Path,
     opts: &JournalOpts,
 ) -> Result<Session<SortingAnalyzerProvider>> {
+    open_sorting_analyzer_inner(root, opts, false)
+}
+
+/// Open a SortingAnalyzer without creating a journal or labels snapshot.
+pub fn open_sorting_analyzer_read_only(
+    root: &Path,
+    opts: &JournalOpts,
+) -> Result<Session<SortingAnalyzerProvider>> {
+    open_sorting_analyzer_inner(root, opts, true)
+}
+
+fn open_sorting_analyzer_inner(
+    root: &Path,
+    opts: &JournalOpts,
+    read_only: bool,
+) -> Result<Session<SortingAnalyzerProvider>> {
     let path = journal_path(opts, root, "sorrel");
     // Held from here (before the journal or its snapshot is touched) until
     // the session drops; `--discard-journal` sets both aside.
-    let lock = lock_journal(&path)?;
-    discard_journal(opts, &path, true)?;
+    let lock = if read_only {
+        anyhow::ensure!(!opts.discard, "review does not support --discard-journal");
+        None
+    } else {
+        let lock = lock_journal(&path)?;
+        discard_journal(opts, &path, true)?;
+        Some(lock)
+    };
     let snapshot = labels_snapshot_path(&path);
-    if !path.exists() {
+    let has_journal = path.exists();
+    if !read_only && !has_journal {
         // A snapshot whose journal is gone must not seed a new one.
         let _ = std::fs::remove_file(&snapshot);
     }
-    let labels = snapshot.exists().then_some(snapshot.as_path());
+    let labels = (has_journal && snapshot.exists()).then_some(snapshot.as_path());
     // A journal from before snapshots existed: its starting labels were the
     // `curation.json` a save has since overwritten, and the journal records
     // only new labels, so they are gone.
-    let unsnapshotted = path.exists() && labels.is_none();
+    let unsnapshotted = has_journal && labels.is_none();
     let provider = SortingAnalyzerProvider::open_with_labels(root, labels)?;
     let baseline = baseline_hash(&provider.identity_bytes());
-    let journal = open_journal_locked(
-        lock,
-        opts,
-        &path,
-        baseline,
-        provider.n_clusters(),
-        DEFAULT_JOURNAL_SOURCE,
-    )?;
+    let journal = match lock {
+        Some(lock) => open_journal_locked(
+            lock,
+            opts,
+            &path,
+            baseline,
+            provider.n_clusters(),
+            DEFAULT_JOURNAL_SOURCE,
+        )?,
+        None => Journal::open_read_only(&path, baseline, provider.n_clusters())?,
+    };
     if unsnapshotted && journal.n_records() > 0 {
         log::warn!(
             "{} predates label snapshots: it replays onto the labels last saved \
@@ -314,7 +375,9 @@ pub fn open_sorting_analyzer(
     let mut session = Session::new(provider, journal);
     // A new journal starts from the labels on disk now. A journal from
     // before snapshots existed starts from them too: the best left.
-    snapshot_labels(&path, &root.join("curation.json"))?;
+    if !read_only {
+        snapshot_labels(&path, &root.join("curation.json"))?;
+    }
     session.fill_detected_sorter(detect_sorter(root, Backend::SortingAnalyzer));
     Ok(session)
 }

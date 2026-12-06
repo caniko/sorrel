@@ -34,6 +34,8 @@ mod dev;
 #[cfg(feature = "hdf5")]
 mod export_nwb;
 mod rescue;
+#[cfg(feature = "web-review")]
+mod review;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum Backend {
@@ -65,6 +67,18 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Inspect the final auto-curation result in a read-only web UI
+    #[cfg(feature = "web-review")]
+    Review {
+        #[command(flatten)]
+        open: OpenArgs,
+        /// HTTP listen address (loopback and an ephemeral port by default)
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: std::net::SocketAddr,
+        /// Open the review in your browser
+        #[arg(long = "open")]
+        open_browser: bool,
+    },
     /// Open DATA_DIR as a tab in the running GUI, starting one (detached) if
     /// none is running
     Open(OpenArgs),
@@ -807,6 +821,10 @@ type Seed<P> = Box<dyn FnOnce(&mut Session<P>) -> Result<()> + Send + 'static>;
 
 /// A subcommand body, monomorphised once per backend by [`with_session`].
 trait SessionVisitor {
+    fn read_only(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "dandi")]
     fn read_remote_trials(&mut self, _: &sorrel_io::NwbProvider) {}
 
@@ -837,6 +855,11 @@ fn with_session_refractory<V: SessionVisitor>(
     base: sorrel_compute::RefractoryParams,
     v: V,
 ) -> Result<()> {
+    let read_only = v.read_only();
+    anyhow::ensure!(
+        !read_only || !open.discard_journal,
+        "review does not support --discard-journal"
+    );
     let refractory = open.refractory.resolve(base)?;
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
     let nwb = open.nwb_params()?;
@@ -869,7 +892,7 @@ fn with_session_refractory<V: SessionVisitor>(
     );
     match backend {
         Backend::Kilosort => {
-            let (mut session, ctx) = open_kilosort(open, kilosort_open_params(open)?)?;
+            let (mut session, ctx) = open_kilosort(open, kilosort_open_params(open)?, read_only)?;
             session
                 .set_refractory(refractory)
                 .map_err(anyhow::Error::msg)?;
@@ -879,7 +902,11 @@ fn with_session_refractory<V: SessionVisitor>(
             let root = open.root().to_path_buf();
             // The analyzer's own sorting is reloaded on every open, so the
             // journal stays the source of truth and is never sealed.
-            let mut session = sorrel_data::open_sorting_analyzer(&root, &journal_opts(open))?;
+            let mut session = if read_only {
+                sorrel_data::open::open_sorting_analyzer_read_only(&root, &journal_opts(open))?
+            } else {
+                sorrel_data::open_sorting_analyzer(&root, &journal_opts(open))?
+            };
             session
                 .set_refractory(refractory)
                 .map_err(anyhow::Error::msg)?;
@@ -934,8 +961,14 @@ fn with_session_refractory<V: SessionVisitor>(
                 );
             }
             let provider = NttProvider::open(path)?;
-            let (mut session, mut ctx) =
-                open_file_backed(open, provider, path, "ntt", sorrel_io::Backend::Neuralynx)?;
+            let (mut session, mut ctx) = open_file_backed(
+                open,
+                provider,
+                path,
+                "ntt",
+                sorrel_io::Backend::Neuralynx,
+                read_only,
+            )?;
             session
                 .set_refractory(refractory)
                 .map_err(anyhow::Error::msg)?;
@@ -946,8 +979,10 @@ fn with_session_refractory<V: SessionVisitor>(
                     .with_context(|| format!("create {}", ctx.save_dir.display()))?;
                 session.provider.write_source(&sidecar)
             };
-            if let Err(err) = write_source() {
-                log::warn!("could not update {}: {err:#}", sidecar.display());
+            if !read_only {
+                if let Err(err) = write_source() {
+                    log::warn!("could not update {}: {err:#}", sidecar.display());
+                }
             }
             v.visit(
                 session,
@@ -972,13 +1007,15 @@ fn with_session_refractory<V: SessionVisitor>(
                     sorrel_io::NwbProvider::open_pinned(&path, nwb, inputs.root, inputs.dat)?;
                 let path = if let Some(dir) = dir {
                     v.read_remote_trials(&provider);
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.recursive(true);
-                    #[cfg(unix)]
-                    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                    builder
-                        .create(&dir)
-                        .context("create local DANDI state directory")?;
+                    if !read_only {
+                        let mut builder = std::fs::DirBuilder::new();
+                        builder.recursive(true);
+                        #[cfg(unix)]
+                        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                        builder
+                            .create(&dir)
+                            .context("create local DANDI state directory")?;
+                    }
                     dir.join("nwb")
                 } else {
                     path
@@ -991,8 +1028,14 @@ fn with_session_refractory<V: SessionVisitor>(
             v.prepare_nwb(&provider)?;
             let starting_time = provider.starting_time();
             let metrics = provider.quality_metrics().clone();
-            let (mut session, mut ctx) =
-                open_file_backed(open, provider, &path, "nwb", sorrel_io::Backend::Nwb)?;
+            let (mut session, mut ctx) = open_file_backed(
+                open,
+                provider,
+                &path,
+                "nwb",
+                sorrel_io::Backend::Nwb,
+                read_only,
+            )?;
             ctx.nwb_start_time = starting_time;
             ctx.remote = is_remote(open.root());
             ctx.metrics = metrics;
@@ -1010,8 +1053,14 @@ fn with_session_refractory<V: SessionVisitor>(
                     dat_path: open.dat.clone(),
                 },
             )?;
-            let (mut session, ctx) =
-                open_file_backed(open, provider, &path, "rez", sorrel_io::Backend::Ks4Rez)?;
+            let (mut session, ctx) = open_file_backed(
+                open,
+                provider,
+                &path,
+                "rez",
+                sorrel_io::Backend::Ks4Rez,
+                read_only,
+            )?;
             session
                 .set_refractory(refractory)
                 .map_err(anyhow::Error::msg)?;
@@ -1049,9 +1098,14 @@ fn new_session<P: DataProvider>(
 fn open_kilosort(
     open: &OpenArgs,
     params: KilosortOpenParams,
+    read_only: bool,
 ) -> Result<(Session<KilosortProvider>, OpenCtx<KilosortProvider>)> {
     let root = open.root().to_path_buf();
-    let mut session = sorrel_data::open_phy(&root, params, &journal_opts(open))?;
+    let mut session = if read_only {
+        sorrel_data::open::open_phy_read_only(&root, params, &journal_opts(open))?
+    } else {
+        sorrel_data::open_phy(&root, params, &journal_opts(open))?
+    };
     if let Some(flag) = &open.sorter {
         session.set_sorter(flag.clone());
     }
@@ -1094,7 +1148,7 @@ fn run_share(open: &OpenArgs, port: u16, relay: Option<sorrel_remote::Multiaddr>
         // into RAM); add them when someone needs to share one.
         bail!("remote share supports kilosort/phy datasets");
     }
-    let (mut session, ctx) = open_kilosort(open, kilosort_open_params(open)?)?;
+    let (mut session, ctx) = open_kilosort(open, kilosort_open_params(open)?, false)?;
     session
         .set_refractory(refractory)
         .map_err(anyhow::Error::msg)?;
@@ -1188,6 +1242,7 @@ fn open_file_backed<P>(
     path: &Path,
     fallback_stem: &str,
     backend: sorrel_io::Backend,
+    read_only: bool,
 ) -> Result<(Session<P>, OpenCtx<P>)>
 where
     P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
@@ -1198,17 +1253,21 @@ where
         &parent,
         file_journal_stem(path, fallback_stem, backend),
     );
-    if backend == sorrel_io::Backend::Neuralynx {
+    if !read_only && backend == sorrel_io::Backend::Neuralynx {
         validate_ntt_journal(path, &journal_path)?;
     }
     let baseline = baseline_hash(&provider.identity_bytes());
-    let journal = open_journal(
-        open,
-        &journal_path,
-        baseline,
-        provider.n_clusters(),
-        backend,
-    )?;
+    let journal = if read_only {
+        Journal::open_read_only(&journal_path, baseline, provider.n_clusters())?
+    } else {
+        open_journal(
+            open,
+            &journal_path,
+            baseline,
+            provider.n_clusters(),
+            backend,
+        )?
+    };
     let session = new_session(provider, journal, open, backend);
     let positions = session.provider.channel_positions().to_vec();
     let shanks = session.provider.channel_shanks().to_vec();
@@ -3309,6 +3368,26 @@ fn main() -> Result<()> {
             (None, false) => run_mcp_active(open.refractory),
         },
         Some(Cmd::Describe { open, json }) => with_session(&open, Describe { json }),
+        #[cfg(feature = "web-review")]
+        Some(Cmd::Review {
+            open,
+            bind,
+            open_browser,
+        }) => {
+            let mut adapter = None;
+            with_session(
+                &open,
+                review::ReviewVisitor {
+                    adapter: &mut adapter,
+                    root: open.root(),
+                },
+            )?;
+            review::run_review_server(
+                adapter.context("no review snapshot was built")?,
+                bind,
+                open_browser,
+            )
+        }
         Some(Cmd::Report {
             open,
             out,
