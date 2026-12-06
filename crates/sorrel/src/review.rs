@@ -1,11 +1,19 @@
 //! Materialize a public, read-only snapshot before starting the HTTP server.
 
-use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use nexus_review::*;
 use rayon::prelude::*;
 use sorrel_data::{
-    auto_review::{AutoCurationResult, ClusterReviewItem, EvidenceFreshness, MergeAutoEvidence},
+    auto_review::{
+        contains_host_path, AutoCurationResult, ClusterReviewItem, EvidenceFreshness,
+        MergeAutoEvidence,
+    },
     qc_export::QcRow,
     report::{format_metric, render_cluster_svgs_read_only, ClusterSvgs, KPIS},
     Session,
@@ -21,11 +29,16 @@ pub fn build_review_adapter<P: DataProvider>(
     let result = AutoCurationResult::from_session(session, positions, label_str, save_dir);
     let items: Vec<_> = result.clusters.iter().map(item_row).collect();
     let advisory = freshness_advisory(&result.freshness);
+    let clusters_by_id: BTreeMap<_, _> = result
+        .clusters
+        .iter()
+        .map(|item| (item.cluster_id, item))
+        .collect();
     let groups: Vec<_> = result
         .merges
         .iter()
-        .zip(result.clusters.iter().filter(|item| item.is_merged))
-        .map(|(merge, item)| {
+        .filter_map(|merge| {
+            let item = clusters_by_id.get(&merge.cluster_id)?;
             let mut provenance = Vec::new();
             if merge.accepted_by_auto {
                 provenance.push("Accepted in auto curation".into());
@@ -42,7 +55,7 @@ pub fn build_review_adapter<P: DataProvider>(
                     .map(|name| format!("Preset: {}", public_text(name))),
             );
             let (verdicts, reasons) = merge_verdicts(&merge.merge_evidence);
-            ReviewGroup {
+            Some(ReviewGroup {
                 id: merge.cluster_id.to_string(),
                 target_item_id: item.cluster_id.to_string(),
                 member_ids: merge
@@ -54,7 +67,7 @@ pub fn build_review_adapter<P: DataProvider>(
                 provenance,
                 summary: (!verdicts.is_empty()).then(|| verdicts.join(" · ")),
                 reasons,
-            }
+            })
         })
         .collect();
     let groups_by_id: BTreeMap<_, _> = groups
@@ -289,10 +302,10 @@ fn nonempty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.into())
 }
 
-// Drop the entire free-text field when it could contain a path, including
-// relative paths and paths quoted with spaces.
+// Drop the entire free-text field when it looks like a filesystem path,
+// while preserving scientific units and ratios such as `spikes/s` or `peak/trough`.
 fn public_text(text: &str) -> &str {
-    if text.contains(['/', '\\']) {
+    if contains_host_path(text) {
         "[path redacted]"
     } else {
         text
@@ -823,6 +836,19 @@ impl super::SessionVisitor for ReviewVisitor<'_> {
     }
 }
 
+fn browser_url(addr: SocketAddr) -> String {
+    let target = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+        }
+        _ => addr,
+    };
+    format!("http://{target}")
+}
+
 pub fn run_review_server(
     adapter: SnapshotReviewAdapter,
     bind: SocketAddr,
@@ -830,20 +856,24 @@ pub fn run_review_server(
 ) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let server = nexus_review::serve(Arc::new(adapter), bind).await?;
+        let bound = server.addr();
         let url = server.url();
-        if !bind.ip().is_loopback() {
-            eprintln!("Warning: this read-only server has no authentication; anyone who can reach {bind} can inspect the review.");
+        if !bound.ip().is_loopback() {
+            eprintln!("Warning: this read-only server has no authentication; anyone who can reach {bound} can inspect the review.");
         }
         println!("{url}");
         if open_browser {
+            let open_url = browser_url(bound);
             let result = std::thread::Builder::new().spawn(move || {
                 use std::process::Command;
                 #[cfg(target_os = "windows")]
-                let result = Command::new("cmd").args(["/C", "start", "", &url]).status();
+                let result = Command::new("cmd")
+                    .args(["/C", "start", "", &open_url])
+                    .status();
                 #[cfg(target_os = "macos")]
-                let result = Command::new("open").arg(&url).status();
+                let result = Command::new("open").arg(&open_url).status();
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let result = Command::new("xdg-open").arg(&url).status();
+                let result = Command::new("xdg-open").arg(&open_url).status();
                 match result {
                     Ok(status) if status.success() => {}
                     Ok(status) => eprintln!("Could not open the review URL: {status}"),

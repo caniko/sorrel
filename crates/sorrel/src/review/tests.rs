@@ -85,10 +85,10 @@ fn review_http_shows_only_public_read_only_results() -> anyhow::Result<()> {
         "units": {
             "41": {"members": [14, 19], "bombcell": "good", "unitrefine": "good", "unitrefine_probability": 0.94},
             "27": {"members": [27], "llm_input": "PRIVATE_UNIT_PROMPT",
-                   "llm": {"label": "mua", "confidence": 0.62, "reasons": ["drift", "PRIVATE_UNIT_PROMPT", format!("source: {}", dir.path().display()), "see recordings/private.npy"]}},
+                   "llm": {"label": "mua", "confidence": 0.62, "reasons": ["drift", "12.5 spikes/s and clean peak/trough ratio", "PRIVATE_UNIT_PROMPT", format!("source: {}", dir.path().display()), "see recordings/private.npy"]}},
         },
         "merges": [
-            {"units": [14, 19], "llm_input": "PRIVATE_MERGE_PROMPT", "verdict": {"merge": true, "confidence": 0.9, "reasons": ["ISI supports merge", "PRIVATE_MERGE_PROMPT"]}},
+            {"units": [14, 19], "llm_input": "PRIVATE_MERGE_PROMPT", "verdict": {"merge": true, "confidence": 0.9, "reasons": ["ISI/ACG supports merge", "PRIVATE_MERGE_PROMPT"]}},
         ],
     }).to_string())?;
 
@@ -168,6 +168,7 @@ fn review_http_shows_only_public_read_only_results() -> anyhow::Result<()> {
             for expected in [
                 "LLM Adjudication",
                 "Review Flags",
+                "12.5 spikes/s and clean peak/trough ratio",
                 "[path redacted]",
                 "rel=\"prev\"",
                 "rel=\"next\"",
@@ -184,7 +185,7 @@ fn review_http_shows_only_public_read_only_results() -> anyhow::Result<()> {
                 "19",
                 "Accepted in auto curation",
                 "Preset: slay",
-                "ISI supports merge",
+                "ISI/ACG supports merge",
             ] {
                 assert!(
                     groups.contains(expected),
@@ -439,6 +440,24 @@ fn stale_freshness_note_is_scoped_per_cluster() -> anyhow::Result<()> {
     assert!(
         !note1.contains("Cluster 0"),
         "cluster 1 note should not dump Cluster 0 reasons: {note1}"
+    );
+    Ok(())
+}
+
+#[test]
+fn browser_url_maps_unspecified_bind_to_loopback() -> anyhow::Result<()> {
+    assert_eq!(
+        browser_url("0.0.0.0:8080".parse()?),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(browser_url("[::]:8080".parse()?), "http://[::1]:8080");
+    assert_eq!(
+        browser_url("127.0.0.1:4123".parse()?),
+        "http://127.0.0.1:4123"
+    );
+    assert_eq!(
+        browser_url("192.0.2.10:9000".parse()?),
+        "http://192.0.2.10:9000"
     );
     Ok(())
 }

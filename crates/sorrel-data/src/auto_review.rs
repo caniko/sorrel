@@ -315,14 +315,62 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().map(safe_text)
 }
 
-/// Free text can cite local files. Redact the whole field if it contains an
-/// absolute path so quoted paths with spaces cannot leak a suffix.
-fn contains_host_path(s: &str) -> bool {
-    s.split(|c: char| c.is_whitespace() || "'\"`([{<=>,:".contains(c))
-        .any(|word| {
-            word.len() > 1
-                && (word.starts_with('/') || word.starts_with('\\') || word.starts_with("~/"))
-        })
+/// Free text can cite local files. Redact the whole field if it contains a
+/// filesystem path so quoted paths with spaces cannot leak a suffix, while
+/// keeping scientific ratios and units (`spikes/s`, `peak/trough`, `µV/ms`).
+pub fn contains_host_path(s: &str) -> bool {
+    if s.contains('\\') {
+        return true;
+    }
+    s.split(|c: char| c.is_whitespace() || "'\"`([{<=>,:;".contains(c))
+        .any(token_looks_like_path)
+}
+
+fn token_looks_like_path(raw: &str) -> bool {
+    let token = raw.trim_end_matches(['.', ')', ']', '}', '>', ',', ';', '!', '?']);
+    if token.len() <= 1 {
+        return false;
+    }
+    // Absolute, home, dot-relative, or file URI paths (after splitting on `:`,
+    // `C:/...` becomes `/...` and `file:///...` becomes `///...`).
+    if token.starts_with('/')
+        || token.starts_with("~/")
+        || token.starts_with("./")
+        || token.starts_with("../")
+    {
+        return true;
+    }
+    let Some((head, tail)) = token.split_once('/') else {
+        return false;
+    };
+    if head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    // Multi-segment slash path like `data/session/ks4` (not a simple `a/b` ratio).
+    if tail.contains('/') {
+        return true;
+    }
+    // Relative path with a filename extension like `recordings/private.npy`,
+    // excluding numeric ratios such as `1/2.5` or `0.5/1.2`.
+    let head_is_num = head
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-'));
+    if head_is_num {
+        return false;
+    }
+    if let Some((stem, ext)) = tail.rsplit_once('.') {
+        let stem_ok = !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        let ext_ok = (1..=8).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic());
+        if stem_ok && ext_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -818,6 +866,11 @@ impl AutoCurationResult {
             let tags = session.tags(c);
             let original = *session.origin(c) == UnitOrigin::Auto;
             let label = session.label(c).map_or("unsorted", |l| label_str(&l));
+            let label = if contains_host_path(label) {
+                "[path redacted]"
+            } else {
+                label
+            };
             let is_redundant = tags.iter().any(|t| t == "redundant");
             let evidence_says_redundant = evidence.as_ref().is_some_and(|ev| {
                 numeric_lineage.as_deref().is_some_and(|nums| {
@@ -1206,11 +1259,6 @@ impl AutoCurationResult {
                     }),
                 });
             }
-            let label = if contains_host_path(label) {
-                "[path redacted]"
-            } else {
-                label
-            };
             *label_counts.entry(label).or_insert(0) += 1;
             clusters.push(ClusterReviewItem {
                 cluster_id: c.0,
@@ -3078,5 +3126,42 @@ mod tests {
         let result = AutoCurationResult::from_session(&session, None, label_str, Some(dir.path()));
         assert!(!result.merges[0].consensus);
         assert_eq!(result.merges[0].presets, ["slay"]);
+    }
+
+    #[test]
+    fn host_path_redaction_preserves_scientific_slashes() {
+        for path in [
+            "/home/private/recording",
+            "see /tmp/foo bar/baz.npy",
+            "C:\\Users\\can\\spikes",
+            "C:/Users/can/spikes",
+            "~/recordings/mouse1",
+            "./local/file",
+            "../parent/file",
+            "file:///data/rec.dat",
+            "see recordings/private.npy",
+            "check sorrel_auto/evidence.json.",
+            "nested data/mouse1/ks4",
+            "review:/tmp/secret",
+            "review:recordings/private.npy",
+        ] {
+            assert!(contains_host_path(path), "expected path redaction: {path}");
+        }
+        for prose in [
+            "firing rate 12.5 spikes/s",
+            "peak/trough ratio = 0.85",
+            "amplitude 45 µV/ms",
+            "Bombcell/UnitRefine agree",
+            "good/MUA border",
+            "waveform/ACG clean",
+            "1/2.5 ms refractory ratio",
+            "SpikeInterface/UnitRefine_sua_mua_classifier",
+            "ratio 3/4.",
+        ] {
+            assert!(
+                !contains_host_path(prose),
+                "scientific slash should stay readable: {prose}"
+            );
+        }
     }
 }
