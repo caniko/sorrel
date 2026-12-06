@@ -163,6 +163,7 @@ or `src:human`. The two are independent, and the `src:*` tags are unchanged.
   list the clusters with the most review tags first. The filter box matches
   tags as well as ids, e.g. `merged`, `src:llm` or `bc:snr`.
 - **HTML:** `sorrel report DIR --tag review: --out review.html`.
+- **Web:** `sorrel review DIR` serves the final result read-only on loopback.
 - **Agents:** `sorrel mcp` adds `list_clusters {"tag": "review:"}`,
   `evidence {"cluster": N}` (the classifier outputs and Claude verdicts) and
   `tag`, so an MCP client can go through the queue with the same evidence.

@@ -33,6 +33,14 @@ env_logger.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 serde_json.workspace = true
+nexus-review = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+tokio = { version = "1", default-features = false, features = [
+  "rt-multi-thread",
+  "net",
+  "signal",
+  "sync",
+], optional = true }
 same-file = { version = "1.0", optional = true }
 serde = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
@@ -46,7 +54,8 @@ rand = { version = "0.9", optional = true }
 eframe = { workspace = true, features = ["wayland", "x11"] }
 
 [features]
-default = ["phy-export", "hdf5", "zarr", "dandi"]
+default = ["phy-export", "hdf5", "zarr", "dandi", "web-review"]
+web-review = ["dep:nexus-review", "dep:rayon", "dep:tokio"]
 # `sorrel export-phy`, the serve tool and the GUI button.
 phy-export = ["sorrel-data/phy-export"]
 hdf5 = ["sorrel-io/hdf5", "sorrel-data/hdf5", "dep:same-file"]
@@ -60,7 +69,9 @@ dev = ["sorrel-data/dev", "dep:serde", "dep:blake3", "dep:tempfile", "dep:rand"]
 embed-resource = "3"
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false }
 tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/{ version }/sorrel-{ version }-aarch64-darwin.tar.gz"

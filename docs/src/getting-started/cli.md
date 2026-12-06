@@ -33,6 +33,7 @@ Neuralynx tetrode file (`*.ntt`). Builds with
 | `rescue <DATA_DIR> [--apply] [--save] [OPTIONS]`                                                                              | Matched-filter rescue of spikes the sorter missed from existing units (FDR-controlled); a dry run unless `--apply`. See [Spike rescue](../usage/rescue.md).                                                                                                          |
 | `describe <DATA_DIR> [--json]`                                                                                                | Print a dataset summary like phy's `template-describe`: data file, dtype, sample rate, duration, channels, spikes, clusters per group, templates, PC features, custom labels and the undo history. `--json` prints it as JSON.                                       |
 | `report <DATA_DIR> [--out FILE] [--clusters IDS] [--label L] [--tag PREFIX]`                                                  | Self-contained HTML: an overview table, then one card per cluster with headline metrics, tags, template on its strongest channels, ISI (linear and log), ACG, amplitude over time and every metric; prints cleanly to PDF. `--tag review:` renders the review queue. |
+| `review <DATA_DIR> [--bind ADDR] [--open]`                                                                                    | Read-only web view of the final automatic curation: cluster metrics, plots, evidence and merged-unit groups. Binds to loopback by default; never writes. See [Review](#review).                                                                                      |
 | `share <DATA_DIR> [--port N \| --relay ADDR]`                                                                                 | Host this dataset for a remote curator (see [Remote curation](../usage/remote.md)).                                                                                                                                                                                  |
 | `join <CODE> [--direct ADDR \| --relay ADDR] [--into DIR]`                                                                    | Join a shared session as the remote curator.                                                                                                                                                                                                                         |
 | `mcp [<DATA_DIR>] [OPTIONS]`                                                                                                  | MCP over stdio for agents and notebooks: metrics, suggestions, SVG plots, journaled relabel / merge / split / undo / save, proposals. Without `<DATA_DIR>` it attaches to the GUI's active tab or the only running host; see [Agents](../usage/agents.md).           |
@@ -92,6 +93,14 @@ exits non-zero on error. `--raw` prints the JSON-RPC response instead.
 ```bash
 sorrel call ks4/ metrics '{"cluster": 12}'
 ```
+
+## Review
+
+`sorrel review <DATA_DIR>` serves the final result of `sorrel auto` as a
+read-only web page. It binds to loopback by default (`--bind` changes the
+address; `--open` launches a browser) and replays the journal in memory without
+writing to the dataset, journal or cache. Cluster pages show metrics, plots and
+the auto-curation evidence for each unit; the groups view lists merged units.
 
 ## MCP tools and config
 

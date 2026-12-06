@@ -2,6 +2,8 @@
 //! `DataProvider`, so the entire state machine specialises per backend.
 
 #[cfg(feature = "native")]
+pub mod auto_review;
+#[cfg(feature = "native")]
 pub mod axis_split;
 pub mod blind;
 #[cfg(feature = "native")]

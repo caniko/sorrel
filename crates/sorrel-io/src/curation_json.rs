@@ -90,15 +90,24 @@ pub struct CurationImport {
 /// them and silently dropping them would misrepresent the document.
 #[cfg(feature = "native-io")]
 pub fn read_curation(path: &Path) -> anyhow::Result<CurationImport> {
-    use anyhow::{bail, Context};
+    use anyhow::Context;
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let doc: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    parse_curation_value(&doc, &path.display().to_string())
+}
+
+/// Parse an already-decoded SpikeInterface `curation.json` document.
+#[cfg(feature = "native-io")]
+pub fn parse_curation_value(
+    doc: &serde_json::Value,
+    source_name: &str,
+) -> anyhow::Result<CurationImport> {
+    use anyhow::{bail, Context};
     if doc.is_array() {
         bail!(
-            "{}: a sequential curation list (a history with merges or splits) cannot be \
-             replayed from JSON; apply it in SpikeInterface or export phy instead",
-            path.display()
+            "{source_name}: a sequential curation list (a history with merges or splits) cannot be \
+             replayed from JSON; apply it in SpikeInterface or export phy instead"
         );
     }
     let non_empty = |k: &str| {
@@ -107,10 +116,7 @@ pub fn read_curation(path: &Path) -> anyhow::Result<CurationImport> {
             .is_some_and(|a| !a.is_empty())
     };
     if non_empty("splits") || non_empty("removed") || non_empty("removed_units") {
-        bail!(
-            "{}: splits/removed units are not importable",
-            path.display()
-        );
+        bail!("{source_name}: splits/removed units are not importable");
     }
     let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
         v.and_then(|v| v.as_array())
@@ -159,7 +165,7 @@ pub fn read_curation(path: &Path) -> anyhow::Result<CurationImport> {
             .unwrap_or(None);
         match ids {
             Some(ids) if ids.len() >= 2 => out.merges.push(ids),
-            _ => bail!("{}: malformed merge group {group}", path.display()),
+            _ => bail!("{source_name}: malformed merge group {group}"),
         }
     }
     Ok(out)

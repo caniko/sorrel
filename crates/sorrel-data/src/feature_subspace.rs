@@ -145,6 +145,17 @@ pub fn collect_pc_subspace<P: DataProvider>(
     channel_idx: usize,
     max_background: usize,
 ) -> Option<PcSubspace> {
+    collect_pc_subspace_with_cache(session, cluster, d_pcs, channel_idx, max_background, true)
+}
+
+pub(crate) fn collect_pc_subspace_with_cache<P: DataProvider>(
+    session: &Session<P>,
+    cluster: ClusterId,
+    d_pcs: usize,
+    channel_idx: usize,
+    max_background: usize,
+    _use_cache: bool,
+) -> Option<PcSubspace> {
     let (n_pcs, n_chans) = session.pc_shape();
     if n_pcs == 0 || n_chans == 0 || d_pcs == 0 || d_pcs > n_pcs || channel_idx >= n_chans {
         return None;
@@ -155,23 +166,28 @@ pub fn collect_pc_subspace<P: DataProvider>(
         return None;
     }
     #[cfg(feature = "native")]
-    let (cluster_spike_count, cluster_spike_fingerprint) =
-        cluster_spike_fingerprint(session, cluster);
+    let cache = session
+        .cache_dataset_dir()
+        .filter(|_| _use_cache)
+        .map(|dir| {
+            let (cluster_spike_count, cluster_spike_fingerprint) =
+                cluster_spike_fingerprint(session, cluster);
+            let key = pc_subspace::key(pc_subspace::KeyParts {
+                session_identity: &session.provider.identity_bytes(),
+                n_spikes_total: spike_clusters.len() as u64,
+                cluster,
+                cluster_spike_count,
+                cluster_spike_fingerprint,
+                d_pcs,
+                channel_idx,
+                max_background,
+            });
+            (dir, key)
+        });
     #[cfg(feature = "native")]
-    let cache_key = pc_subspace::key(pc_subspace::KeyParts {
-        session_identity: &session.provider.identity_bytes(),
-        n_spikes_total: session.spike_clusters_global().len() as u64,
-        cluster,
-        cluster_spike_count,
-        cluster_spike_fingerprint,
-        d_pcs,
-        channel_idx,
-        max_background,
-    });
-    #[cfg(feature = "native")]
-    if let Some(dataset_dir) = session.cache_dataset_dir() {
+    if let Some((dataset_dir, cache_key)) = &cache {
         if let Ok(store) = CacheStore::open(dataset_dir) {
-            match store.get::<CachedPcSubspace>(&cache_key) {
+            match store.get::<CachedPcSubspace>(cache_key) {
                 Ok(Some(cached)) if cached.algo_version.to_native() == PC_SUBSPACE_ALGO_VERSION => {
                     log::debug!(
                         "cache hit {}/{}",
@@ -279,7 +295,7 @@ pub fn collect_pc_subspace<P: DataProvider>(
         d: d_pcs,
     };
     #[cfg(feature = "native")]
-    if let Some(dataset_dir) = session.cache_dataset_dir() {
+    if let Some((dataset_dir, cache_key)) = cache {
         match CacheStore::open(dataset_dir) {
             Ok(store) => {
                 let value = CachedPcSubspace {

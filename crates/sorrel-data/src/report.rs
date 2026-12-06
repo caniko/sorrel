@@ -62,7 +62,7 @@ const AMP_TIME_BINS: usize = 24;
 
 /// Headline numbers: (heading, metric column, unit). The card's tiles and
 /// the overview table's columns.
-const KPIS: [(&str, &str, &str); 8] = [
+pub const KPIS: [(&str, &str, &str); 8] = [
     ("spikes", "n_spikes", ""),
     ("rate", "firing_rate", "Hz"),
     ("SNR", "amplitude_snr", ""),
@@ -77,6 +77,26 @@ const KPIS: [(&str, &str, &str); 8] = [
 pub fn render_cluster_svgs<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
+) -> ClusterSvgs {
+    render_cluster_svgs_with(session, cluster, |bin, window| {
+        acg_or_compute(session, cluster, bin, window)
+    })
+}
+
+/// Render plots without reading or populating a disk cache.
+pub fn render_cluster_svgs_read_only<P: DataProvider>(
+    session: &Session<P>,
+    cluster: ClusterId,
+) -> ClusterSvgs {
+    render_cluster_svgs_with(session, cluster, |bin, window| {
+        crate::cache::correlograms::acg_uncached(session.spike_times(cluster), bin, window)
+    })
+}
+
+fn render_cluster_svgs_with<P: DataProvider>(
+    session: &Session<P>,
+    cluster: ClusterId,
+    acg: impl FnOnce(u32, u32) -> Vec<u32>,
 ) -> ClusterSvgs {
     let sr = session.provider.sample_rate().max(1.0);
     let window = (WINDOW_S * sr) as u32;
@@ -106,7 +126,7 @@ pub fn render_cluster_svgs<P: DataProvider>(
 
     let spikes = session.spike_times(cluster);
     let isi = isi_histogram(spikes, window as u64, (window / bin) as usize);
-    let acg = acg_or_compute(session, cluster, bin, window);
+    let acg = acg(bin, window);
     let amps = session.spike_amplitudes(cluster);
     let span = session.unit_span(cluster);
     ClusterSvgs {
@@ -368,7 +388,7 @@ fn svg_amplitude_iqr(times: &[SampleIndex], amps: &[f32], span: &SessionSpan) ->
 
 /// A metric for display: `–` for missing, integers bare, otherwise about
 /// three significant digits.
-fn num(v: f32) -> String {
+pub fn format_metric(v: f32) -> String {
     if !v.is_finite() {
         return "–".into();
     }
@@ -383,6 +403,23 @@ fn num(v: f32) -> String {
         a => ((-a.log10().floor()) as usize + 2).min(6),
     };
     format!("{v:.decimals$}")
+}
+
+/// Compact waveform and footprint metrics; unavailable values are omitted.
+pub fn shape_summary(row: &QcRow) -> String {
+    [
+        ("trough→peak ", "trough_to_peak_ms", " ms"),
+        ("half-width ", "half_width_ms", " ms"),
+        ("", "n_active_channels", " active ch"),
+        ("y ", "y_um", " µm"),
+    ]
+    .into_iter()
+    .filter_map(|(pre, key, post)| {
+        let v = row.get(key).filter(|v| v.is_finite())?;
+        Some(format!("{pre}{}{post}", format_metric(v)))
+    })
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 struct Tag {
@@ -473,20 +510,13 @@ where
                         text: t.clone(),
                     })
                     .collect(),
-                kpis: KPIS.iter().map(|(_, m, _)| num(get(m))).collect(),
-                shape: [
-                    ("trough→peak ", "trough_to_peak_ms", " ms"),
-                    ("half-width ", "half_width_ms", " ms"),
-                    ("", "n_active_channels", " active ch"),
-                    ("y ", "y_um", " µm"),
-                ]
-                .iter()
-                .filter(|(_, m, _)| get(m).is_finite())
-                .map(|(pre, m, post)| format!("{pre}{}{post}", num(get(m))))
-                .collect::<Vec<_>>()
-                .join(" · "),
+                kpis: KPIS.iter().map(|(_, m, _)| format_metric(get(m))).collect(),
+                shape: shape_summary(row),
                 svgs: render_cluster_svgs(session, c),
-                metrics: QcRow::METRICS.iter().map(|&m| (m, num(get(m)))).collect(),
+                metrics: QcRow::METRICS
+                    .iter()
+                    .map(|&m| (m, format_metric(get(m))))
+                    .collect(),
             }
         })
         .collect();
@@ -502,8 +532,10 @@ where
     Page {
         kpis: &KPIS,
         counts,
-        sample_rate_khz: num(sr / 1000.0),
-        duration_min: num(session.provider.session_span().duration_samples() as f32 / sr / 60.0),
+        sample_rate_khz: format_metric(sr / 1000.0),
+        duration_min: format_metric(
+            session.provider.session_span().duration_samples() as f32 / sr / 60.0,
+        ),
         cards,
         version: env!("CARGO_PKG_VERSION"),
     }
@@ -754,11 +786,11 @@ mod tests {
         assert_eq!(dots.matches('M').count(), MAX_DOTS);
         assert_eq!(
             [
-                num(f32::NAN),
-                num(2523.0),
-                num(0.4567),
-                num(17.83),
-                num(0.0336)
+                format_metric(f32::NAN),
+                format_metric(2523.0),
+                format_metric(0.4567),
+                format_metric(17.83),
+                format_metric(0.0336)
             ],
             ["–", "2523", "0.457", "17.8", "0.0336"]
         );

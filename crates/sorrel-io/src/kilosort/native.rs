@@ -142,8 +142,22 @@ impl std::fmt::Debug for KilosortOpenParams {
 
 impl KilosortProvider {
     pub fn open(root: impl AsRef<Path>, overrides: KilosortOpenParams) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
-        roll_forward_pending(&root)?;
+        let root = root.as_ref();
+        roll_forward_pending(root)?;
+        Self::open_read_only(root, overrides)
+    }
+
+    /// Open without completing interrupted writes.
+    pub fn open_read_only(root: &Path, overrides: KilosortOpenParams) -> Result<Self> {
+        let root = root.to_path_buf();
+        let pending = root.join(REWRITE_PENDING);
+        match std::fs::symlink_metadata(&pending) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("check {}", pending.display()));
+            }
+            Ok(_) => bail!("a phy rewrite is pending; open normally to recover before review"),
+        }
         // Every curation file is read as the sort left it: a file sorrel has
         // since saved over comes from the root snapshot (see `RootView`).
         let view = RootView::open(&root)?;
