@@ -131,8 +131,8 @@
               };
             }
           ];
-          # sorrel's #[cfg(windows)] paths and the save tests need a real
-          # Windows run; the Nix tests above only cover Linux.
+          # sorrel's #[cfg(windows)] / #[cfg(target_os = "macos")] paths and
+          # the save tests need real OS runs; the Nix tests above only cover Linux.
           native_tests = [
             {
               id = "windows";
@@ -150,6 +150,14 @@
               '';
               env.SORREL_REQUIRE_GPU = "1";
               timeout_minutes = 90;
+            }
+            {
+              id = "macos";
+              runner = "macos-15";
+              # Exercise macOS-only extended ACL checks, XDG fallback, and
+              # POSIX sidecar subprocess handling without needing Nix/SDK closures.
+              args = "-p sorrel --bin sorrel --no-default-features --locked rerun::tests::";
+              timeout_minutes = 30;
             }
           ];
           # Public caches only; the private macOS SDK cache is a release concern.

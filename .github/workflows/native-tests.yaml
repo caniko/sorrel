@@ -49,6 +49,27 @@ jobs:
           SORREL_REQUIRE_GPU: "1"
         run: cargo test --workspace --locked --no-fail-fast
 
+  native-test-macos:
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+
+      - name: Native tests macos
+        shell: bash
+        timeout-minutes: 30
+        run: cargo test -p sorrel --bin sorrel --no-default-features --locked rerun::tests::
+
   changes:
     name: Classify changed paths
     runs-on: ubuntu-latest

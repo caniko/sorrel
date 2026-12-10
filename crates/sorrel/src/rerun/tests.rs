@@ -861,10 +861,7 @@ fn windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails() 
     let wrapper = base.path().join("lupin-mock.cmd");
     fs::write(
         &wrapper,
-        format!(
-            "@echo off\r\ncopy /y \"{}\" \"%~6\" >nul\r\n",
-            response_path.display()
-        ),
+        "@echo off\r\ncopy /y \"%SORREL_TEST_MOCK_RESPONSE%\" \"%~6\" >nul\r\n",
     )
     .unwrap();
 
@@ -875,6 +872,7 @@ fn windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails() 
             "rerun::tests::windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails",
         ])
         .env(CHILD, "1")
+        .env("SORREL_TEST_MOCK_RESPONSE", &response_path)
         .env("PATH", "")
         .env_remove("SORREL_PYTHON")
         .env_remove("SORREL_SORTER_PYTHON");
@@ -892,6 +890,37 @@ fn windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails() 
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_relative_path_entry_preserves_trailing_space_and_long_job_dir_allocation() {
+    let resolved_space = windows_job::resolve_relative_path_entry(Path::new(r".\trail ")).unwrap();
+    assert_eq!(
+        resolved_space.file_name(),
+        Some(std::ffi::OsStr::new("trail "))
+    );
+    let resolved_dot = windows_job::resolve_relative_path_entry(Path::new(r".\trail.")).unwrap();
+    assert_eq!(
+        resolved_dot.file_name(),
+        Some(std::ffi::OsStr::new("trail."))
+    );
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+    let mut deep_root = base.path().to_path_buf();
+    while deep_root.as_os_str().len() < 230 {
+        deep_root.push("long_segment_0123456789");
+    }
+    let prepared = JobDir::prepare_trusted_root(&deep_root).unwrap();
+    let job = JobDir::allocate_in(&prepared, 99, false).unwrap();
+    assert!(
+        job.path.as_os_str().len() > 248,
+        "expected >248-char job path, got {} ({})",
+        job.path.as_os_str().len(),
+        job.path.display()
+    );
+    assert!(job.path.is_dir());
 }
 
 #[cfg(unix)]
