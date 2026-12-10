@@ -1,0 +1,859 @@
+use super::*;
+use crate::rehome_view::rehome_view;
+use egui_kittest::{kittest::Queryable, Harness};
+use sorrel_data::command::Method;
+use sorrel_data::rerun::{
+    RerunOutputPayload, RerunOutputProvenance, RerunOutputUnit, RerunPlan, RerunPlanConfig,
+};
+use sorrel_data::sorters::{
+    ComputeDevice, GpuRuntimeInfo, PreprocessingOwner, SorterAvailability, SorterId,
+    SorterProbeReport,
+};
+use sorrel_io::{RawFile, SampleIndex, TraceDtype, TraceSamples, TraceSlice};
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const DONOR: ClusterId = ClusterId(0);
+const DEST: ClusterId = ClusterId(1);
+const CHANNELS: usize = 9;
+const FRAMES: usize = 12_000;
+
+struct Fixture {
+    times: [Vec<SampleIndex>; 2],
+    trace: Vec<f32>,
+    raw: Option<tempfile::NamedTempFile>,
+    sample_rate: f32,
+    has_positions: bool,
+    has_shanks: bool,
+}
+
+impl DataProvider for Fixture {
+    type Label = u8;
+
+    fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    fn n_channels(&self) -> u32 {
+        CHANNELS as u32
+    }
+
+    fn n_samples(&self) -> SampleIndex {
+        SampleIndex(FRAMES as u64)
+    }
+
+    fn n_clusters(&self) -> u32 {
+        2
+    }
+
+    fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+        self.times.get(c.idx()).map_or(&[], Vec::as_slice)
+    }
+
+    fn initial_labels(&self) -> Vec<Self::Label> {
+        vec![0; 2]
+    }
+
+    fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+        let lo = (start.0 as usize).min(FRAMES);
+        let hi = (lo + len as usize).min(FRAMES);
+        TraceSlice {
+            start,
+            n_channels: CHANNELS as u32,
+            samples: TraceSamples::F32(&self.trace[lo * CHANNELS..hi * CHANNELS]),
+        }
+    }
+
+    fn raw_file(&self) -> Option<RawFile> {
+        Some(RawFile {
+            path: self
+                .raw
+                .as_ref()
+                .map_or_else(PathBuf::new, |file| file.path().to_path_buf()),
+            dtype: TraceDtype::F32,
+            offset: 0,
+            hp_filtered: true,
+        })
+    }
+}
+
+impl ApplyPhyLabel for Fixture {
+    fn label_from_op(op: PhyLabelOp) -> u8 {
+        op as u8
+    }
+}
+
+impl HasGeometry for Fixture {
+    fn channel_positions(&self) -> &[[f32; 2]] {
+        if !self.has_positions {
+            return &[];
+        }
+        &[
+            [0., 90.],
+            [0., 30.],
+            [0., 120.],
+            [0., 60.],
+            [0., 150.],
+            [0., 0.],
+            [0., 180.],
+            [0., 0.],
+            [0., 30.],
+        ]
+    }
+
+    fn channel_shanks(&self) -> &[u32] {
+        if self.has_shanks {
+            &[0, 0, 0, 0, 0, 0, 0, 1, 1]
+        } else {
+            &[]
+        }
+    }
+}
+
+fn fixture(partial: bool) -> SorrelApp<Fixture> {
+    build_fixture(partial, false)
+}
+
+fn build_fixture(partial: bool, local_raw: bool) -> SorrelApp<Fixture> {
+    let train = |start: u64, count: u64, step: u64| {
+        (0..count)
+            .map(|i| SampleIndex(start + i * step))
+            .collect::<Vec<_>>()
+    };
+    let matching = train(1_031, 12, 150);
+    let dest = train(1_081, 32, 75);
+    let remaining = if partial {
+        train(1_065, 12, 150)
+    } else {
+        Vec::new()
+    };
+    let mut rng = 9343583_u32;
+    let mut trace: Vec<_> = (0..FRAMES)
+        .flat_map(|t| {
+            let common = ((t % 11) as f32 - 5.0) * 0.2;
+            [(); CHANNELS].map(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                common + ((rng >> 24) as f32 - 127.5) * 0.0007
+            })
+        })
+        .collect();
+    for (&time, other) in matching
+        .iter()
+        .chain(&dest)
+        .map(|t| (t, false))
+        .chain(remaining.iter().map(|t| (t, true)))
+    {
+        let (wave, second) = if other {
+            ([0.0, 0.5, 0.1, -1.0, 0.4], 3)
+        } else {
+            ([0.0, -0.5, -1.0, 0.35, 0.2], 1)
+        };
+        for (i, w) in wave.into_iter().enumerate() {
+            let frame = (time.0 as usize + i - 2) * CHANNELS;
+            trace[frame + 5] += 5.0 * w;
+            trace[frame + second] += 5.0 * w * 0.45;
+        }
+    }
+    let mut donor = matching;
+    donor.extend(remaining);
+    donor.sort_unstable();
+    let raw = local_raw.then(|| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytemuck::cast_slice::<_, u8>(&trace)).unwrap();
+        file
+    });
+    let session = Session::in_memory(Fixture {
+        times: [donor, dest],
+        trace,
+        raw,
+        sample_rate: 10_000.0,
+        has_positions: true,
+        has_shanks: true,
+    });
+    let mut app = SorrelApp::new(session, |_| "unit");
+    app.selection.replace(DONOR);
+    app
+}
+
+fn draw_view(app: &mut SorrelApp<Fixture>, ui: &mut egui::Ui) {
+    let action = {
+        let session = app.host.read();
+        rehome_view(
+            ui,
+            &session,
+            app.selection.anchor(),
+            &mut app.rehome,
+            &app.host,
+            &mut app.brushes,
+        )
+    };
+    app.rehome.settle_test_job();
+    if let Some(action) = action {
+        app.apply_view_action(ViewAction::Rehome(action));
+    }
+}
+
+fn review_and_stage(app: &mut SorrelApp<Fixture>, partial: bool) {
+    let mut h = Harness::new_ui(|ui| draw_view(app, ui));
+    h.run_ok();
+    let verdict = if partial {
+        "Partial match"
+    } else {
+        "Whole match"
+    };
+    assert!(h.query_by_label(verdict).is_some());
+    h.get_by_label("Review").click();
+    h.run_ok();
+    let label = if partial {
+        "Split & merge (12/24 spikes) → #1"
+    } else {
+        "Merge all (12 spikes) → #1"
+    };
+    h.get_by_label(label).click();
+    h.run_ok();
+}
+
+fn confirm(app: &mut SorrelApp<Fixture>) {
+    assert!(app.pending_confirm.is_some());
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run_ui(input, |ui| app.show_confirm_dialog(ui.ctx()));
+    assert!(app.pending_confirm.is_none());
+}
+
+#[test]
+fn rehome_review_and_confirm_follow_destination_for_whole_and_partial() {
+    for partial in [false, true] {
+        let mut app = fixture(partial);
+        review_and_stage(&mut app, partial);
+        assert_eq!(app.selection.as_slice(), &[DONOR, DEST]);
+        if partial {
+            let brush = app.brushes.spikes.as_ref().unwrap();
+            assert_eq!(
+                brush.of(DONOR),
+                &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+            );
+        } else {
+            assert!(app.brushes.spikes.is_none());
+        }
+        assert_eq!(app.host.read().n_clusters(), 2);
+        assert_eq!(app.host.read().spike_times(DEST).len(), 32);
+        confirm(&mut app);
+        assert_eq!(app.selection.as_slice(), &[DEST]);
+        assert!(app.brushes.spikes.is_none());
+        let session = app.host.read();
+        let left: Vec<_> = if partial {
+            (0..12).map(|i| SampleIndex(1_065 + 150 * i)).collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(session.spike_times(DONOR), left);
+        assert_eq!(session.spike_times(DEST).len(), 44);
+        assert_eq!(session.n_clusters(), if partial { 3 } else { 2 });
+        assert!(session.spike_times(ClusterId(2)).is_empty());
+    }
+}
+
+#[test]
+fn rehome_confirm_rejects_stale_basis_without_changing_selection() {
+    let mut app = fixture(true);
+    review_and_stage(&mut app, true);
+    app.selection.replace(DEST);
+    app.host
+        .apply(
+            Actor::Human,
+            CurationCommand::Relabel {
+                cluster: DEST,
+                op: PhyLabelOp::SetGood,
+            },
+        )
+        .unwrap();
+    let before = app.host.read().version();
+    confirm(&mut app);
+    assert_eq!(app.host.read().version(), before);
+    assert_eq!(app.host.read().n_clusters(), 2);
+    assert_eq!(app.selection.as_slice(), &[DEST]);
+    assert_eq!(
+        app.rehome.stale_basis,
+        Some("shortlist, tags or metrics changed")
+    );
+    assert!(app.error.is_none());
+    // The failed edit refreshes the old donor even though focus is now on #1.
+    let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+    h.run_ok();
+    assert!(h.query_by_label("Donor #0 (24 spikes)").is_some());
+    assert!(h.query_by_label("Partial match").is_some());
+}
+
+const RERUN_SECTION: &str = "Second opinion (Local sorter)";
+const RUN_SORTER: &str = "Run local sorter (advisory)";
+const MATRIX_TITLE: &str = "Rerun Unit × Curated Unit";
+const CORE_MOVE: &str = "Apply core move (2 spikes → #1)";
+
+fn rerun_fixture(window: (u64, u64)) -> SorrelApp<Fixture> {
+    let mut app = build_fixture(true, true);
+    app.rehome
+        .rerun
+        .sync_basis(Some(DONOR), app.host.read().metrics_version());
+    *app.rehome.rerun.test_config() = RerunPlanConfig {
+        window_core: Some(window),
+        pad_sec: 0.02,
+        min_effective_pad_sec: 0.005,
+        min_core_sec: 0.002,
+        max_core_sec: 0.5,
+        ..Default::default()
+    };
+    app
+}
+
+fn output(plan: &RerunPlan) -> RerunOutputPayload {
+    let p = &plan.provenance;
+    let resolved_device = match p.requested_device {
+        ComputeDevice::Auto => ComputeDevice::Cpu,
+        device => device,
+    };
+    let unit = |unit_id, frames: &[u64]| RerunOutputUnit {
+        unit_id,
+        crop_frames: frames.iter().map(|&frame| frame - p.pad_start).collect(),
+        peak_raw_col: Some(5),
+    };
+    RerunOutputPayload {
+        provenance: RerunOutputProvenance {
+            plan_id: plan.plan_id().into(),
+            dataset_identity: p.dataset_identity.clone(),
+            raw_path: p.raw_path.clone(),
+            sample_rate_hz: p.sample_rate_hz,
+            channel_raw_cols: p.channels.iter().map(|c| c.raw_col).collect(),
+            segment_index: p.segment_index,
+            pad_start: p.pad_start,
+            pad_end: p.pad_end,
+            sorter: p.sorter,
+            requested_device: p.requested_device,
+            resolved_device,
+            preprocessing_owner: p.preprocessing_owner,
+            sorter_version: "test".into(),
+            effective_params_json: p
+                .sorter
+                .spec()
+                .build_effective_params(
+                    resolved_device,
+                    p.preprocessing_owner,
+                    p.already_highpassed,
+                    p.channels.len(),
+                    (p.pad_end - p.pad_start) as f64 / p.sample_rate_hz,
+                    &p.sorter_params_json,
+                )
+                .unwrap(),
+        },
+        units: vec![
+            unit(7, &[1031, 1073, 1120, 1181, 1231, 1331]),
+            unit(8, &[1156]),
+            unit(9, &[1350]),
+        ],
+    }
+}
+
+fn open_rerun(h: &mut Harness<'_, ()>) {
+    h.set_size(egui::vec2(960.0, 960.0));
+    h.run_ok();
+    assert!(h.query_by_label(RUN_SORTER).is_none());
+    h.get_by_label(RERUN_SECTION).click();
+    h.run_ok();
+    h.get_by_label(RUN_SORTER);
+}
+
+fn pick(h: &mut Harness<'_, ()>, current: &str, choice: &str) {
+    h.get_by_value(current).click();
+    h.run_ok();
+    h.get_by_label(choice).click();
+    h.run_ok();
+}
+
+#[test]
+fn rerun_sorter_specific_preflight_refuses_unverified_positions_and_vanilla_limits() {
+    let mut missing_positions = rerun_fixture((1000, 1300));
+    missing_positions
+        .host
+        .session()
+        .write()
+        .unwrap()
+        .provider
+        .has_positions = false;
+    missing_positions
+        .rehome
+        .rerun
+        .test_config()
+        .explicit_channels = Some(vec![5, 1, 3, 0]);
+
+    let low_rate = rerun_fixture((1000, 1300));
+    low_rate
+        .host
+        .session()
+        .write()
+        .unwrap()
+        .provider
+        .sample_rate = 12_000.0;
+
+    let mut too_few_contacts = rerun_fixture((1000, 1300));
+    too_few_contacts
+        .host
+        .session()
+        .write()
+        .unwrap()
+        .provider
+        .sample_rate = 20_000.0;
+    too_few_contacts
+        .rehome
+        .rerun
+        .test_config()
+        .explicit_channels = Some(vec![5, 1, 3, 7]);
+
+    for (app, sorter, error) in [
+        (
+            missing_positions,
+            "Kilosort4",
+            "Preflight: kilosort4 requires verified positions for every selected contact",
+        ),
+        (
+            low_rate,
+            "VanillaSort",
+            "Preflight: unsupported sorter configuration: vanillasort needs a sample rate above 12000 Hz; got 12000 Hz",
+        ),
+        (
+            too_few_contacts,
+            "VanillaSort",
+            "Preflight: unsupported sorter configuration: vanillasort needs at least 4 contacts per shank; shank 0 has 3",
+        ),
+    ] {
+        let mut app =
+            app.with_rerun_executor(Arc::new(|_, _| panic!("invalid preflight launched")));
+        let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+        open_rerun(&mut h);
+        pick(&mut h, "Lupin", sorter);
+        h.get_by_label(error);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        assert!(h.query_by_label("Cancel").is_none());
+    }
+}
+
+#[test]
+fn rerun_setting_changes_replan_and_discard_evidence() {
+    let app = rerun_fixture((1000, 1300));
+    let host = Arc::clone(&app.host);
+    let mut app = app.with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+    {
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        for (current, choice, summary) in [
+            (
+                "Auto",
+                "MPS",
+                "Sorter: Lupin · Requested: mps · Preprocessing: Sorter (recommended)",
+            ),
+            (
+                "Sorter (recommended)",
+                "Sorrel (300 Hz HP + CMR)",
+                "Sorter: Lupin · Requested: mps · Preprocessing: Sorrel (300 Hz HP + CMR)",
+            ),
+            (
+                "Lupin",
+                "Kilosort4",
+                "Sorter: Kilosort4 · Requested: auto · Preprocessing: Sorrel (300 Hz HP + CMR)",
+            ),
+        ] {
+            h.get_by_label(RUN_SORTER).click();
+            h.run_ok();
+            h.get_by_label(MATRIX_TITLE);
+            h.get_by_label(CORE_MOVE).click();
+            h.run_ok();
+            pick(&mut h, current, choice);
+            h.get_by_label(summary);
+            assert!(h.query_by_label(MATRIX_TITLE).is_none());
+            assert!(h.query_by_label(CORE_MOVE).is_none());
+        }
+        h.get_by_value("Auto").click();
+        h.run_ok();
+        assert!(h.query_by_label("MPS").is_none());
+        h.get_by_label("ROCm");
+    }
+    let version = host.read().version();
+    confirm(&mut app);
+    assert_eq!(host.read().version(), version);
+}
+
+fn probe_report() -> SorterProbeReport {
+    SorterProbeReport {
+        python_executable: None,
+        python_version: None,
+        spikeinterface_version: None,
+        gpu: GpuRuntimeInfo {
+            backend: "rocm".into(),
+            available: true,
+            device_count: 1,
+            devices: vec!["AMD Radeon Test".into()],
+            torch_version: None,
+            cuda_version: None,
+            hip_version: Some("test".into()),
+            mps_available: false,
+        },
+        sorters: vec![
+            SorterAvailability {
+                sorter: SorterId::Lupin,
+                available: true,
+                version: Some("test".into()),
+                supported_devices: vec![ComputeDevice::Cpu, ComputeDevice::Rocm(None)],
+                resolved_auto_device: Some(ComputeDevice::Rocm(None)),
+                error: None,
+            },
+            SorterAvailability {
+                sorter: SorterId::SpykingCircus2,
+                available: true,
+                version: Some("test".into()),
+                supported_devices: vec![ComputeDevice::Cpu],
+                resolved_auto_device: Some(ComputeDevice::Cpu),
+                error: None,
+            },
+            SorterAvailability {
+                sorter: SorterId::Kilosort4,
+                available: false,
+                version: None,
+                supported_devices: vec![],
+                resolved_auto_device: None,
+                error: Some("Kilosort4 is not installed".into()),
+            },
+        ],
+    }
+}
+
+#[test]
+fn rerun_probe_reports_runtime_and_sorter_availability_off_lock() {
+    let app = rerun_fixture((1000, 1300));
+    let host = Arc::clone(&app.host);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut app = app.with_sorter_probe_executor(Arc::new(move |_| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(probe_report())
+    }));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label("Probe sorters").click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        host.session().try_write().is_ok(),
+        "probe holds the session lock"
+    );
+    h.step();
+    h.get_by_label("Cancel probe");
+    release_tx.send(()).unwrap();
+    settle.set(true);
+    h.run_ok();
+    h.get_by_label("GPU: ROCm (AMD Radeon Test)");
+    h.get_by_label("GPU");
+    pick(&mut h, "Lupin", "Spyking Circus 2");
+    h.get_by_label("CPU only");
+    pick(&mut h, "Spyking Circus 2", "Kilosort4");
+    h.get_by_label("Unavailable");
+}
+
+#[test]
+fn rerun_probe_cancel_signals_executor_and_discards_late_report() {
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let (cancelled_tx, cancelled_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut app = rerun_fixture((1000, 1300)).with_sorter_probe_executor(Arc::new(move |cancel| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        cancelled_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
+        Ok(probe_report())
+    }));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label("Probe sorters").click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.step();
+    h.get_by_label("Cancel probe").click();
+    h.step();
+    h.step();
+    h.get_by_label("Cancelling probe…");
+    release_tx.send(()).unwrap();
+    assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    settle.set(true);
+    h.run_ok();
+    assert!(h.query_by_label("GPU: ROCm (AMD Radeon Test)").is_none());
+    assert!(h.query_by_label("Cancelling probe…").is_none());
+}
+
+#[test]
+fn rerun_preflight_explains_missing_local_raw_file_or_verified_shanks() {
+    let missing_shanks = rerun_fixture((1000, 1300));
+    missing_shanks
+        .host
+        .session()
+        .write()
+        .unwrap()
+        .provider
+        .has_shanks = false;
+    for (app, reason) in [
+        (
+            fixture(true),
+            "Preflight: rerun needs a local raw recording file accessible to the sorter",
+        ),
+        (
+            missing_shanks,
+            "Preflight: rerun requires verified shank metadata or explicit raw columns",
+        ),
+    ] {
+        let mut app =
+            app.with_rerun_executor(Arc::new(|_, _| panic!("invalid preflight launched")));
+        let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+        open_rerun(&mut h);
+        h.get_by_label(reason);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        assert!(h.query_by_label("Cancel").is_none());
+    }
+}
+
+#[test]
+fn rerun_preflight_shows_trim_and_uses_the_suggested_anchor_window() {
+    let mut app = rerun_fixture((0, 1060));
+    let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+    open_rerun(&mut h);
+    h.get_by_label("Local sorter runner is not configured in this host.");
+    h.get_by_label("Verified channels (7): 5, 1, 3, 0, 2, 4, 6");
+    h.get_by_label("Core: [0.005, 0.106) s · [50, 1060) frames");
+    h.get_by_label("Actual padding: left 0.005 s (50 frames), right 0.020 s (200 frames)");
+    h.get_by_label("Boundary trimmed");
+    h.get_by_label("Donor spikes in core: 1");
+    h.get_by_label("#1: Unassessable (0 anchors in core)");
+    h.get_by_label("Use anchor window").click();
+    h.run_ok();
+    h.get_by_label("Core: [0.106, 0.108) s · [1064, 1084) frames");
+    h.get_by_label("#1: Assessable (1 anchors)");
+    assert!(h.query_by_label("Use anchor window").is_none());
+}
+
+#[test]
+fn rerun_executes_off_lock_and_membership_change_invalidates_evidence_and_confirmation() {
+    let app = rerun_fixture((1000, 1300));
+    let host = Arc::clone(&app.host);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut app = app.with_rerun_executor(Arc::new(move |plan, _| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(output(plan))
+    }));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label(RUN_SORTER).click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        host.session().try_write().is_ok(),
+        "sorter holds the session lock"
+    );
+    release_tx.send(()).unwrap();
+    settle.set(true);
+    h.run_ok();
+    for label in [
+        "Lupin test · Resolved: cpu · Preprocessing: Sorter (recommended)",
+        MATRIX_TITLE,
+        "Rerun purity (M/|R|)",
+        "Curated recall (M/|U|)",
+        "Chance (exp / p95)",
+        "Total rerun units: 3 (2 in core)",
+        "Contested detections: 1",
+        "Unmatched rerun detections: 1",
+        "Applied global lag: 0 samples",
+        "40.0%",
+        "20.0%",
+        "100.0%",
+        "50.0%",
+    ] {
+        h.get_by_label(label);
+    }
+    h.get_by_label(CORE_MOVE).click();
+    h.run_ok();
+    let metrics_version = host.read().metrics_version();
+    host.apply(
+        Actor::Human,
+        CurationCommand::Split {
+            cluster: DONOR,
+            spike_idx: vec![1],
+            new_cluster: ClusterId(u32::MAX),
+            by: Method::Manual,
+        },
+    )
+    .unwrap();
+    assert_ne!(host.read().metrics_version(), metrics_version);
+    h.run_ok();
+    assert!(h.query_by_label(MATRIX_TITLE).is_none());
+    assert!(h.query_by_label(CORE_MOVE).is_none());
+    drop(h);
+    let before = host.read().version();
+    confirm(&mut app);
+    assert_eq!(host.read().version(), before);
+    assert_eq!(host.read().spike_times(DEST).len(), 32);
+}
+
+#[test]
+fn rerun_replanned_window_discards_evidence_without_a_membership_change() {
+    let mut app =
+        rerun_fixture((1000, 1300)).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+    {
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label(MATRIX_TITLE);
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+    }
+    app.rehome.rerun.test_config().window_core = Some((1020, 1060));
+    let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+    open_rerun(&mut h);
+    h.get_by_label(MATRIX_TITLE);
+    h.get_by_label("Refresh Preflight").click();
+    h.run_ok();
+    h.get_by_label("Core: [0.102, 0.106) s · [1020, 1060) frames");
+    assert!(h.query_by_label(MATRIX_TITLE).is_none());
+    drop(h);
+    confirm(&mut app);
+    assert_eq!(app.host.read().spike_times(DEST).len(), 32);
+}
+
+#[test]
+fn rerun_cancel_signals_the_executor_and_discards_late_output() {
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let (cancelled_tx, cancelled_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut app = rerun_fixture((1000, 1300)).with_rerun_executor(Arc::new(move |plan, cancel| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        cancelled_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
+        Ok(output(plan))
+    }));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label(RUN_SORTER).click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.step();
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(
+        h.query_by_label(RUN_SORTER).is_none(),
+        "cannot start a second worker during cancellation"
+    );
+    release_tx.send(()).unwrap();
+    assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    settle.set(true);
+    h.run_ok();
+    h.get_by_label(RUN_SORTER);
+    assert!(h.query_by_label(MATRIX_TITLE).is_none());
+}
+
+#[test]
+fn rerun_inspects_and_commits_only_matched_core_rows_and_follows_destination() {
+    let mut app =
+        rerun_fixture((1000, 1300)).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+    let config = app.rehome.rerun.test_config();
+    config.device = ComputeDevice::Rocm(None);
+    config.preprocessing_owner = PreprocessingOwner::Sorrel;
+    let host = Arc::clone(&app.host);
+    let before = host.read().spike_times(DONOR).to_vec();
+    {
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label("Lupin test · Resolved: rocm · Preprocessing: Sorrel (300 Hz HP + CMR)");
+        h.get_by_label("Inspect core rows").click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+    }
+    assert_eq!(app.selection.as_slice(), &[DONOR, DEST]);
+    assert_eq!(app.brushes.spikes.as_ref().unwrap().of(DONOR), &[0, 2]);
+    assert_eq!(host.read().spike_times(DONOR), before);
+    confirm(&mut app);
+    assert_eq!(app.selection.as_slice(), &[DEST]);
+    assert!(app.brushes.spikes.is_none());
+    let session = host.read();
+    let moved = [SampleIndex(1031), SampleIndex(1181)];
+    let left: Vec<_> = before.into_iter().filter(|t| !moved.contains(t)).collect();
+    assert_eq!(session.spike_times(DONOR), left);
+    assert!(moved.iter().all(|t| session.spike_times(DEST).contains(t)));
+    assert_eq!(session.spike_times(DEST).len(), 34);
+}

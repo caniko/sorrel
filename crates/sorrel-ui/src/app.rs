@@ -7,6 +7,7 @@ use crate::intent::{Intent, MoveTarget};
 use crate::jobs::{read, write, Job, JobCtx, JobPoll};
 use crate::layout::{self, Pane, TraceControls, ViewAction, ViewBehavior};
 use crate::prefs::UiPrefs;
+use crate::rehome_view::{clear_review_brush, review_brush, RehomeAction, RehomeState};
 use crate::selection::SelectionSet;
 use crate::shell::CloseState;
 use crate::similarity_view::{SimilarityPane, SimilarityState};
@@ -14,8 +15,10 @@ use crate::views::{
     CcgCache, QualityCache, RasterCache, SuggestAction, SuggestCache, WaveformCache,
 };
 use crate::widgets::TraceCache;
+use crate::{RerunExecutor, SorterProbeExecutor};
 use eframe::egui;
 use sorrel_compute::RefractoryParams;
+use sorrel_data::rehome::{apply_rehome, RehomeCommitError, RehomeCommitPlan};
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::SpikeDepths;
 use sorrel_data::{
@@ -276,6 +279,7 @@ pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
     pending_screenshots: Vec<(Pane, egui::Rect, egui::ViewportId)>,
     raster_cache: RasterCache,
     suggest_cache: SuggestCache,
+    rehome: RehomeState,
     ccg_cache: CcgCache,
     quality_cache: QualityCache,
     trace_cache: TraceCache,
@@ -347,6 +351,12 @@ struct PendingConfirm {
 enum ConfirmAction {
     /// Dispatch this curation command (bulk merges from the Suggest tab).
     Dispatch(CurationCommand),
+    Rehome(Box<RehomeCommitPlan>),
+    Rerun {
+        plan_id: String,
+        candidate: ClusterId,
+        rerun_unit: u32,
+    },
     /// Close this tab; the dialog offers "Save & quit" as well.
     Quit,
 }
@@ -442,6 +452,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             pending_screenshots: Vec::new(),
             raster_cache: RasterCache::new(),
             suggest_cache: SuggestCache::new(),
+            rehome: RehomeState::default(),
             ccg_cache: CcgCache::new(),
             quality_cache: QualityCache::new(),
             trace_cache: TraceCache::default(),
@@ -847,6 +858,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         new: RefractoryParams,
     ) -> Result<(), String> {
         self.suggest_cache.cancel();
+        self.rehome.cancel();
         let mut session = write(&self.session);
         let mut params = *session.refractory();
         for (o, n, field) in [
@@ -896,6 +908,18 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// Enable the "Export phy" button; `f` runs on a worker thread.
     pub fn set_phy_export(&mut self, f: PhyExportFn<P>) {
         self.phy_export = Some(f);
+    }
+
+    /// Enable advisory local sorter runs in the Re-home panel.
+    pub fn with_rerun_executor(mut self, executor: RerunExecutor) -> Self {
+        self.rehome.rerun.set_executor(executor);
+        self
+    }
+
+    /// Enable live sorter and device discovery in the Re-home panel.
+    pub fn with_sorter_probe_executor(mut self, executor: SorterProbeExecutor) -> Self {
+        self.rehome.rerun.set_probe_executor(executor);
+        self
     }
 
     /// Supply probe geometry so the WaveformView can render in probe layout
@@ -981,6 +1005,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         self.waveform_cache.cancel();
         self.ccg_cache.cancel();
         self.suggest_cache.cancel();
+        self.rehome.cancel();
         self.quality_cache.cancel();
         self.depth_memo.cancel();
         self.feature_state.cancel();
@@ -1220,6 +1245,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             ("spike attributes", self.spike_attrs.pending()),
             ("spike depths", self.depth_memo.pending()),
             ("merge suggestions", self.suggest_cache.pending()),
+            ("fragment re-homing", self.rehome.pending()),
+            ("local sorter", self.rehome.rerun.pending()),
+            ("sorter probe", self.rehome.rerun.probe_pending()),
             ("correlograms", self.ccg_cache.pending()),
             (
                 "phy export",
@@ -1722,6 +1750,35 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 if self.commit(cmd) {
                     self.status = toast(pending.on_success);
                 }
+            }
+            (_, ConfirmAction::Rehome(plan)) => {
+                self.commit_rehome(&plan);
+                ctx.request_repaint();
+            }
+            (
+                _,
+                ConfirmAction::Rerun {
+                    plan_id,
+                    candidate,
+                    rerun_unit,
+                },
+            ) => {
+                let plan = {
+                    let session = self.host.read();
+                    let focus = self.rehome_focus(&session);
+                    self.rehome.sync_rerun_basis(&session, focus);
+                    self.rehome
+                        .rerun
+                        .commit_plan(&session, &plan_id, candidate, rerun_unit)
+                };
+                match plan {
+                    Ok(plan) => self.commit_rehome(&plan),
+                    Err(error) => {
+                        clear_review_brush(&mut self.brushes);
+                        self.status = toast(format!("Core move not applied: {error}"));
+                    }
+                }
+                ctx.request_repaint();
             }
         }
     }
@@ -2515,6 +2572,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 }
             }
             ViewAction::Suggest(act) => self.apply_suggest_action(act),
+            ViewAction::Rehome(act) => self.apply_rehome_action(act),
             ViewAction::SelectSimilar { cluster, add } => {
                 if add {
                     self.selection.toggle_similar(cluster);
@@ -2542,6 +2600,113 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     Err(e) => self.error = Some(format!("checkout failed: {e}")),
                 }
             }
+        }
+    }
+
+    fn rehome_focus(&self, session: &Session<P>) -> Option<ClusterId> {
+        self.frozen.get(&Pane::Rehome).map_or_else(
+            || {
+                self.selection
+                    .anchor()
+                    .or_else(|| self.selection.as_slice().first().copied())
+            },
+            |ids| {
+                ids.iter()
+                    .copied()
+                    .find(|&id| !session.spike_times(id).is_empty())
+            },
+        )
+    }
+
+    fn apply_rehome_action(&mut self, action: RehomeAction) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        match action {
+            RehomeAction::Review {
+                donor,
+                candidate,
+                metrics_version,
+                global_rows,
+            } => {
+                let session = self.host.read();
+                if session.metrics_version() != metrics_version
+                    || session.spike_times(donor).is_empty()
+                    || session.spike_times(candidate).is_empty()
+                {
+                    return;
+                }
+                self.selection.replace(donor);
+                self.selection.set_similar(&[candidate]);
+                clear_review_brush(&mut self.brushes);
+                if let Some(brush) = review_brush(&session, donor, &global_rows) {
+                    self.brushes.spikes = Some(brush);
+                }
+            }
+            RehomeAction::Confirm { title, body, plan } => {
+                self.pending_confirm = Some(PendingConfirm {
+                    title,
+                    body,
+                    action: ConfirmAction::Rehome(plan),
+                    on_success: String::new(),
+                });
+            }
+            RehomeAction::ConfirmCoreMove {
+                title,
+                body,
+                plan_id,
+                candidate,
+                rerun_unit,
+            } => {
+                self.pending_confirm = Some(PendingConfirm {
+                    title,
+                    body,
+                    action: ConfirmAction::Rerun {
+                        plan_id,
+                        candidate,
+                        rerun_unit,
+                    },
+                    on_success: String::new(),
+                });
+            }
+        }
+    }
+
+    fn commit_rehome(&mut self, plan: &RehomeCommitPlan) {
+        self.cancel_jobs();
+        match apply_rehome(&self.host, Actor::Human, plan) {
+            Ok(outcome) => {
+                self.rehome.refresh();
+                self.rehome.follow_selection();
+                clear_review_brush(&mut self.brushes);
+                self.selection.replace(outcome.destination);
+                self.drop_missing_clusters();
+                // `sorrel join` uses this mirror and forwards edits via a
+                // record sink; the local host event is not a network ack.
+                let guest = self
+                    .host
+                    .read()
+                    .provider
+                    .raw_file()
+                    .is_some_and(|raw| raw.path.ends_with(".sorrel/remote/recording.dat"));
+                let suffix = if guest {
+                    " · applied locally; host acknowledgement not confirmed"
+                } else {
+                    " · Undo to revert"
+                };
+                self.status = toast(format!(
+                    "Moved {} spikes to #{} ({left} left in donor){suffix}",
+                    outcome.moved_count,
+                    outcome.destination,
+                    left = outcome.remainder_count,
+                ));
+            }
+            Err(RehomeCommitError::StaleBasis(reason)) => {
+                self.rehome
+                    .basis_changed(plan.basis.donor, self.selection.anchor(), reason);
+                clear_review_brush(&mut self.brushes);
+            }
+            Err(error) => self.error = Some(format!("Re-home failed: {error}")),
         }
     }
 
@@ -2692,7 +2857,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// The tile tree (when `ui` is given) and the pop-out windows, with the
     /// view actions they queued applied. `ui` is `None` for an inactive
     /// dataset tab, which keeps only its pop-outs alive.
-    fn tiles_and_popouts(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>) {
+    fn tiles_and_popouts(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>)
+    where
+        P: HasGeometry,
+        P::Label: PartialEq,
+    {
         // Every view is a tile; views only read the session and queue
         // side effects as actions, applied once the read lock is gone.
         let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
@@ -2705,6 +2874,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         };
         let actions = {
             let session = read(&jobs.session);
+            let rehome_focus = self.rehome_focus(&session);
+            self.rehome.sync_rerun_basis(&session, rehome_focus);
             self.table_state
                 .visible
                 .retain(|&c| !session.spike_times(c).is_empty());
@@ -2798,6 +2969,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 spike_reorder: self.spike_reorder,
                 raster_cache: &mut self.raster_cache,
                 suggest_cache: &mut self.suggest_cache,
+                rehome: &mut self.rehome,
+                host: &self.host,
+                focused_cluster: self.selection.anchor(),
                 ccg_cache: &mut self.ccg_cache,
                 view_params: &mut self.view_params,
                 similar: SimilarityPane {
@@ -2872,7 +3046,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
 
     /// An inactive dataset tab: egui closes a viewport that is not shown
     /// every frame, so the shell calls this to keep the tab's pop-outs open.
-    pub fn show_popouts_only(&mut self, ctx: &egui::Context) {
+    pub fn show_popouts_only(&mut self, ctx: &egui::Context)
+    where
+        P: HasGeometry,
+        P::Label: PartialEq,
+    {
         if self.loading.is_some() || self.detached.popped.is_empty() {
             return;
         }
@@ -2900,7 +3078,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     }
 }
 
-impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
+impl<P> eframe::App for SorrelApp<P>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
         crate::settings::recover_packet_keys(&ctx);
@@ -3036,7 +3218,7 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
             top: 12,
             bottom: 0,
         });
-        let label_intent = egui::Panel::left("clusters")
+        let table_action = egui::Panel::left("clusters")
             .frame(side_frame)
             .resizable(true)
             .default_size((root_ui.available_width() * 0.22).max(300.0))
@@ -3066,7 +3248,7 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
                 );
                 let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
                 let highlight = self.highlighted().unwrap_or_default().to_vec();
-                let click = cluster_table(
+                cluster_table(
                     ui,
                     &session,
                     &mut self.table_state,
@@ -3078,21 +3260,24 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
                         similar: None,
                         highlight: &highlight,
                     },
-                );
-                match click {
-                    Some(TableAction::Select(click)) => {
-                        click.apply(&mut self.selection, &self.table_state.visible);
-                        None
-                    }
-                    Some(TableAction::Relabel(cluster, op)) => {
-                        Some(Intent::Move(MoveTarget::Cluster(cluster), op))
-                    }
-                    None => None,
-                }
+                )
             })
             .inner;
-        if let Some(intent) = label_intent {
-            self.dispatch_intent(intent);
+        match table_action {
+            Some(TableAction::Select(click)) => {
+                click.apply(&mut self.selection, &self.table_state.visible);
+            }
+            Some(TableAction::Relabel(cluster, op)) => {
+                self.dispatch_intent(Intent::Move(MoveTarget::Cluster(cluster), op));
+            }
+            Some(TableAction::Rehome(donor)) => {
+                self.selection.replace(donor);
+                self.rehome.follow_selection();
+                self.frozen.remove(&Pane::Rehome);
+                self.detached.maximized = None;
+                layout::add_pane(&mut self.tree, Pane::Rehome, None);
+            }
+            None => {}
         }
 
         egui::CentralPanel::default()
@@ -3152,7 +3337,11 @@ impl<P: DataProvider + ApplyPhyLabel> eframe::App for SorrelApp<P> {
     }
 }
 
-impl<P: DataProvider + ApplyPhyLabel> crate::shell::Tab for SorrelApp<P> {
+impl<P> crate::shell::Tab for SorrelApp<P>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
     fn update_refractory(
         &mut self,
         old: RefractoryParams,
@@ -3195,6 +3384,10 @@ impl<P: DataProvider + ApplyPhyLabel> crate::shell::Tab for SorrelApp<P> {
         self.show_popouts_only(ctx);
     }
 }
+
+#[cfg(test)]
+#[path = "rehome_tests.rs"]
+mod rehome_tests;
 
 #[cfg(test)]
 mod tests {

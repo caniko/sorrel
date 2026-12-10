@@ -1,0 +1,800 @@
+use std::collections::VecDeque;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result};
+use clap::{builder::TypedValueParser, Args};
+use serde::Serialize;
+use sorrel_compute::rerun::RerunMatchConfig;
+use sorrel_data::rehome::{apply_rehome, RehomeCommitOutcome};
+use sorrel_data::rerun::{
+    evaluate_rerun_output, plan_bounded_rerun, RerunEvidenceReport, RerunOutputPayload, RerunPlan,
+    RerunPlanConfig,
+};
+use sorrel_data::sorters::{ComputeDevice, PreprocessingOwner, SorterId, SorterProbeReport};
+use sorrel_data::{Actor, Method, Session, SessionHost};
+use sorrel_io::kilosort::PhyLabel;
+use sorrel_io::{ClusterId, DataProvider, HasGeometry};
+
+use super::{
+    phy_label_str, python_sidecar_command, save_dir_session, seeded, ApplyPhyLabel, OpenArgs,
+    OpenCtx, Seed, SessionVisitor,
+};
+
+#[cfg(windows)]
+mod windows_job;
+
+const SCRIPT: &str = include_str!("sorrel_rerun.py");
+const LOG_LIMIT: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+static CLI_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub struct RerunExecConfig {
+    pub timeout_secs: u64,
+    pub keep_artifacts: bool,
+    pub python_override: Option<PathBuf>,
+}
+
+impl Default for RerunExecConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 180,
+            keep_artifacts: false,
+            python_override: None,
+        }
+    }
+}
+
+fn resolve_sorter_command(sorter: Option<SorterId>, exec: &RerunExecConfig) -> Command {
+    if let Some(python) = &exec.python_override {
+        return Command::new(python);
+    }
+    let python = sorter
+        .and_then(|id| {
+            std::env::var_os(format!(
+                "SORREL_SORTER_PYTHON_{}",
+                id.as_str().to_ascii_uppercase()
+            ))
+        })
+        .or_else(|| std::env::var_os("SORREL_PYTHON"))
+        .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"));
+    const SI_PREPROCESSING: &str = "spikeinterface[preprocessing]>=0.105,<0.107";
+    let uv_args: &[&str] = match sorter {
+        None => &["--with", "spikeinterface>=0.105,<0.107"],
+        Some(SorterId::Lupin) => &[
+            "--with",
+            "spikeinterface[sorters_internal,lupin]>=0.105,<0.107",
+        ],
+        Some(SorterId::Kilosort4) => &["--with", SI_PREPROCESSING, "--with", "kilosort>=4.1.1"],
+        Some(SorterId::Dartsort) => &[
+            "--python", "3.12", "--with", SI_PREPROCESSING, "--with", "dartsort",
+        ],
+        Some(SorterId::VanillaSort) => &[
+            "--with",
+            "spikeinterface[preprocessing]>=0.106,<0.107",
+            "--with",
+            "vanillasort>=0.2.2",
+        ],
+        Some(SorterId::RtSort) => &[
+            "--with",
+            SI_PREPROCESSING,
+            "--with",
+            "braindance[rt-sort] @ git+https://github.com/braingeneers/braindance@b0b20dca21e409fd341ff369e9d384d4e149cdc5",
+            "--with",
+            "torch",
+            "--with",
+            "torch-tensorrt; sys_platform == 'linux'",
+        ],
+        Some(SorterId::SpykingCircus2) => &["--with", "spikeinterface[spykingcircus2]>=0.105,<0.107"],
+        Some(SorterId::Tridesclous2) => &[
+            "--with",
+            "spikeinterface[sorters_internal,tridesclous2]>=0.105,<0.107",
+        ],
+        Some(SorterId::MountainSort5) => &["--with", SI_PREPROCESSING, "--with", "mountainsort5"],
+        Some(SorterId::Simple) => &["--with", "spikeinterface[sorters_internal]>=0.105,<0.107"],
+    };
+    python_sidecar_command(python.as_deref().map(Path::new), uv_args)
+}
+
+struct JobDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl JobDir {
+    // Use atomic directory creation so concurrent processes never share files.
+    fn new(keep: bool) -> io::Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir();
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        for attempt in 0..128 {
+            let path = root.join(format!(
+                "sorrel-rerun-{}-{nonce}-{attempt}",
+                std::process::id()
+            ));
+            match builder.create(&path) {
+                Ok(()) => {
+                    if keep {
+                        eprintln!("Rerun artifacts: {}", path.display());
+                    }
+                    return Ok(Self { path, keep });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not reserve a rerun job directory",
+        ))
+    }
+
+    fn prepare(exec: &RerunExecConfig, sorter: Option<SorterId>) -> Result<(Self, Command)> {
+        let job = Self::new(exec.keep_artifacts).context("create rerun job directory")?;
+        let script = job.path.join("sorrel_rerun.py");
+        fs::write(&script, SCRIPT).context("write sorrel_rerun.py")?;
+        let mut command = resolve_sorter_command(sorter, exec);
+        command.arg(script);
+        Ok((job, command))
+    }
+}
+
+impl Drop for JobDir {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            log::warn!("remove rerun job directory {}: {err}", self.path.display());
+        }
+    }
+}
+
+struct SidecarExit {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+impl SidecarExit {
+    fn diagnostic(&self) -> String {
+        format!(
+            "{}\nstdout (tail): {}\nstderr (tail): {}",
+            self.status,
+            self.stdout.trim(),
+            self.stderr.trim()
+        )
+    }
+}
+
+fn capture_tail(mut pipe: impl Read + Send + 'static) -> Receiver<String> {
+    let (send, receive) = mpsc::sync_channel(1);
+    // Drain both streams independently of polling. A process that escaped the
+    // job and still holds a pipe cannot block the runner waiting for EOF.
+    std::thread::spawn(move || {
+        let mut tail = VecDeque::new();
+        let mut chunk = [0; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let discard = (tail.len() + n).saturating_sub(LOG_LIMIT);
+                    tail.drain(..discard);
+                    tail.extend(&chunk[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = send.send(String::from_utf8_lossy(tail.make_contiguous()).into_owned());
+    });
+    receive
+}
+
+#[cfg(unix)]
+fn kill_group(child: &mut Child) {
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    const SIGKILL: c_int = 9;
+    if let Ok(pid) = c_int::try_from(child.id()) {
+        // SAFETY: Command::process_group(0) creates a group with this positive
+        // PID. The unreaped child holds its PID; kill takes only scalar values.
+        if unsafe { kill(-pid, SIGKILL) } == 0 {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+fn run_sidecar(
+    mut command: Command,
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+) -> Result<SidecarExit> {
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "rerun cancelled");
+    anyhow::ensure!(timeout_secs > 0, "rerun timeout must be positive");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let started = Instant::now();
+    let timeout = Duration::from_secs(timeout_secs);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let (mut child, job) = windows_job::Job::spawn(&mut command)?;
+    #[cfg(not(windows))]
+    let mut child = command
+        .spawn()
+        .context("spawn rerun sidecar (install uv or set SORREL_PYTHON)")?;
+    let stdout = child.stdout.take().map(capture_tail);
+    let stderr = child.stderr.take().map(capture_tail);
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            break Err(anyhow::anyhow!("rerun cancelled"));
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break Err(anyhow::anyhow!("rerun timed out after {timeout_secs}s"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(POLL_INTERVAL.min(remaining)),
+            Err(err) => break Err(anyhow::Error::new(err).context("poll rerun sidecar")),
+        }
+    };
+    #[cfg(windows)]
+    drop(job);
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            #[cfg(not(windows))]
+            kill_group(&mut child);
+            child
+                .wait()
+                .with_context(|| format!("{err}: reap rerun sidecar"))?;
+            return Err(err);
+        }
+    };
+    let read = |tail: Option<Receiver<String>>| {
+        tail.and_then(|tail| tail.recv_timeout(Duration::from_millis(250)).ok())
+            .unwrap_or_default()
+    };
+    Ok(SidecarExit {
+        status,
+        stdout: read(stdout),
+        stderr: read(stderr),
+    })
+}
+
+pub fn probe_all_sorters(
+    exec: &RerunExecConfig,
+    cancel: &AtomicBool,
+) -> Result<SorterProbeReport, String> {
+    probe(None, exec, cancel)
+}
+
+pub fn probe_sorter(
+    sorter: SorterId,
+    exec: &RerunExecConfig,
+    cancel: &AtomicBool,
+) -> Result<SorterProbeReport, String> {
+    probe(Some(sorter), exec, cancel)
+}
+
+fn probe(
+    sorter: Option<SorterId>,
+    exec: &RerunExecConfig,
+    cancel: &AtomicBool,
+) -> Result<SorterProbeReport, String> {
+    (|| -> Result<_> {
+        let (job, mut command) = JobDir::prepare(exec, sorter)?;
+        let output = job.path.join("probe.json");
+        if let Some(id) = sorter {
+            command.args(["--probe", "--sorter", id.as_str()]);
+        } else {
+            command.args([
+                "--probe-all",
+                "--sorters",
+                &SorterId::ALL.map(SorterId::as_str).join(","),
+            ]);
+        }
+        command.arg("--out").arg(&output);
+        let exit = run_sidecar(command, exec.timeout_secs, cancel)?;
+        anyhow::ensure!(
+            exit.status.success(),
+            "sorter probe failed: {}",
+            exit.diagnostic()
+        );
+        let output = File::open(output)
+            .with_context(|| format!("open sorter probe JSON: {}", exit.diagnostic()))?;
+        let report: SorterProbeReport =
+            serde_json::from_reader(BufReader::new(output)).context("decode sorter probe JSON")?;
+        let expected = sorter
+            .as_ref()
+            .map_or(SorterId::ALL.as_slice(), std::slice::from_ref);
+        anyhow::ensure!(
+            report
+                .sorters
+                .iter()
+                .map(|entry| entry.sorter)
+                .eq(expected.iter().copied()),
+            "sorter probe response disagrees with invocation"
+        );
+        Ok(report)
+    })()
+    .map_err(|err| format!("{err:#}"))
+}
+
+pub fn execute_bounded_rerun(
+    plan: &RerunPlan,
+    exec: &RerunExecConfig,
+    cancel: &AtomicBool,
+) -> Result<RerunOutputPayload, String> {
+    (|| -> Result<_> {
+        let (job, mut command) = JobDir::prepare(exec, Some(plan.provenance.sorter))?;
+        let plan_path = job.path.join("plan.json");
+        let output = job.path.join("output.json");
+        let mut writer =
+            BufWriter::new(File::create(&plan_path).context("create rerun plan.json")?);
+        serde_json::to_writer(&mut writer, plan).context("serialize rerun plan")?;
+        writer.flush().context("write rerun plan.json")?;
+        command
+            .arg("--plan")
+            .arg(plan_path)
+            .arg("--out")
+            .arg(&output)
+            .arg("--work-dir")
+            .arg(job.path.join("sorter"));
+        let exit = run_sidecar(command, exec.timeout_secs, cancel)?;
+        anyhow::ensure!(
+            exit.status.success(),
+            "rerun sidecar failed: {}",
+            exit.diagnostic()
+        );
+        let output = File::open(output)
+            .with_context(|| format!("open rerun output.json: {}", exit.diagnostic()))?;
+        let payload: RerunOutputPayload =
+            serde_json::from_reader(BufReader::new(output)).context("decode rerun output.json")?;
+        let requested = plan.provenance.requested_device;
+        anyhow::ensure!(
+            requested == ComputeDevice::Auto || payload.provenance.resolved_device == requested,
+            "rerun output resolved_device {} does not match explicit request {requested}",
+            payload.provenance.resolved_device
+        );
+        Ok(payload)
+    })()
+    .map_err(|err| format!("{err:#}"))
+}
+
+fn parse_preprocessing_owner(value: &str) -> Result<PreprocessingOwner, String> {
+    match value {
+        "sorter" => Ok(PreprocessingOwner::Sorter),
+        "sorrel" => Ok(PreprocessingOwner::Sorrel),
+        _ => Err("expected sorter or sorrel".into()),
+    }
+}
+
+#[derive(Args, Debug)]
+pub(super) struct RerunArgs {
+    /// Donor cluster ID
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u32).map(ClusterId), required_unless_present_any = ["list_sorters", "probe_only"])]
+    cluster: Option<ClusterId>,
+    /// Local SpikeInterface sorter to run
+    #[arg(long = "sorter", default_value_t = SorterId::default())]
+    rerun_sorter: SorterId,
+    /// Compute backend: auto, cpu, cuda[:index], rocm[:index], or mps
+    #[arg(long, default_value_t = ComputeDevice::default())]
+    device: ComputeDevice,
+    /// Which component filters the crop: sorter or sorrel
+    #[arg(long = "preprocessing", value_name = "OWNER", default_value = "sorter", value_parser = parse_preprocessing_owner)]
+    preprocessing_owner: PreprocessingOwner,
+    /// Interpreter in an existing sorter environment
+    #[arg(long, value_name = "PATH")]
+    python: Option<PathBuf>,
+    /// Check the sorter installation without opening the dataset
+    #[arg(long, conflicts_with = "preflight_only")]
+    probe_only: bool,
+    /// List modern sorters and their availability without opening a dataset
+    #[arg(long, conflicts_with_all = ["probe_only", "preflight_only"])]
+    list_sorters: bool,
+    /// Plan the crop and check its anchors without running the sorter
+    #[arg(long)]
+    preflight_only: bool,
+    /// First frame of the scored core, inclusive
+    #[arg(long, requires = "core_end", conflicts_with_all = ["probe_only", "list_sorters"])]
+    core_start: Option<u64>,
+    /// Last frame of the scored core, exclusive
+    #[arg(long, requires = "core_start", conflicts_with_all = ["probe_only", "list_sorters"])]
+    core_end: Option<u64>,
+    /// Requested padding in seconds on each side of the scored core
+    #[arg(long, conflicts_with_all = ["probe_only", "list_sorters"])]
+    pad_sec: Option<f64>,
+    /// Ordered, comma-separated raw-file columns (zero-based)
+    #[arg(
+        long,
+        value_name = "COLS",
+        value_delimiter = ',',
+        conflicts_with_all = ["probe_only", "list_sorters"]
+    )]
+    channels: Vec<usize>,
+    /// Deadline in seconds for the sidecar (including environment startup)
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_sec: u64,
+    /// Keep the sidecar's job directory, including on failure
+    #[arg(long)]
+    keep_artifacts: bool,
+    /// Emit one JSON document instead of a text report
+    #[arg(long)]
+    json: bool,
+    /// Move only matched core donor spikes to this shortlisted cluster
+    #[arg(long, value_name = "DEST", value_parser = clap::value_parser!(u32).map(ClusterId), requires = "rerun_unit", conflicts_with_all = ["probe_only", "list_sorters", "preflight_only"])]
+    apply_candidate: Option<ClusterId>,
+    /// Sorter unit with both donor and destination evidence
+    #[arg(long, value_name = "UNIT", requires = "apply_candidate")]
+    rerun_unit: Option<u32>,
+    /// With --apply-candidate, also write the phy artifacts
+    #[arg(long, requires = "apply_candidate")]
+    save: bool,
+}
+
+impl RerunArgs {
+    fn exec_config(&self) -> RerunExecConfig {
+        RerunExecConfig {
+            timeout_secs: self.timeout_sec,
+            keep_artifacts: self.keep_artifacts,
+            python_override: self.python.clone(),
+        }
+    }
+
+    fn plan_config(&self) -> RerunPlanConfig {
+        let defaults = RerunPlanConfig::default();
+        RerunPlanConfig {
+            window_core: self.core_start.zip(self.core_end),
+            pad_sec: self.pad_sec.unwrap_or(defaults.pad_sec),
+            explicit_channels: (!self.channels.is_empty()).then(|| self.channels.clone()),
+            sorter: self.rerun_sorter,
+            device: self.device,
+            preprocessing_owner: self.preprocessing_owner,
+            ..defaults
+        }
+    }
+
+    pub(super) fn dispatch(self, open: &OpenArgs) -> Result<()> {
+        let probe = self.probe_only || self.list_sorters;
+        if !probe {
+            anyhow::ensure!(open.root.is_some(), "rerun requires DATA_DIR");
+            anyhow::ensure!(self.cluster.is_some(), "rerun requires --cluster");
+        }
+        if !self.preflight_only {
+            // CLI-only watcher: it stays registered for the life of this process.
+            std::thread::Builder::new()
+                .name("rerun-ctrl-c".into())
+                .spawn(|| {
+                    sorrel_remote::wait_for_ctrl_c();
+                    CLI_CANCEL.store(true, Ordering::Relaxed);
+                })
+                .context("start rerun cancellation watcher")?;
+        }
+        if !probe {
+            return super::with_session(open, self);
+        }
+        let exec = self.exec_config();
+        let report = if self.list_sorters {
+            probe_all_sorters(&exec, &CLI_CANCEL)
+        } else {
+            probe_sorter(self.rerun_sorter, &exec, &CLI_CANCEL)
+        }
+        .map_err(anyhow::Error::msg)?;
+        let mut out = io::stdout().lock();
+        if self.json {
+            json_line(&mut out, &report)?;
+        } else {
+            write_probe(&mut out, &report)?;
+            out.flush()?;
+        }
+        if self.probe_only {
+            anyhow::ensure!(
+                report.sorters.iter().any(|entry| entry.available),
+                "sorter {} is unavailable",
+                self.rerun_sorter
+            );
+        }
+        Ok(())
+    }
+
+    fn run<P>(self, host: &SessionHost<P>, ctx: &OpenCtx<P>, mut out: impl Write) -> Result<()>
+    where
+        P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
+    {
+        let cluster = self.cluster.context("rerun requires --cluster")?;
+        let plan = plan_bounded_rerun(&SessionHost::read(host), cluster, &self.plan_config())?;
+        if self.preflight_only {
+            if self.json {
+                return json_line(&mut out, &plan);
+            }
+            return Ok(write_preflight(&mut out, &plan)?);
+        }
+        let payload = execute_bounded_rerun(&plan, &self.exec_config(), &CLI_CANCEL)
+            .map_err(anyhow::Error::msg)?;
+        // The kernel defaults are specified at 30 kHz. Keep the tolerance and
+        // null-shift exclusion physically comparable at other sample rates.
+        let defaults = RerunMatchConfig::default();
+        let scale = plan.provenance.sample_rate_hz / 30_000.0;
+        let config = RerunMatchConfig {
+            tolerance_samples: (defaults.tolerance_samples as f64 * scale).round().max(1.0) as u64,
+            contested_tie_margin_samples: (defaults.contested_tie_margin_samples as f64 * scale)
+                .round() as u64,
+            min_shift_samples: (defaults.min_shift_samples as f64 * scale).round() as u64,
+            ..defaults
+        };
+        let report = evaluate_rerun_output(&plan, &payload, &config).map_err(anyhow::Error::msg)?;
+        let mut output = Output::new(&plan, &report);
+        let result = (|| -> Result<()> {
+            if let Some((dest, unit)) = self.apply_candidate.zip(self.rerun_unit) {
+                anyhow::ensure!(!CLI_CANCEL.load(Ordering::Relaxed), "rerun cancelled");
+                let commit = report
+                    .commit_plan_for_candidate(
+                        &plan,
+                        &SessionHost::read(host),
+                        dest,
+                        unit,
+                        Method::Algo("rerun".into()),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                output.commit = Some(
+                    apply_rehome(host, Actor::Human, &commit).context("rerun re-home refused")?,
+                );
+                if self.save {
+                    save_dir_session(
+                        &mut SessionHost::write(host),
+                        &ctx.save_dir,
+                        ctx.reseal_on_save,
+                        phy_label_str,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "rerun applied, but could not save to {}",
+                            ctx.save_dir.display()
+                        )
+                    })?;
+                    output.saved_to = Some(&ctx.save_dir);
+                }
+            }
+            Ok(())
+        })();
+        let error = result.as_ref().err().map(|err| format!("{err:#}"));
+        output.error = error.as_deref();
+        if self.json {
+            json_line(&mut out, &output)?;
+        } else {
+            write_preflight(&mut out, &plan)?;
+            write_evidence(&mut out, &output)?;
+        }
+        out.flush()?;
+        result
+    }
+}
+
+impl SessionVisitor for RerunArgs {
+    fn read_only(&self) -> bool {
+        self.apply_candidate.is_none()
+    }
+
+    fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
+    where
+        P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
+    {
+        let session = seeded(session, seed)?;
+        self.run(
+            &SessionHost::new(session),
+            &ctx,
+            BufWriter::new(io::stdout().lock()),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct Output<'a> {
+    plan: &'a RerunPlan,
+    report: &'a RerunEvidenceReport,
+    unmatched_detections_advisory_only: bool,
+    commit: Option<RehomeCommitOutcome>,
+    saved_to: Option<&'a Path>,
+    error: Option<&'a str>,
+}
+
+impl<'a> Output<'a> {
+    fn new(plan: &'a RerunPlan, report: &'a RerunEvidenceReport) -> Self {
+        Self {
+            plan,
+            report,
+            unmatched_detections_advisory_only: true,
+            commit: None,
+            saved_to: None,
+            error: None,
+        }
+    }
+}
+
+fn json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *out, value)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_probe(out: &mut impl Write, report: &SorterProbeReport) -> io::Result<()> {
+    writeln!(
+        out,
+        "SpikeInterface {}; GPU: {} ({} devices)",
+        report
+            .spikeinterface_version
+            .as_deref()
+            .unwrap_or("unavailable"),
+        report.gpu.backend,
+        report.gpu.device_count
+    )?;
+    for entry in &report.sorters {
+        if let Some(device) = entry.resolved_auto_device.filter(|_| entry.available) {
+            writeln!(
+                out,
+                "{} {}: available (auto: {device})",
+                entry.sorter,
+                entry.version.as_deref().unwrap_or("unknown")
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}: unavailable ({})",
+                entry.sorter,
+                entry.error.as_deref().unwrap_or("no diagnostic")
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_preflight(out: &mut impl Write, plan: &RerunPlan) -> io::Result<()> {
+    let p = &plan.provenance;
+    writeln!(
+        out,
+        "Rerun {}: donor {}, sorter {} (requested {}, preprocessing: {})",
+        plan.plan_id(),
+        plan.donor,
+        p.sorter,
+        p.requested_device,
+        match p.preprocessing_owner {
+            PreprocessingOwner::Sorter => "sorter",
+            PreprocessingOwner::Sorrel => "sorrel",
+        }
+    )?;
+    writeln!(
+        out,
+        "Core [{}, {}), padded [{}, {}) at {} Hz (padding: {} left, {} right frames)",
+        p.core_start,
+        p.core_end,
+        p.pad_start,
+        p.pad_end,
+        p.sample_rate_hz,
+        plan.actual_pad_left_samples,
+        plan.actual_pad_right_samples
+    )?;
+    if plan.boundary_trimmed {
+        writeln!(
+            out,
+            "Core trimmed at recording boundary to preserve minimum padding."
+        )?;
+    }
+    write!(out, "Raw columns (in sorter order):")?;
+    for channel in &p.channels {
+        write!(out, " {}", channel.raw_col)?;
+    }
+    writeln!(out, "\nDonor core spikes: {}", plan.donor_core_anchor_count)?;
+    for candidate in &plan.candidate_anchors {
+        write!(
+            out,
+            "Candidate {}: {:?} ({} core anchors)",
+            candidate.cluster, candidate.status, candidate.core_anchor_count
+        )?;
+        if let Some((start, end)) = candidate.suggested_anchor_window {
+            write!(out, "; suggested core [{start}, {end})")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn write_evidence(out: &mut impl Write, output: &Output<'_>) -> io::Result<()> {
+    let matrix = &output.report.matrix;
+    writeln!(
+        out,
+        "Core correspondence (sorter version {}, device {}, {} chance trials)",
+        output.report.provenance.sorter_version,
+        output.report.provenance.resolved_device,
+        matrix.chance_shift_trials
+    )?;
+    writeln!(out, "rerun_unit\tcurated_unit\tmatched\trerun_fraction\tcurated_fraction\tchance_expected\tchance_p95")?;
+    let mut cells = matrix.cells.iter().peekable();
+    for unit in &matrix.rerun_units {
+        for curated in &matrix.curated_units {
+            let key = (unit.rerun_unit, curated.curated_cluster);
+            write!(out, "{}\t{}\t", key.0, key.1)?;
+            if let Some(cell) = cells.next_if(|cell| (cell.rerun_unit, cell.curated_cluster) == key)
+            {
+                write!(
+                    out,
+                    "{}\t{:.4}\t{:.4}",
+                    cell.matched_count, cell.rerun_fraction, cell.curated_fraction
+                )?;
+                if matrix.chance_shift_trials > 0 {
+                    writeln!(
+                        out,
+                        "\t{:.3}\t{:.3}",
+                        cell.expected_chance_matches, cell.chance_p95_matches
+                    )?;
+                } else {
+                    writeln!(out, "\tN/A\tN/A")?;
+                }
+            } else {
+                writeln!(out, "0\t0.0000\t0.0000\tN/A\tN/A")?;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "Contested detections (excluded from matches): {}",
+        matrix.contested.len()
+    )?;
+    for unit in &matrix.rerun_units {
+        writeln!(
+            out,
+            "Rerun unit {}: {} contested, {} unmatched (advisory only)",
+            unit.rerun_unit, unit.contested_detections, unit.unmatched_detections
+        )?;
+    }
+    if let Some(commit) = output.commit {
+        writeln!(
+            out,
+            "Applied: moved {} core donor spikes to {}; {} donor spikes remain.",
+            commit.moved_count, commit.destination, commit.remainder_count
+        )?;
+    } else {
+        writeln!(out, "No curation changes applied.")?;
+    }
+    if let Some(path) = output.saved_to {
+        writeln!(out, "Saved to {}", path.display())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -42,7 +42,7 @@ tokio = { version = "1", default-features = false, features = [
   "sync",
 ], optional = true }
 same-file = { version = "1.0", optional = true }
-serde = { workspace = true, optional = true }
+serde.workspace = true
 blake3 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 rand = { version = "0.9", optional = true }
@@ -62,7 +62,7 @@ hdf5 = ["sorrel-io/hdf5", "sorrel-data/hdf5", "dep:same-file"]
 zarr = ["sorrel-io/zarr", "sorrel-data/zarr"]
 dandi = ["zarr", "sorrel-io/dandi", "dep:blake3"]
 # `sorrel dev ...` and `sorrel diff --record`: the bench results DB.
-dev = ["sorrel-data/dev", "dep:serde", "dep:blake3", "dep:tempfile", "dep:rand"]
+dev = ["sorrel-data/dev", "dep:blake3", "dep:tempfile", "dep:rand"]
 
 # Windows icon, version info and manifest (build.rs; a no-op off Windows).
 [build-dependencies]

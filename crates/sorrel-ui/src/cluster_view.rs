@@ -761,6 +761,7 @@ pub enum RowClick {
 pub enum TableAction {
     Select(RowClick),
     Relabel(ClusterId, sorrel_data::PhyLabelOp),
+    Rehome(ClusterId),
 }
 
 impl RowClick {
@@ -1293,6 +1294,11 @@ pub fn cluster_table<P: DataProvider>(
                                         picked = Some(TableAction::Relabel(i, op));
                                         ui.close();
                                     }
+                                }
+                                ui.separator();
+                                if ui.button("Find where these spikes belong").clicked() {
+                                    picked = Some(TableAction::Rehome(i));
+                                    ui.close();
                                 }
                             });
                     }

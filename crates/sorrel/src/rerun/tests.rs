@@ -1,0 +1,797 @@
+use clap::{error::ErrorKind, Parser};
+
+use super::*;
+use crate::{Cli, Cmd};
+
+fn parse(flags: &[&str]) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(
+        ["sorrel", "rerun", "data", "--cluster", "0"]
+            .into_iter()
+            .chain(flags.iter().copied()),
+    )
+}
+
+fn args(flags: &[&str]) -> (OpenArgs, RerunArgs) {
+    let Some(Cmd::Rerun { open, args }) = parse(flags).unwrap().cmd else {
+        panic!("expected rerun");
+    };
+    (open, args)
+}
+
+#[test]
+fn parses_preflight_ordered_columns_and_explicit_apply() {
+    let (open, preflight) = args(&[
+        "--preflight-only",
+        "--channels",
+        "3,1,2,0",
+        "--raw-channels",
+        "9",
+        "--source-sorter",
+        "kilosort3",
+        "--core-start",
+        "6000",
+        "--core-end",
+        "19000",
+        "--pad-sec",
+        "5",
+    ]);
+    assert!(preflight.preflight_only && preflight.read_only());
+    assert_eq!(open.n_channels, Some(9));
+    assert_eq!(open.sorter.as_deref(), Some("kilosort3"));
+    let config = preflight.plan_config();
+    assert_eq!(config.explicit_channels, Some(vec![3, 1, 2, 0]));
+    assert_eq!(config.window_core, Some((6000, 19000)));
+    assert_eq!(config.pad_sec, 5.0);
+    assert_eq!(config.sorter, SorterId::Lupin);
+
+    let (_, apply) = args(&["--apply-candidate", "1", "--rerun-unit", "8", "--save"]);
+    assert!(!apply.read_only());
+    assert_eq!(apply.apply_candidate, Some(ClusterId(1)));
+    assert_eq!(apply.rerun_unit, Some(8));
+    assert!(apply.save);
+}
+
+#[test]
+fn probe_modes_are_dataset_free_but_execution_requires_root_and_cluster() {
+    for (flags, list) in [
+        (&["--list-sorters", "--json"][..], true),
+        (&["--probe-only", "--sorter", "lupin", "--json"], false),
+    ] {
+        let cli = Cli::try_parse_from(["sorrel", "rerun"].into_iter().chain(flags.iter().copied()))
+            .unwrap();
+        let Some(Cmd::Rerun { open, args }) = cli.cmd else {
+            panic!("expected rerun");
+        };
+        assert!(open.root.is_none() && args.cluster.is_none());
+        assert!(args.json && args.read_only());
+        assert_eq!((args.list_sorters, args.probe_only), (list, !list));
+        assert_eq!(args.rerun_sorter, SorterId::Lupin);
+    }
+    for command in [
+        &["sorrel", "rerun", "data"][..],
+        &["sorrel", "rerun", "--cluster", "0"],
+        &["sorrel", "rerun", "--preflight-only"],
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(command).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+}
+
+#[test]
+fn parses_typed_sorter_device_and_preprocessing() {
+    for sorter in ["kilosort3", "waveclus"] {
+        assert!(parse(&["--sorter", sorter]).is_err());
+    }
+    for (wire, expected) in [
+        ("rocm:0", ComputeDevice::Rocm(Some(0))),
+        ("mps", ComputeDevice::Mps),
+    ] {
+        let (_, args) = args(&[
+            "--sorter",
+            "lupin",
+            "--device",
+            wire,
+            "--preprocessing",
+            "sorrel",
+            "--python",
+            "/existing environment/python",
+        ]);
+        let config = args.plan_config();
+        assert_eq!(config.device, expected);
+        assert_eq!(config.preprocessing_owner, PreprocessingOwner::Sorrel);
+        assert_eq!(
+            args.exec_config().python_override.as_deref(),
+            Some(Path::new("/existing environment/python"))
+        );
+    }
+}
+
+#[test]
+fn rejects_incomplete_apply_and_core_options_and_conflicting_modes() {
+    for flags in [
+        &["--save"][..],
+        &["--rerun-unit", "1"],
+        &["--apply-candidate", "1"],
+        &["--apply-candidate", "1", "--save"],
+        &["--core-start", "1"],
+        &["--core-end", "1"],
+    ] {
+        assert_eq!(
+            parse(flags).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+    for flags in [
+        &["--preflight-only", "--probe-only"][..],
+        &[
+            "--preflight-only",
+            "--apply-candidate",
+            "1",
+            "--rerun-unit",
+            "8",
+        ],
+        &[
+            "--probe-only",
+            "--apply-candidate",
+            "1",
+            "--rerun-unit",
+            "8",
+        ],
+    ] {
+        assert_eq!(
+            parse(flags).unwrap_err().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    assert!(parse(&["--channels", "4,foo"]).is_err());
+    assert!(parse(&["--timeout-sec", "0"]).is_err());
+}
+
+#[cfg(unix)]
+mod subprocess {
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sorrel_data::PhyLabelOp;
+    use sorrel_io::{ChannelId, RawFile, SampleIndex, TraceDtype, TraceSamples, TraceSlice};
+
+    use super::*;
+
+    const DONOR: ClusterId = ClusterId(0);
+    const DEST: ClusterId = ClusterId(1);
+    const FRAMES: usize = 10_000;
+    const CHANNELS: usize = 4;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        recording: PathBuf,
+        trace: Vec<f32>,
+        spikes: [Vec<SampleIndex>; 2],
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let recording = dir.path().join("recording.dat");
+            let spikes = [
+                [1000, 1999, 2000, 3000, 3500, 4000, 6000, 8000].as_slice(),
+                [2200, 3200, 3502, 4200].as_slice(),
+            ]
+            .map(|times| times.iter().copied().map(SampleIndex).collect::<Vec<_>>());
+            let mut trace = vec![0.0_f32; FRAMES * CHANNELS];
+            for time in spikes.iter().flatten() {
+                trace[time.0 as usize * CHANNELS] = -10.0;
+            }
+            fs::write(
+                &recording,
+                trace
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            Self {
+                dir,
+                recording,
+                trace,
+                spikes,
+            }
+        }
+
+        fn stub(&self, script: &str) -> RerunExecConfig {
+            let path = self.dir.path().join("mock interpreter");
+            fs::write(&path, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            RerunExecConfig {
+                timeout_secs: 5,
+                keep_artifacts: false,
+                python_override: Some(path),
+            }
+        }
+    }
+
+    impl DataProvider for Fixture {
+        type Label = u8;
+
+        fn sample_rate(&self) -> f32 {
+            1000.0
+        }
+        fn n_channels(&self) -> u32 {
+            CHANNELS as u32
+        }
+        fn n_samples(&self) -> SampleIndex {
+            SampleIndex(FRAMES as u64)
+        }
+        fn n_clusters(&self) -> u32 {
+            self.spikes.len() as u32
+        }
+        fn spike_times(&self, cluster: ClusterId) -> &[SampleIndex] {
+            &self.spikes[cluster.idx()]
+        }
+        fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            let offset = start.0 as usize * CHANNELS;
+            TraceSlice {
+                start,
+                n_channels: self.n_channels(),
+                samples: TraceSamples::F32(&self.trace[offset..offset + len as usize * CHANNELS]),
+            }
+        }
+        fn initial_labels(&self) -> Vec<Self::Label> {
+            vec![0; self.spikes.len()]
+        }
+        fn has_trace(&self) -> bool {
+            true
+        }
+        fn raw_file(&self) -> Option<RawFile> {
+            Some(RawFile {
+                path: self.recording.clone(),
+                dtype: TraceDtype::F32,
+                offset: 0,
+                hp_filtered: true,
+            })
+        }
+        fn phy_dir(&self) -> Option<&Path> {
+            Some(self.dir.path())
+        }
+    }
+
+    impl HasGeometry for Fixture {
+        fn channel_positions(&self) -> &[[f32; 2]] {
+            &[[0., 0.], [0., 20.], [0., 40.], [0., 60.]]
+        }
+        fn channel_shanks(&self) -> &[u32] {
+            &[9, 9, 9, 9]
+        }
+        fn channel_map(&self) -> &[ChannelId] {
+            &[ChannelId(0), ChannelId(2), ChannelId(1), ChannelId(3)]
+        }
+    }
+
+    impl ApplyPhyLabel for Fixture {
+        fn label_from_op(op: PhyLabelOp) -> u8 {
+            op as u8
+        }
+    }
+
+    fn plan(host: &SessionHost<Fixture>, device: ComputeDevice) -> RerunPlan {
+        plan_bounded_rerun(
+            &host.read(),
+            DONOR,
+            &RerunPlanConfig {
+                window_core: Some((2000, 6000)),
+                pad_sec: 1.0,
+                min_effective_pad_sec: 0.5,
+                min_core_sec: 1.0,
+                max_core_sec: 7.0,
+                device,
+                ..RerunPlanConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn listener_command(ready: &Path) -> Command {
+        let mut command = Command::new("python3");
+        command
+            .args([
+                "-c",
+                r#"
+import os, socket, sys, time
+from pathlib import Path
+if os.fork() == 0:
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    sock.listen()
+    ready = Path(sys.argv[1])
+    tmp = ready.with_suffix('.tmp')
+    tmp.write_text(f'127.0.0.1:{sock.getsockname()[1]}')
+    tmp.replace(ready)
+time.sleep(30)
+"#,
+            ])
+            .arg(ready);
+        command
+    }
+
+    fn listener_address(ready: &Path) -> SocketAddr {
+        fs::read_to_string(ready)
+            .expect("descendant never opened its listener")
+            .parse()
+            .unwrap()
+    }
+
+    fn assert_listener_closed(addr: SocketAddr) {
+        // SIGKILL delivery and descriptor closure may trail the leader's wait.
+        let start = Instant::now();
+        while TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "descendant survived group termination"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn cancel_kills_the_process_group_and_reaps_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| run_sidecar(listener_command(&ready), 5, &cancel));
+            let start = Instant::now();
+            while !ready.exists() && start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            let addr = listener_address(&ready);
+            TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+            let cancelled_at = Instant::now();
+            cancel.store(true, Ordering::Relaxed);
+            let error = job.join().unwrap().err().expect("job should be cancelled");
+            assert!(error.to_string().contains("cancelled"));
+            assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+            assert_listener_closed(addr);
+        });
+    }
+
+    #[test]
+    fn timeout_kills_the_process_group_and_reaps_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let start = Instant::now();
+        let error = run_sidecar(listener_command(&ready), 1, &AtomicBool::new(false))
+            .err()
+            .expect("job should time out");
+        assert!(error.to_string().contains("timed out after 1s"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_listener_closed(listener_address(&ready));
+    }
+
+    #[test]
+    fn overflowing_stdout_and_stderr_keep_only_their_tails() {
+        let mut command = Command::new("python3");
+        command.args(["-c", "import sys; print('x' * 2000000 + 'stdout end'); print('y' * 2000000 + 'stderr end', file=sys.stderr)"]);
+        let exit = run_sidecar(command, 5, &AtomicBool::new(false)).unwrap();
+        assert!(exit.status.success());
+        assert_eq!(exit.stdout.len(), LOG_LIMIT);
+        assert_eq!(exit.stderr.len(), LOG_LIMIT);
+        assert!(exit.stdout.ends_with("stdout end\n"));
+        assert!(exit.stderr.ends_with("stderr end\n"));
+    }
+
+    #[test]
+    fn probe_unavailable_preserves_structured_failure() {
+        let fixture = Fixture::new();
+        let exec = fixture.stub(r#"
+import runpy, sys, types
+sys.modules['torch'] = None
+sys.modules['spikeinterface'] = types.SimpleNamespace(__version__='0.106', sorters=types.SimpleNamespace(sorter_dict={}))
+script = sys.argv.pop(1)
+runpy.run_path(script, run_name='__main__')
+"#);
+        let report = probe_sorter(SorterId::Lupin, &exec, &AtomicBool::new(false)).unwrap();
+        assert!(!report.sorters[0].available);
+        assert_eq!(
+            report.sorters[0].error.as_deref(),
+            Some("lupin is not registered in this SpikeInterface")
+        );
+    }
+
+    #[test]
+    fn probe_all_preserves_structured_runtime_and_filters_to_the_registry() {
+        let fixture = Fixture::new();
+        let stub = r#"
+import runpy, sys
+from types import SimpleNamespace as NS
+backend = 'TEST_BACKEND'
+gpu = backend in ('cuda', 'rocm')
+sys.modules['torch'] = NS(__version__='test-torch', version=NS(
+    cuda='12.8' if backend == 'cuda' else None, hip='7.0' if backend == 'rocm' else None),
+    backends=NS(mps=NS(is_available=lambda: backend == 'mps')),
+    cuda=NS(is_available=lambda: gpu, device_count=lambda: 2, get_device_name=lambda i: f'gpu-{i}'))
+sorter = NS(is_installed=lambda: True, get_sorter_version=lambda: '1')
+def installed(version):
+    # No package installs influence these fixture results.
+    return NS(is_installed=lambda: True, get_sorter_version=lambda: version)
+sys.modules['packaging.version'] = NS(Version=lambda s: tuple(map(int, s.split('.'))))
+sys.version_info = (3, 11)
+sys.modules['hdbscan'] = None
+sorters = NS(sorter_dict=dict(lupin=sorter, rtsort=sorter, simple=sorter, spykingcircus2=sorter, kilosort3=sorter,
+                              kilosort4=installed('4.1.0'), vanillasort=installed('0.2.1'),
+                              dartsort=sorter),
+             get_default_sorter_params=lambda name: {})
+sys.modules['spikeinterface'] = NS(__version__='0.106', sorters=sorters)
+print('x' * 100000)
+script = sys.argv.pop(1)
+runpy.run_path(script, run_name='__main__')
+"#;
+        for (backend, device, count) in [
+            ("cuda", ComputeDevice::Cuda(None), 2),
+            ("rocm", ComputeDevice::Rocm(None), 2),
+            ("mps", ComputeDevice::Mps, 1),
+            ("none", ComputeDevice::Cpu, 0),
+        ] {
+            let exec = fixture.stub(&stub.replace("TEST_BACKEND", backend));
+            let report = probe_all_sorters(&exec, &AtomicBool::new(false)).unwrap();
+            assert_eq!(report.gpu.backend, backend);
+            assert_eq!(report.gpu.available, count > 0);
+            assert_eq!(report.gpu.device_count, count);
+            assert_eq!(report.gpu.devices.len(), count);
+            assert_eq!(
+                report.gpu.hip_version.as_deref(),
+                (backend == "rocm").then_some("7.0")
+            );
+            assert_eq!(
+                report.gpu.cuda_version.as_deref(),
+                (backend == "cuda").then_some("12.8")
+            );
+            assert_eq!(report.gpu.mps_available, backend == "mps");
+            let lookup = |id| {
+                report
+                    .sorters
+                    .iter()
+                    .find(|entry| entry.sorter == id)
+                    .unwrap()
+            };
+            assert_eq!(lookup(SorterId::Lupin).resolved_auto_device, Some(device));
+            assert_eq!(lookup(SorterId::RtSort).available, backend == "cuda");
+            assert_eq!(
+                lookup(SorterId::SpykingCircus2).resolved_auto_device,
+                Some(ComputeDevice::Cpu)
+            );
+            assert!(!lookup(SorterId::Simple).available);
+            assert!(lookup(SorterId::Simple)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("hdbscan"));
+            for (id, minimum) in [
+                (SorterId::Kilosort4, "4.1.1"),
+                (SorterId::VanillaSort, "0.2.2"),
+                (SorterId::Dartsort, "Python >= 3.12"),
+            ] {
+                let entry = lookup(id);
+                assert!(!entry.available);
+                assert!(entry.error.as_deref().unwrap().contains(minimum));
+            }
+            for entry in &report.sorters {
+                let expected = [
+                    ComputeDevice::Cpu,
+                    ComputeDevice::Cuda(None),
+                    ComputeDevice::Rocm(None),
+                    ComputeDevice::Mps,
+                ]
+                .into_iter()
+                .filter(|device| entry.sorter.spec().validate_device(*device).is_ok());
+                assert!(entry.supported_devices.iter().copied().eq(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn real_sidecar_preserves_preprocessing_ownership_and_rejects_unavailable_devices() {
+        let fixture = Fixture::new();
+        let exec = fixture.stub(r#"
+import runpy, sys, types
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+class Recording:
+    def __init__(self, chain=()):
+        self.chain = chain
+    def frame_slice(self, *, start_frame, end_frame):
+        assert (start_frame, end_frame) == (1000, 7000)
+        return self
+    def select_channels(self, cols):
+        assert cols == [0, 2, 1, 3]
+        return self
+    def set_probe(self, probe, *, group_mode):
+        assert group_mode == 'by_shank'
+        return self
+    def annotate(self, *, is_filtered):
+        assert is_filtered is True
+        self.chain += ('annotated',)
+
+def highpass(recording, **kwargs):
+    assert kwargs == dict(freq_min=300, dtype='float32')
+    return Recording(recording.chain + ('highpass',))
+
+def cmr(recording, **kwargs):
+    assert kwargs == dict(reference='global', operator='median', dtype='float32')
+    return Recording(recording.chain + ('cmr',))
+
+class Wobble:
+    def __init__(self, recording, templates, *, engine):
+        assert engine == 'torch'
+        self.torch_device = 'cpu'
+
+matching_methods = {'wobble': Wobble}
+
+def run_sorter(name, recording, **kwargs):
+    assert name == 'lupin'
+    assert recording.chain == expected_sorter_chain, recording.chain
+    if 'template_matching_kwargs' in kwargs:
+        assert kwargs['template_matching_kwargs']['torch_device'] == expected_torch_device
+    elif expected_torch_device != 'cpu':
+        matcher = matching_methods[kwargs['template_matching_engine']](recording, None)
+        assert matcher.torch_device == expected_torch_device
+    return NS(get_unit_ids=lambda: [7], get_unit_spike_train=lambda *args, **kwargs: [1234])
+
+sys.modules.update({
+    'numpy': NS(arange=range, dtype=lambda value: NS(itemsize=4), sort=lambda frames: NS(
+        dtype=int, tolist=lambda: frames), issubdtype=issubclass, integer=int),
+    'probeinterface': NS(Probe=lambda **kw: NS(set_contacts=lambda *a, **kw: None,
+                                               set_device_channel_indices=lambda *a: None)),
+    'spikeinterface.core': NS(BinaryRecordingExtractor=lambda **kw: Recording()),
+    'spikeinterface.preprocessing': NS(highpass_filter=highpass, common_reference=cmr),
+    'spikeinterface.sortingcomponents.matching.method_list': NS(matching_methods=matching_methods),
+    'spikeinterface': NS(sorters=NS(
+        sorter_dict={'lupin': NS(is_installed=lambda: True, get_sorter_version=lambda: '1')},
+        get_default_sorter_params=lambda name: {} if use_legacy_lupin else {'template_matching_kwargs': {}},
+        run_sorter=run_sorter)),
+    'torch': NS(__version__='test', version=NS(hip='7.0'), backends=NS(),
+                cuda=NS(is_available=lambda: True, device_count=lambda: 1, get_device_name=lambda i: 'AMD')),
+})
+sidecar = runpy.run_path(sys.argv[1])
+run = sidecar['run']
+def peak(recording, cols, frames):
+    assert recording.chain == expected_peak_chain, recording.chain
+    return 2
+run.__globals__['peak_raw_col'] = peak
+import json
+flags = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+plan_path, out, work = map(Path, (flags['--plan'], flags['--out'], flags['--work-dir']))
+plan = json.loads(plan_path.read_text())
+p = plan['provenance']
+outcome = []
+for owner, highpassed, device, use_legacy_lupin, expected_sorter_chain, expected_peak_chain, expected_torch_device in (
+    ('sorter', False, 'auto', False, (), ('highpass', 'cmr'), 'cuda'),
+    ('sorrel', False, 'rocm:0', True, ('highpass', 'cmr'), ('highpass', 'cmr'), 'cuda:0'),
+    ('sorter', True, 'cpu', True, ('annotated',), ('annotated', 'cmr'), 'cpu'),
+    ('sorrel', True, 'cpu', False, ('annotated',), ('annotated', 'cmr'), 'cpu'),
+):
+    p.update(preprocessing_owner=owner, already_highpassed=highpassed, requested_device=device)
+    plan_path.write_text(json.dumps(plan))
+    run(plan_path, out, work)
+    payload = json.loads(out.read_text())
+    assert payload['units'][0]['peak_raw_col'] == 2
+    assert payload['provenance']['resolved_device'] == ('rocm' if device == 'auto' else device)
+    assert payload['provenance']['effective_params_json']['apply_preprocessing'] == (
+        owner == 'sorter' and not highpassed)
+    outcome.append(payload)
+for device, diagnostic in [('cuda', 'unavailable'), ('rocm:1', 'out of range'), ('mps', 'unavailable')]:
+    p['requested_device'] = device
+    plan_path.write_text(json.dumps(plan))
+    try:
+        run(plan_path, out, work)
+    except ValueError as exc:
+        assert diagnostic in str(exc), exc
+    else:
+        raise AssertionError(f'{device} silently fell back')
+out.write_text(json.dumps(outcome[0]))
+"#);
+        let host = SessionHost::new(Session::in_memory(fixture));
+        let plan = plan(&host, ComputeDevice::Auto);
+        let payload = execute_bounded_rerun(&plan, &exec, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            payload.provenance.resolved_device,
+            ComputeDevice::Rocm(None)
+        );
+        assert_eq!(payload.units[0].peak_raw_col, Some(2));
+    }
+
+    #[test]
+    fn mock_sidecar_scores_bipartite_evidence_and_only_applies_core_matches() {
+        let fixture = Fixture::new();
+        let exec = fixture.stub(r#"
+import argparse, json, os, sys
+from pathlib import Path
+parser = argparse.ArgumentParser()
+for arg in ('--plan', '--out', '--work-dir'):
+    parser.add_argument(arg, type=Path, required=True)
+a = parser.parse_args(sys.argv[2:])
+assert Path(sys.argv[1]).is_file() and a.plan.parent == a.out.parent == a.work_dir.parent
+plan = json.loads(a.plan.read_text())
+p = plan['provenance']
+cols = [c['raw_col'] for c in p.pop('channels')]
+assert cols == [0, 2, 1, 3]
+assert [p['core_start'], p['core_end']] == [2000, 6000]
+fields = ('dataset_identity', 'raw_path', 'sample_rate_hz', 'pad_start', 'pad_end', 'segment_index',
+          'sorter', 'requested_device', 'preprocessing_owner')
+provenance = {key: p[key] for key in fields}
+provenance.update(plan_id=plan['plan_id'], channel_raw_cols=cols, sorter_version='stub-1',
+                  resolved_device='cpu', effective_params_json=p['effective_sorter_params_json'])
+units = [dict(unit_id=uid, crop_frames=[t-p['pad_start'] for t in train], peak_raw_col=0) for uid, train in (
+    (7, [1000, 1999, 2000, 2200, 3501, 4000, 4200, 5000, 6000]), (8, [3000, 3200]), (9, [5100]),
+)]
+a.work_dir.mkdir()
+tmp = a.out.with_suffix('.tmp')
+tmp.write_text(json.dumps(dict(provenance=provenance, units=units)))
+os.replace(tmp, a.out)
+"#);
+        let host = SessionHost::new(Session::in_memory(fixture));
+        let explicit = plan(&host, ComputeDevice::Rocm(Some(0)));
+        assert!(
+            execute_bounded_rerun(&explicit, &exec, &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("resolved_device cpu does not match explicit request rocm:0")
+        );
+        let plan = plan(&host, ComputeDevice::Auto);
+        let mut payload = execute_bounded_rerun(&plan, &exec, &AtomicBool::new(false)).unwrap();
+        let config = RerunMatchConfig {
+            tolerance_samples: 1,
+            min_shift_samples: 50,
+            ..RerunMatchConfig::default()
+        };
+        let report = evaluate_rerun_output(&plan, &payload, &config).unwrap();
+        assert_eq!(
+            report
+                .matrix
+                .cells
+                .iter()
+                .map(|c| (c.rerun_unit, c.curated_cluster, c.matched_count))
+                .collect::<Vec<_>>(),
+            [(7, 0, 2), (7, 1, 2), (8, 0, 1), (8, 1, 1)]
+        );
+        let unit = &report.matrix.rerun_units[0];
+        assert_eq!(
+            (
+                unit.total_core_detections,
+                unit.matched_detections,
+                unit.contested_detections,
+                unit.unmatched_detections
+            ),
+            (6, 4, 1, 1)
+        );
+        assert!(report.matrix.chance_shift_trials > 0);
+        let mut text = Vec::new();
+        write_evidence(&mut text, &Output::new(&plan, &report)).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("9\t1\t0\t0.0000\t0.0000\tN/A\tN/A"));
+        assert!(text.contains("Rerun unit 7: 1 contested, 1 unmatched (advisory only)"));
+        assert_eq!(host.read().spike_times(DONOR).len(), 8);
+
+        payload.provenance.channel_raw_cols.reverse();
+        assert!(evaluate_rerun_output(&plan, &payload, &config)
+            .unwrap_err()
+            .contains("provenance mismatch: channel_raw_cols"));
+        let commit = report
+            .commit_plan_for_candidate(&plan, &host.read(), DEST, 7, Method::Algo("rerun".into()))
+            .unwrap();
+        let outcome = apply_rehome(&host, Actor::Human, &commit).unwrap();
+        assert_eq!(outcome.moved_count, 2);
+        let session = host.read();
+        assert_eq!(
+            session.spike_times(DONOR),
+            [1000, 1999, 3000, 3500, 6000, 8000].map(SampleIndex)
+        );
+        assert_eq!(
+            session.spike_times(DEST),
+            [2000, 2200, 3200, 3502, 4000, 4200].map(SampleIndex)
+        );
+    }
+}
+
+#[cfg(windows)]
+mod windows_subprocess {
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    use super::*;
+
+    const ROLE: &str = "SORREL_TEST_JOB_ROLE";
+    const READY: &str = "SORREL_TEST_JOB_READY";
+
+    fn helper(role: &str, ready: &Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "rerun::tests::windows_subprocess::job_tree_helper",
+            ])
+            .env(ROLE, role)
+            .env(READY, ready);
+        command
+    }
+
+    #[test]
+    fn job_tree_helper() {
+        let Ok(role) = std::env::var(ROLE) else {
+            return;
+        };
+        let ready = PathBuf::from(std::env::var_os(READY).unwrap());
+        match role.as_str() {
+            "leader" => {
+                let status = helper("child", &ready).status().unwrap();
+                assert!(status.success());
+            }
+            "child" => {
+                let status = helper("grandchild", &ready).status().unwrap();
+                assert!(status.success());
+            }
+            "grandchild" => {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let tmp = ready.with_extension("tmp");
+                fs::write(&tmp, listener.local_addr().unwrap().to_string()).unwrap();
+                fs::rename(tmp, ready).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                drop(listener);
+            }
+            _ => panic!("unexpected worker role"),
+        }
+    }
+
+    fn wait_for_listener(ready: &Path) -> SocketAddr {
+        let start = Instant::now();
+        while !ready.exists() && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let addr = fs::read_to_string(ready)
+            .expect("grandchild never opened its listener")
+            .parse()
+            .unwrap();
+        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).unwrap();
+        addr
+    }
+
+    fn assert_listener_closed(addr: SocketAddr) {
+        let start = Instant::now();
+        while TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "grandchild survived job termination"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn cancel_terminates_windows_job_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_sidecar(helper("leader", &ready), 6, &cancel));
+            let addr = wait_for_listener(&ready);
+            cancel.store(true, Ordering::Relaxed);
+            let error = worker.join().unwrap().err().expect("expected cancellation");
+            assert!(error.to_string().contains("cancelled"));
+            assert_listener_closed(addr);
+        });
+    }
+
+    #[test]
+    fn timeout_terminates_windows_job_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        std::thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| run_sidecar(helper("leader", &ready), 5, &AtomicBool::new(false)));
+            let addr = wait_for_listener(&ready);
+            let error = worker.join().unwrap().err().expect("expected timeout");
+            assert!(error.to_string().contains("timed out after 5s"));
+            assert_listener_closed(addr);
+        });
+    }
+}

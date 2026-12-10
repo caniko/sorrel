@@ -47,7 +47,11 @@ pub mod quality_ext;
 pub mod raw_waveform;
 mod refractory;
 #[cfg(feature = "native")]
+pub mod rehome;
+#[cfg(feature = "native")]
 pub mod report;
+#[cfg(feature = "native")]
+pub mod rerun;
 #[cfg(feature = "native")]
 pub mod robust_cleanup;
 #[cfg(feature = "native")]
@@ -57,6 +61,7 @@ pub mod save;
 #[cfg(feature = "native")]
 pub mod serve;
 pub mod session;
+pub mod sorters;
 pub mod spike_depth;
 #[cfg(feature = "native")]
 pub mod suggest;

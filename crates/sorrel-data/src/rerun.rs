@@ -1,0 +1,1818 @@
+//! Plan and evaluate an advisory local sorter rerun without loading an analyzer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+pub use sorrel_compute::rerun::RerunMatchConfig;
+use sorrel_compute::rerun::{
+    match_rerun_to_curated, CellCorrespondence, CuratedSpikeEvent, RerunCoreWindow,
+    RerunCorrespondenceMatrix, RerunDetection,
+};
+use sorrel_io::{ClusterId, DataProvider, HasGeometry, RawFile, SampleIndex};
+
+use crate::command::Method;
+use crate::rehome::{
+    probe_path, rehome_shortlist, validate_rehome_basis, Contact, RehomeBasisSet, RehomeCommitPlan,
+    RehomeConfig,
+};
+use crate::session::{ApplyPhyLabel, Session};
+use crate::sorters::{ComputeDevice, PreprocessingOwner, SorterId, SorterSpec};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerunPlanConfig {
+    pub window_core: Option<(u64, u64)>,
+    pub pad_sec: f64,
+    pub min_effective_pad_sec: f64,
+    /// Ordered raw-file columns. Explicit columns do not require shank metadata.
+    pub explicit_channels: Option<Vec<usize>>,
+    pub max_channels: usize,
+    pub min_channels: usize,
+    pub min_core_sec: f64,
+    pub max_core_sec: f64,
+    pub sorter: SorterId,
+    pub device: ComputeDevice,
+    pub preprocessing_owner: PreprocessingOwner,
+    pub sorter_params_json: Value,
+    pub rehome_config: RehomeConfig,
+}
+
+impl Default for RerunPlanConfig {
+    fn default() -> Self {
+        Self {
+            window_core: None,
+            pad_sec: 15.0,
+            min_effective_pad_sec: 5.0,
+            explicit_channels: None,
+            max_channels: 16,
+            min_channels: 4,
+            min_core_sec: 10.0,
+            max_core_sec: 180.0,
+            sorter: SorterId::Lupin,
+            device: ComputeDevice::Auto,
+            preprocessing_owner: PreprocessingOwner::Sorter,
+            sorter_params_json: Value::Object(Default::default()),
+            rehome_config: RehomeConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RerunChannelSpec {
+    pub raw_col: usize,
+    pub device_id: u32,
+    /// `u32::MAX` means unknown and is only emitted for an explicit raw column.
+    pub shank: u32,
+    pub pos_um: [f32; 2],
+    /// If false, `pos_um` is not a physical position.
+    pub position_verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorStatus {
+    Assessable,
+    UnassessableNoAnchors,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CandidateAnchorReport {
+    pub cluster: ClusterId,
+    pub core_anchor_count: usize,
+    pub status: AnchorStatus,
+    /// A viable alternative scored core with both donor and candidate anchors.
+    pub suggested_anchor_window: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RerunProvenance {
+    pub dataset_identity: Vec<u8>,
+    pub raw_path: PathBuf,
+    pub sample_rate_hz: f64,
+    pub n_raw_channels: u32,
+    pub raw_dtype: String,
+    pub raw_offset_bytes: u64,
+    pub channels: Vec<RerunChannelSpec>,
+    pub segment_index: u32,
+    pub pad_start: u64,
+    pub core_start: u64,
+    pub core_end: u64,
+    pub pad_end: u64,
+    pub already_highpassed: bool,
+    pub sorter: SorterId,
+    pub requested_device: ComputeDevice,
+    pub preprocessing_owner: PreprocessingOwner,
+    pub sorter_params_json: Value,
+    /// Crop-specific parameters before resolving an `Auto` device.
+    pub effective_sorter_params_json: Value,
+}
+
+impl RerunProvenance {
+    pub fn core(&self) -> RerunCoreWindow {
+        RerunCoreWindow {
+            core_start: self.core_start,
+            core_end: self.core_end,
+        }
+    }
+}
+
+/// The scored core and live curation basis captured before starting the sorter.
+#[derive(Serialize)]
+pub struct RerunPlan {
+    pub donor: ClusterId,
+    pub provenance: RerunProvenance,
+    pub donor_basis: String,
+    pub shortlist_digest: String,
+    pub metrics_version: u64,
+    pub donor_core_anchor_count: usize,
+    pub candidate_anchors: Vec<CandidateAnchorReport>,
+    pub actual_pad_left_samples: u64,
+    pub actual_pad_right_samples: u64,
+    pub boundary_trimmed: bool,
+    plan_id: String,
+    #[serde(skip)]
+    basis_set: RehomeBasisSet,
+    #[serde(skip)]
+    curated: Vec<CuratedSpikeEvent>,
+    #[serde(skip)]
+    file_stamp: FileStamp,
+}
+
+impl RerunPlan {
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
+    fn hash(&self) -> Result<String, serde_json::Error> {
+        let bytes = serde_json::to_vec(&(
+            "sorrel-bounded-rerun-v2",
+            self.donor,
+            &self.provenance,
+            &self.donor_basis,
+            &self.shortlist_digest,
+            self.metrics_version,
+            &self.file_stamp,
+        ))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    fn validate_id(&self) -> Result<(), String> {
+        if self.hash().map_err(|e| e.to_string())? != self.plan_id {
+            return Err("rerun plan provenance or curation basis changed".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RerunPreflightError {
+    #[error("rerun needs readable continuous trace samples")]
+    MissingTrace,
+    #[error("rerun needs a local raw recording file accessible to the sorter")]
+    MissingRawFile,
+    #[error("raw recording {}: {source}", path.display())]
+    RawFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("rerun needs a single zero-based continuous raw segment: {0}")]
+    UnsupportedLayout(String),
+    #[error("trace at session frame {start} is missing, incomplete, or not yet resident")]
+    IncompleteTrace { start: u64 },
+    #[error("trace at session frame {start}: {source:#}")]
+    TraceRead {
+        start: u64,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error("unsupported sorter configuration: {0}")]
+    UnsupportedSorterConfig(String),
+    #[error("{sorter} requires verified positions for every selected contact")]
+    UnverifiedLocations { sorter: SorterId },
+    #[error("rerun configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("rerun channel geometry: {0}")]
+    InvalidGeometry(String),
+    #[error("rerun requires verified shank metadata or explicit raw columns")]
+    UnverifiedShank,
+    #[error(
+        "the donor shank could not be located from its trace anchors; supply explicit raw columns"
+    )]
+    UnlocatedDonorShank,
+    #[error("rerun needs at least {required} channels; found {actual}")]
+    InsufficientChannels { required: usize, actual: usize },
+    #[error("rerun scoring core [{start}, {end}) does not meet the recording or duration bounds")]
+    InvalidCore { start: u64, end: u64 },
+    #[error("donor {donor} has no spikes in the scored rerun core")]
+    NoDonorSpikesInCore { donor: ClusterId },
+    #[error("rerun shortlist: {0}")]
+    Shortlist(String),
+    #[error("rerun shortlist trace anchors are not yet resident")]
+    ShortlistPending,
+    #[error("cannot serialize rerun plan provenance: {0}")]
+    Provenance(#[from] serde_json::Error),
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    device_and_inode: (u64, u64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self, RerunPreflightError> {
+        let err = |source| RerunPreflightError::RawFile {
+            path: path.into(),
+            source,
+        };
+        if !fs::metadata(path).map_err(err)?.is_file() {
+            return Err(RerunPreflightError::UnsupportedLayout(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        let metadata = File::open(path).and_then(|f| f.metadata()).map_err(err)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().map_err(err)?,
+            #[cfg(unix)]
+            device_and_inode: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+struct TraceInput {
+    raw: RawFile,
+    n_frames: u64,
+    n_channels: u32,
+    rate: f64,
+    stamp: FileStamp,
+}
+
+fn trace_input(p: &impl DataProvider) -> Result<TraceInput, RerunPreflightError> {
+    use RerunPreflightError::{MissingRawFile, MissingTrace, UnsupportedLayout};
+    let (n_frames, n_channels) = (p.n_samples().0, p.n_channels());
+    if !p.has_trace() || n_frames == 0 || n_channels == 0 {
+        return Err(MissingTrace);
+    }
+    let mut raw = p
+        .raw_file()
+        .filter(|raw| !raw.path.as_os_str().is_empty())
+        .ok_or(MissingRawFile)?;
+    // SortingAnalyzerProvider also validates its segment metadata here.
+    let rate = p
+        .exact_sample_rate()
+        .map_err(|e| UnsupportedLayout(format!("{e:#}")))?;
+    let span = p.session_span();
+    if p.trace_provenance()
+        .get("num_segments")
+        .is_some_and(|n| n.as_u64() != Some(1))
+        || span.n_intervals() > 1
+        || span.start.0 != 0
+        || !rate.is_finite()
+        || !(1_000.0..=1_000_000.0).contains(&rate)
+        || n_channels > 4096
+    {
+        return Err(UnsupportedLayout(
+            "invalid segment, channel count, or sample rate".into(),
+        ));
+    }
+    if raw
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cbin"))
+    {
+        return Err(UnsupportedLayout(
+            "compressed raw files are not binary sidecar inputs".into(),
+        ));
+    }
+    raw.path = raw
+        .path
+        .canonicalize()
+        .map_err(|source| RerunPreflightError::RawFile {
+            path: raw.path.clone(),
+            source,
+        })?;
+    let stamp = FileStamp::read(&raw.path)?;
+    let frame_bytes = u64::from(n_channels) * raw.dtype.size_bytes() as u64;
+    if n_frames
+        .checked_mul(frame_bytes)
+        .and_then(|n| n.checked_add(raw.offset))
+        .is_none_or(|required| stamp.len < required)
+    {
+        return Err(UnsupportedLayout(
+            "raw file is too short for the declared frames or has an invalid offset".into(),
+        ));
+    }
+    Ok(TraceInput {
+        raw,
+        n_frames,
+        n_channels,
+        rate,
+        stamp,
+    })
+}
+
+fn probe_trace(p: &impl DataProvider, start: u64, frames: u32) -> Result<(), RerunPreflightError> {
+    let trace = p
+        .read_trace(SampleIndex(start), frames)
+        .map_err(|source| RerunPreflightError::TraceRead { start, source })?;
+    if trace.start.0 != start
+        || trace.n_channels != p.n_channels()
+        || trace.samples.is_empty()
+        || trace.samples.len() != frames as usize * trace.n_channels as usize
+    {
+        return Err(RerunPreflightError::IncompleteTrace { start });
+    }
+    Ok(())
+}
+
+fn verify_crop(p: &impl DataProvider, crop: Range<u64>) -> Result<(), RerunPreflightError> {
+    // Raw mirrors can be sparse even when their logical file length is right.
+    // Check both crop boundaries and every interior block before exposing the
+    // raw path; examining only the boundary samples would miss interior holes.
+    probe_trace(p, crop.start, 1)?;
+    probe_trace(p, crop.end - 1, 1)?;
+    let block = u64::from((1024 * 1024 / p.n_channels()).max(1));
+    let mut start = crop.start + 1;
+    let end = crop.end - 1;
+    while start < end {
+        let len = (end - start).min(block);
+        probe_trace(p, start, len as u32)?;
+        start += len;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ProbeGroup {
+    probes: Vec<Probe>,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    si_units: Option<String>,
+    contact_positions: Vec<Vec<f32>>,
+    device_channel_indices: Option<Vec<i64>>,
+    shank_ids: Option<Vec<Value>>,
+}
+
+fn probe_contacts(path: &Path, n_channels: u32) -> Result<Vec<Contact>, RerunPreflightError> {
+    let error = |message: &str| {
+        RerunPreflightError::InvalidGeometry(format!("{}: {message}", path.display()))
+    };
+    let bytes = fs::read(path).map_err(|e| error(&e.to_string()))?;
+    // The general viewer parser can synthesize shank 0 from absent metadata.
+    // Inspect the explicit per-contact fields instead for rerun selection.
+    let group: ProbeGroup = serde_json::from_slice(&bytes).map_err(|e| error(&e.to_string()))?;
+    let mut out = Vec::new();
+    let mut next_shank = 0;
+    let implicit_map = group.probes.len() == 1;
+    if group.probes.is_empty() {
+        return Err(error("no probes"));
+    }
+    for probe in group.probes {
+        let n = probe.contact_positions.len();
+        if n == 0
+            || n > 4096
+            || probe.si_units.as_deref().is_some_and(|u| u != "um")
+            || probe
+                .device_channel_indices
+                .as_ref()
+                .map_or(!implicit_map || n != n_channels as usize, |v| v.len() != n)
+            || probe.shank_ids.as_ref().is_some_and(|v| v.len() != n)
+        {
+            return Err(error(
+                "inconsistent contact positions, device map, shank ids, or position units",
+            ));
+        }
+        let mut shanks = BTreeMap::new();
+        for (i, position) in probe.contact_positions.into_iter().enumerate() {
+            let raw = probe
+                .device_channel_indices
+                .as_ref()
+                .map_or(i as i64, |cols| cols[i]);
+            if raw == -1 || raw == i64::from(u32::MAX) {
+                continue;
+            }
+            let raw = u32::try_from(raw).map_err(|_| error("invalid device channel index"))?;
+            let [x, y, ..] = position.as_slice() else {
+                return Err(error("missing contact coordinates"));
+            };
+            if !x.is_finite() || !y.is_finite() {
+                return Err(error("non-finite contact coordinates"));
+            }
+            let shank = match probe.shank_ids.as_ref().map(|ids| &ids[i]) {
+                None => None,
+                Some(Value::String(id)) if id.is_empty() => None,
+                Some(id @ Value::String(_)) => id.as_str().map(str::to_owned),
+                Some(id) => Some(
+                    id.as_u64()
+                        .ok_or_else(|| error("invalid shank id"))?
+                        .to_string(),
+                ),
+            }
+            .map(|id| {
+                *shanks.entry(id).or_insert_with(|| {
+                    let shank = next_shank;
+                    next_shank += 1;
+                    shank
+                })
+            });
+            out.push(Contact {
+                raw,
+                xy: Some([*x, *y]),
+                shank,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn geometry<P: DataProvider + HasGeometry>(
+    session: &Session<P>,
+    n_channels: u32,
+    explicit: bool,
+) -> Result<Vec<Contact>, RerunPreflightError> {
+    let invalid = |s: &str| RerunPreflightError::InvalidGeometry(s.into());
+    let out = if let Some(path) = probe_path(session) {
+        probe_contacts(&path, n_channels)?
+    } else {
+        let p = &session.provider;
+        let (map, shanks, xy) = (p.channel_map(), p.channel_shanks(), p.channel_positions());
+        let n = if map.is_empty() {
+            n_channels as usize
+        } else {
+            map.len()
+        };
+        if n > 4096
+            || (!shanks.is_empty() && shanks.len() != n)
+            || (!xy.is_empty() && xy.len() != n)
+        {
+            return Err(invalid(
+                "inconsistent provider contact, shank, or channel map lengths",
+            ));
+        }
+        (0..n)
+            .filter_map(|i| {
+                let raw = map.get(i).map_or(i as u32, |id| id.0);
+                (raw != u32::MAX).then(|| Contact {
+                    raw,
+                    xy: xy
+                        .get(i)
+                        .copied()
+                        .filter(|p| p.iter().all(|v| v.is_finite())),
+                    shank: shanks.get(i).copied().filter(|&s| s != u32::MAX),
+                })
+            })
+            .collect()
+    };
+    let mut used = BTreeSet::new();
+    if out
+        .iter()
+        .any(|c| c.raw >= n_channels || !used.insert(c.raw))
+    {
+        return Err(invalid(
+            "probe mapping has an out-of-bounds or duplicate raw column",
+        ));
+    }
+    if !explicit && (out.is_empty() || out.iter().any(|c| c.shank.is_none())) {
+        return Err(RerunPreflightError::UnverifiedShank);
+    }
+    if !explicit && out.iter().any(|c| c.xy.is_none()) {
+        return Err(invalid(
+            "verified contact positions are required for automatic channel selection",
+        ));
+    }
+    Ok(out)
+}
+
+fn channel_spec(raw: u32, contact: Option<&Contact>) -> RerunChannelSpec {
+    let xy = contact.and_then(|c| c.xy);
+    RerunChannelSpec {
+        raw_col: raw as usize,
+        device_id: raw,
+        shank: contact.and_then(|c| c.shank).unwrap_or(u32::MAX),
+        pos_um: xy.unwrap_or_default(),
+        position_verified: xy.is_some(),
+    }
+}
+
+fn explicit_specs(
+    columns: &[usize],
+    n_channels: u32,
+    contacts: &[Contact],
+    config: &RerunPlanConfig,
+) -> Result<Vec<RerunChannelSpec>, RerunPreflightError> {
+    let mut unique = BTreeSet::new();
+    if columns.len() > config.max_channels
+        || columns
+            .iter()
+            .any(|&col| col >= n_channels as usize || !unique.insert(col))
+    {
+        return Err(RerunPreflightError::InvalidConfig(
+            "explicit channels exceed max_channels, repeat, or are outside the raw file",
+        ));
+    }
+    require_channels(columns.len(), config.min_channels)?;
+    Ok(columns
+        .iter()
+        .map(|&col| channel_spec(col as u32, contacts.iter().find(|c| c.raw as usize == col)))
+        .collect())
+}
+
+fn require_channels(actual: usize, required: usize) -> Result<(), RerunPreflightError> {
+    if actual < required {
+        return Err(RerunPreflightError::InsufficientChannels { required, actual });
+    }
+    Ok(())
+}
+
+fn validate_sorter_contacts(
+    spec: SorterSpec,
+    channels: &[RerunChannelSpec],
+) -> Result<(), RerunPreflightError> {
+    if spec.requires_locations && channels.iter().any(|c| !c.position_verified) {
+        return Err(RerunPreflightError::UnverifiedLocations { sorter: spec.id });
+    }
+    let required = spec.min_contacts_per_shank;
+    if required > 1 {
+        let mut counts = BTreeMap::new();
+        for channel in channels {
+            if channel.shank == u32::MAX {
+                return Err(RerunPreflightError::UnsupportedSorterConfig(format!(
+                    "{} needs verified shanks to check its minimum of {required} contacts per shank",
+                    spec.id
+                )));
+            }
+            *counts.entry(channel.shank).or_insert(0usize) += 1;
+        }
+        if let Some((shank, actual)) = counts.into_iter().find(|&(_, count)| count < required) {
+            return Err(RerunPreflightError::UnsupportedSorterConfig(format!(
+                "{} needs at least {required} contacts per shank; shank {shank} has {actual}",
+                spec.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn automatic_specs(
+    geometry: &[Contact],
+    peak: Option<usize>,
+    config: &RerunPlanConfig,
+) -> Result<Vec<RerunChannelSpec>, RerunPreflightError> {
+    let peak = peak
+        .and_then(|i| geometry.get(i))
+        .ok_or(RerunPreflightError::UnlocatedDonorShank)?;
+    let mut contacts: Vec<_> = geometry.iter().filter(|c| c.shank == peak.shank).collect();
+    require_channels(contacts.len(), config.min_channels)?;
+    let distance = |contact: &Contact| {
+        let [x, y] = contact.xy.unwrap_or_default();
+        let [px, py] = peak.xy.unwrap_or_default();
+        (f64::from(x) - f64::from(px)).hypot(f64::from(y) - f64::from(py))
+    };
+    contacts.sort_unstable_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.raw.cmp(&b.raw)));
+    contacts.truncate(config.max_channels);
+    Ok(contacts
+        .into_iter()
+        .map(|c| channel_spec(c.raw, Some(c)))
+        .collect())
+}
+
+struct WindowLimits {
+    pad: u64,
+    min_pad: u64,
+    min_core: u64,
+    max_core: u64,
+}
+
+fn window_limits(config: &RerunPlanConfig, rate: f64) -> Result<WindowLimits, RerunPreflightError> {
+    let frames = |sec: f64| {
+        let frames = (sec * rate).round();
+        (frames.is_finite() && (0.0..u64::MAX as f64).contains(&frames) && sec >= 0.0)
+            .then_some(frames as u64)
+    };
+    let (Some(pad), Some(min_pad), Some(min_core), Some(max_core)) = (
+        frames(config.pad_sec),
+        frames(config.min_effective_pad_sec),
+        frames(config.min_core_sec),
+        frames(config.max_core_sec),
+    ) else {
+        return Err(RerunPreflightError::InvalidConfig(
+            "duration must be finite, nonnegative, and fit in sample coordinates",
+        ));
+    };
+    if min_core == 0
+        || min_core > max_core
+        || min_pad > pad
+        || config.min_channels == 0
+        || !(config.min_channels..=4096).contains(&config.max_channels)
+        || !config.sorter_params_json.is_object()
+    {
+        return Err(RerunPreflightError::InvalidConfig(
+            "invalid duration or channel bounds or sorter parameter object",
+        ));
+    }
+    Ok(WindowLimits {
+        pad,
+        min_pad,
+        min_core,
+        max_core,
+    })
+}
+
+fn anchor_range(times: &[SampleIndex], window: &Range<u64>) -> Range<usize> {
+    let lo = times.partition_point(|t| t.0 < window.start);
+    let hi = lo + times[lo..].partition_point(|t| t.0 < window.end);
+    lo..hi
+}
+
+fn centered(lo: u64, hi: u64, width: u64, domain: Range<u64>) -> Range<u64> {
+    let start = lo
+        .saturating_sub((width - (hi - lo)) / 2)
+        .clamp(domain.start, domain.end - width);
+    start..start + width
+}
+
+fn auto_core(
+    times: &[SampleIndex],
+    domain: Range<u64>,
+    limits: &WindowLimits,
+) -> Option<Range<u64>> {
+    let times = &times[anchor_range(times, &domain)];
+    let (lo, hi) = (times.first()?.0, times.last()?.0 + 1);
+    if hi - lo <= limits.max_core {
+        let width = (hi - lo)
+            .max(limits.min_core)
+            .min(domain.end - domain.start);
+        return Some(centered(lo, hi, width, domain));
+    }
+    let mut end = 0;
+    let mut best = 0..0;
+    for (start, t) in times.iter().enumerate() {
+        while times
+            .get(end)
+            .is_some_and(|last| last.0 - t.0 < limits.max_core)
+        {
+            end += 1;
+        }
+        if end - start > best.len() {
+            best = start..end;
+        }
+    }
+    let epoch = &times[best];
+    Some(centered(
+        epoch.first()?.0,
+        epoch.last()?.0 + 1,
+        limits.max_core,
+        domain,
+    ))
+}
+
+fn alternative_core(
+    donor: &[SampleIndex],
+    candidate: &[SampleIndex],
+    safe: Range<u64>,
+    limits: &WindowLimits,
+) -> Option<(u64, u64)> {
+    let donor = &donor[anchor_range(donor, &safe)];
+    let candidate = &candidate[anchor_range(candidate, &safe)];
+    let mut best = None;
+    let mut i = 0;
+    for &SampleIndex(frame) in candidate {
+        while donor.get(i).is_some_and(|t| t.0 < frame) {
+            i += 1;
+        }
+        for t in donor
+            .get(i)
+            .into_iter()
+            .chain(i.checked_sub(1).and_then(|j| donor.get(j)))
+        {
+            let gap = t.0.abs_diff(frame);
+            if gap < limits.max_core {
+                let next = (gap, t.0.min(frame), t.0.max(frame) + 1);
+                best = Some(best.map_or(next, |old| std::cmp::min(old, next)));
+            }
+        }
+    }
+    let (_, lo, hi) = best?;
+    let proposed = centered(lo, hi, (hi - lo).max(limits.min_core), safe);
+    Some((proposed.start, proposed.end))
+}
+
+fn extend_core_events<P: DataProvider>(
+    events: &mut Vec<CuratedSpikeEvent>,
+    session: &Session<P>,
+    cluster: ClusterId,
+    range: Range<usize>,
+) {
+    let times = session.spike_times(cluster);
+    let rows = session.cluster_index().global_indices(cluster);
+    events.extend(rows[range.clone()].iter().zip(&times[range]).map(
+        |(&global_row, &SampleIndex(session_frame))| CuratedSpikeEvent {
+            global_row,
+            cluster: cluster.0,
+            session_frame,
+        },
+    ));
+}
+
+/// Capture a viable crop, ordered channel map, and donor-scoped core anchors.
+/// This does not start a sorter or perform Feature A's waveform scoring.
+pub fn plan_bounded_rerun<P>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RerunPlanConfig,
+) -> Result<RerunPlan, RerunPreflightError>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
+    let spec = config.sorter.spec();
+    spec.validate_device(config.device)
+        .map_err(RerunPreflightError::UnsupportedSorterConfig)?;
+    let p = &session.provider;
+    let trace = trace_input(p)?;
+    if let Some(min_hz) = spec.min_sample_rate_hz.filter(|&min| trace.rate <= min) {
+        return Err(RerunPreflightError::UnsupportedSorterConfig(format!(
+            "{} needs a sample rate above {min_hz} Hz; got {} Hz",
+            spec.id, trace.rate
+        )));
+    }
+    let limits = window_limits(config, trace.rate)?;
+    let safe = limits.min_pad..trace.n_frames.saturating_sub(limits.min_pad);
+    let donor_times = session.spike_times(donor);
+    let requested = match config.window_core {
+        Some((start, end)) => start..end,
+        None => auto_core(donor_times, safe.clone(), &limits)
+            .ok_or(RerunPreflightError::NoDonorSpikesInCore { donor })?,
+    };
+    let invalid = |window: &Range<u64>| RerunPreflightError::InvalidCore {
+        start: window.start,
+        end: window.end,
+    };
+    if requested.start >= requested.end
+        || requested.end > trace.n_frames
+        || requested.end - requested.start > limits.max_core
+    {
+        return Err(invalid(&requested));
+    }
+    let pad_start = requested.start.saturating_sub(limits.pad);
+    let pad_end = requested.end.saturating_add(limits.pad).min(trace.n_frames);
+    let core = requested
+        .start
+        .max(pad_start.saturating_add(limits.min_pad))
+        ..requested.end.min(pad_end.saturating_sub(limits.min_pad));
+    let donor_range = anchor_range(donor_times, &core);
+    if donor_range.is_empty() {
+        return Err(RerunPreflightError::NoDonorSpikesInCore { donor });
+    }
+    if core.end - core.start < limits.min_core {
+        return Err(invalid(&core));
+    }
+    let contacts = geometry(
+        session,
+        trace.n_channels,
+        config.explicit_channels.is_some(),
+    )?;
+    let explicit = config
+        .explicit_channels
+        .as_ref()
+        .map(|cols| explicit_specs(cols, trace.n_channels, &contacts, config))
+        .transpose()?;
+    if let Some(channels) = &explicit {
+        validate_sorter_contacts(spec, channels)?;
+    } else {
+        require_channels(contacts.len(), config.min_channels)?;
+    }
+    verify_crop(p, pad_start..pad_end)?;
+    let shortlist = rehome_shortlist(session, donor, &config.rehome_config, &contacts)
+        .map_err(RerunPreflightError::Shortlist)?;
+    if shortlist.pending || p.pending_fetches() != 0 {
+        return Err(RerunPreflightError::ShortlistPending);
+    }
+    let channels = match explicit {
+        Some(specs) => specs,
+        None => {
+            let channels =
+                automatic_specs(&contacts, shortlist.donor_channels.first().copied(), config)?;
+            validate_sorter_contacts(spec, &channels)?;
+            channels
+        }
+    };
+    let effective_sorter_params_json = spec
+        .build_effective_params(
+            config.device,
+            config.preprocessing_owner,
+            trace.raw.hp_filtered,
+            channels.len(),
+            (pad_end - pad_start) as f64 / trace.rate,
+            &config.sorter_params_json,
+        )
+        .map_err(RerunPreflightError::UnsupportedSorterConfig)?;
+    let mut curated = Vec::with_capacity(donor_range.len());
+    let donor_core_anchor_count = donor_range.len();
+    extend_core_events(&mut curated, session, donor, donor_range);
+    let candidate_anchors = shortlist
+        .candidates
+        .iter()
+        .map(|(info, _)| {
+            let cluster = info.cluster;
+            let times = session.spike_times(cluster);
+            let range = anchor_range(times, &core);
+            let core_anchor_count = range.len();
+            let (status, suggested_anchor_window) = if range.is_empty() {
+                (
+                    AnchorStatus::UnassessableNoAnchors,
+                    alternative_core(donor_times, times, safe.clone(), &limits),
+                )
+            } else {
+                extend_core_events(&mut curated, session, cluster, range);
+                (AnchorStatus::Assessable, None)
+            };
+            CandidateAnchorReport {
+                cluster,
+                core_anchor_count,
+                status,
+                suggested_anchor_window,
+            }
+        })
+        .collect();
+    let basis_set = RehomeBasisSet::capture(
+        session,
+        donor,
+        &config.rehome_config,
+        shortlist.candidates.iter().map(|(info, _)| info.cluster),
+    )
+    .map_err(RerunPreflightError::Shortlist)?;
+    let mut plan = RerunPlan {
+        donor,
+        provenance: RerunProvenance {
+            dataset_identity: basis_set.dataset_identity.clone(),
+            raw_path: trace.raw.path,
+            sample_rate_hz: trace.rate,
+            n_raw_channels: trace.n_channels,
+            raw_dtype: trace.raw.dtype.phy_name().into(),
+            raw_offset_bytes: trace.raw.offset,
+            channels,
+            segment_index: 0,
+            pad_start,
+            core_start: core.start,
+            core_end: core.end,
+            pad_end,
+            already_highpassed: trace.raw.hp_filtered,
+            sorter: config.sorter,
+            requested_device: config.device,
+            preprocessing_owner: config.preprocessing_owner,
+            sorter_params_json: config.sorter_params_json.clone(),
+            effective_sorter_params_json,
+        },
+        donor_basis: basis_set.donor_basis.clone(),
+        shortlist_digest: basis_set.shortlist_digest.clone(),
+        metrics_version: session.metrics_version(),
+        donor_core_anchor_count,
+        candidate_anchors,
+        actual_pad_left_samples: core.start - pad_start,
+        actual_pad_right_samples: pad_end - core.end,
+        boundary_trimmed: core != requested,
+        plan_id: String::new(),
+        basis_set,
+        curated,
+        file_stamp: trace.stamp,
+    };
+    plan.plan_id = plan.hash()?;
+    Ok(plan)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RerunOutputProvenance {
+    pub plan_id: String,
+    pub dataset_identity: Vec<u8>,
+    pub raw_path: PathBuf,
+    pub sample_rate_hz: f64,
+    pub channel_raw_cols: Vec<usize>,
+    pub segment_index: u32,
+    pub pad_start: u64,
+    pub pad_end: u64,
+    pub sorter: SorterId,
+    pub requested_device: ComputeDevice,
+    pub resolved_device: ComputeDevice,
+    pub preprocessing_owner: PreprocessingOwner,
+    pub sorter_version: String,
+    /// Parameters passed to the sorter after device resolution.
+    pub effective_params_json: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RerunOutputUnit {
+    pub unit_id: u32,
+    pub crop_frames: Vec<u64>,
+    pub peak_raw_col: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RerunOutputPayload {
+    pub provenance: RerunOutputProvenance,
+    pub units: Vec<RerunOutputUnit>,
+}
+
+impl RerunOutputProvenance {
+    fn validate(&self, plan: &RerunPlan) -> Result<(), String> {
+        let p = &plan.provenance;
+        let checks = [
+            ("plan_id", self.plan_id == plan.plan_id()),
+            (
+                "dataset_identity",
+                self.dataset_identity == p.dataset_identity,
+            ),
+            ("raw_path", self.raw_path == p.raw_path),
+            ("sample_rate_hz", self.sample_rate_hz == p.sample_rate_hz),
+            (
+                "channel_raw_cols",
+                self.channel_raw_cols
+                    .iter()
+                    .copied()
+                    .eq(p.channels.iter().map(|c| c.raw_col)),
+            ),
+            ("segment_index", self.segment_index == p.segment_index),
+            ("pad_start", self.pad_start == p.pad_start),
+            ("pad_end", self.pad_end == p.pad_end),
+            ("sorter", self.sorter == p.sorter),
+            (
+                "requested_device",
+                self.requested_device == p.requested_device,
+            ),
+            (
+                "preprocessing_owner",
+                self.preprocessing_owner == p.preprocessing_owner,
+            ),
+            (
+                "effective_params_json",
+                self.effective_params_json.is_object(),
+            ),
+            ("sorter_version", !self.sorter_version.trim().is_empty()),
+        ];
+        if let Some((field, _)) = checks.into_iter().find(|&(_, matches)| !matches) {
+            return Err(format!("rerun output provenance mismatch: {field}"));
+        }
+        if self.requested_device != ComputeDevice::Auto {
+            if self.resolved_device != self.requested_device {
+                return Err(format!(
+                    "rerun output resolved_device {} does not match explicit request {}",
+                    self.resolved_device, self.requested_device
+                ));
+            }
+        } else {
+            if self.resolved_device == ComputeDevice::Auto {
+                return Err("rerun output resolved_device must be concrete".into());
+            }
+            self.sorter
+                .spec()
+                .validate_device(self.resolved_device)
+                .map_err(|error| format!("rerun output resolved_device: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RerunCellEvidence {
+    pub matched_count: usize,
+    pub rerun_fraction: f64,
+    pub curated_fraction: f64,
+    pub expected_chance_matches: f64,
+    pub chance_p95_matches: f64,
+}
+
+impl From<&CellCorrespondence> for RerunCellEvidence {
+    fn from(cell: &CellCorrespondence) -> Self {
+        Self {
+            matched_count: cell.matched_count,
+            rerun_fraction: cell.rerun_fraction,
+            curated_fraction: cell.curated_fraction,
+            expected_chance_matches: cell.expected_chance_matches,
+            chance_p95_matches: cell.chance_p95_matches,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RerunCoClusterEvidence {
+    pub rerun_unit: u32,
+    pub donor: RerunCellEvidence,
+    pub candidate: RerunCellEvidence,
+    /// All contested detections in this rerun unit, excluded from its awards.
+    pub contested_count: usize,
+    pub core_only_donor_global_rows: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RerunCandidateSuggestion {
+    pub cluster: ClusterId,
+    pub rerun_units: Vec<RerunCoClusterEvidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RerunEvidenceReport {
+    pub provenance: RerunOutputProvenance,
+    pub matrix: RerunCorrespondenceMatrix,
+    pub candidates: Vec<RerunCandidateSuggestion>,
+    #[serde(skip)]
+    plan_id: String,
+}
+
+/// Interpret a sidecar's crop-frame detections as advisory evidence. All
+/// pad-only detections are excluded before the global correspondence pass.
+pub fn evaluate_rerun_output(
+    plan: &RerunPlan,
+    payload: &RerunOutputPayload,
+    match_config: &RerunMatchConfig,
+) -> Result<RerunEvidenceReport, String> {
+    plan.validate_id()?;
+    payload.provenance.validate(plan)?;
+    if FileStamp::read(&plan.provenance.raw_path).map_err(|e| e.to_string())? != plan.file_stamp {
+        return Err("rerun raw recording changed after planning".into());
+    }
+    let p = &plan.provenance;
+    let core = p.core();
+    let crop_len = p.pad_end - p.pad_start;
+    let mut units = BTreeSet::new();
+    let mut detections = Vec::new();
+    for unit in &payload.units {
+        if !units.insert(unit.unit_id) {
+            return Err(format!("rerun output repeats unit {}", unit.unit_id));
+        }
+        if unit
+            .peak_raw_col
+            .is_some_and(|peak| !p.channels.iter().any(|c| c.raw_col == peak))
+        {
+            return Err(format!(
+                "rerun output unit {} has a peak outside the channel map",
+                unit.unit_id
+            ));
+        }
+        for &frame in &unit.crop_frames {
+            if frame >= crop_len {
+                return Err(format!(
+                    "rerun output frame {frame} is outside crop [0, {crop_len})"
+                ));
+            }
+            let session_frame = p.pad_start + frame;
+            if core.contains(session_frame) {
+                detections.push(RerunDetection {
+                    rerun_unit: unit.unit_id,
+                    session_frame,
+                });
+            }
+        }
+    }
+    let matrix = match_rerun_to_curated(&detections, &plan.curated, core, match_config);
+    let mut candidates: BTreeMap<_, Vec<_>> = matrix
+        .curated_units
+        .iter()
+        .map(|unit| ClusterId(unit.curated_cluster))
+        .filter(|&id| id != plan.donor)
+        .map(|id| (id, Vec::new()))
+        .collect();
+    for cells in matrix.cells.chunk_by(|a, b| a.rerun_unit == b.rerun_unit) {
+        let Some(donor) = cells.iter().find(|c| c.curated_cluster == plan.donor.0) else {
+            continue;
+        };
+        let contested_count = matrix
+            .rerun_units
+            .binary_search_by_key(&donor.rerun_unit, |u| u.rerun_unit)
+            .ok()
+            .map_or(0, |i| matrix.rerun_units[i].contested_detections);
+        for cell in cells.iter().filter(|c| c.curated_cluster != plan.donor.0) {
+            if let Some(entries) = candidates.get_mut(&ClusterId(cell.curated_cluster)) {
+                entries.push(RerunCoClusterEvidence {
+                    rerun_unit: donor.rerun_unit,
+                    donor: donor.into(),
+                    candidate: cell.into(),
+                    contested_count,
+                    core_only_donor_global_rows: donor.matched_global_rows.clone(),
+                });
+            }
+        }
+    }
+    Ok(RerunEvidenceReport {
+        provenance: payload.provenance.clone(),
+        matrix,
+        candidates: candidates
+            .into_iter()
+            .map(|(cluster, rerun_units)| RerunCandidateSuggestion {
+                cluster,
+                rerun_units,
+            })
+            .collect(),
+        plan_id: plan.plan_id.clone(),
+    })
+}
+
+impl RerunEvidenceReport {
+    /// Verify the live Feature A basis, then package exactly the matched donor
+    /// rows. The caller must pass the result to `apply_rehome`, which repeats
+    /// the curation checks atomically with the edit.
+    pub fn commit_plan_for_candidate<P: DataProvider>(
+        &self,
+        plan: &RerunPlan,
+        session: &Session<P>,
+        dest: ClusterId,
+        rerun_unit: u32,
+        method: Method,
+    ) -> Result<RehomeCommitPlan, String> {
+        plan.validate_id()?;
+        if self.plan_id != plan.plan_id || session.metrics_version() != plan.metrics_version {
+            return Err("stale rerun plan or curation metrics; rerun the analysis".into());
+        }
+        let trace = trace_input(&session.provider).map_err(|e| e.to_string())?;
+        let p = &plan.provenance;
+        if trace.stamp != plan.file_stamp
+            || trace.raw.path != p.raw_path
+            || trace.rate != p.sample_rate_hz
+            || trace.n_channels != p.n_raw_channels
+            || trace.n_frames < p.pad_end
+            || trace.raw.dtype.phy_name() != p.raw_dtype
+            || trace.raw.offset != p.raw_offset_bytes
+            || trace.raw.hp_filtered != p.already_highpassed
+        {
+            return Err("rerun raw recording changed after planning".into());
+        }
+        let basis = plan
+            .basis_set
+            .basis_for(dest)
+            .ok_or("destination was not shortlisted")?;
+        let live = validate_rehome_basis(session, &basis).map_err(|e| e.to_string())?;
+        let rows = self
+            .candidates
+            .iter()
+            .find(|c| c.cluster == dest)
+            .and_then(|c| c.rerun_units.iter().find(|u| u.rerun_unit == rerun_unit))
+            .map(|u| &u.core_only_donor_global_rows)
+            .ok_or("no donor/candidate co-clustering for this rerun unit")?;
+        let times = session.cluster_index().all_spike_times();
+        if rows.is_empty()
+            || !rows.windows(2).all(|p| p[0] < p[1])
+            || rows.iter().any(|&row| {
+                live.binary_search(&row).is_err()
+                    || !times
+                        .get(row as usize)
+                        .is_some_and(|t| p.core().contains(t.0))
+            })
+        {
+            return Err(
+                "rerun selection must contain only sorted live donor rows from the scored core"
+                    .into(),
+            );
+        }
+        Ok(RehomeCommitPlan {
+            basis,
+            selected_global_rows: rows.clone(),
+            method,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{rehome::apply_rehome, Actor, CurationCommand, PhyLabelOp, SessionHost};
+    use sorrel_io::{ChannelId, SessionSpan, SpanSource, TraceDtype, TraceSamples, TraceSlice};
+
+    const DONOR: ClusterId = ClusterId(0);
+    const DEST: ClusterId = ClusterId(1);
+    const NO_ANCHORS: ClusterId = ClusterId(2);
+    const FRAMES: u64 = 50_000;
+    const CHANNELS: usize = 6;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        path: PathBuf,
+        spikes: Vec<Vec<SampleIndex>>,
+        trace: Vec<f32>,
+        has_trace: bool,
+        has_positions: bool,
+        rate: f32,
+        has_file: bool,
+        has_shanks: bool,
+        gapped: bool,
+        missing_frame: Option<u64>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("recording.dat");
+            let spikes: Vec<Vec<_>> = [
+                &[
+                    10, 1000, 1999, 2000, 3000, 3500, 4000, 6000, 8000, 16_000, 22_000, 45_000,
+                ][..],
+                &[2200, 3200, 3502, 4200, 16_050],
+                &[18_000, 23_000],
+            ]
+            .map(|times| times.iter().copied().map(SampleIndex).collect())
+            .into();
+            let mut trace = vec![0.0_f32; FRAMES as usize * CHANNELS];
+            for time in spikes.iter().flatten() {
+                trace[time.0 as usize * CHANNELS] = -10.0;
+            }
+            fs::write(
+                &path,
+                trace
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            Self {
+                dir,
+                path,
+                spikes,
+                trace,
+                has_trace: true,
+                has_file: true,
+                has_positions: true,
+                rate: 1000.0,
+                has_shanks: true,
+                gapped: false,
+                missing_frame: None,
+            }
+        }
+    }
+
+    impl DataProvider for Fixture {
+        type Label = u8;
+        fn sample_rate(&self) -> f32 {
+            self.rate
+        }
+        fn n_channels(&self) -> u32 {
+            CHANNELS as u32
+        }
+        fn n_samples(&self) -> SampleIndex {
+            SampleIndex(FRAMES)
+        }
+        fn n_clusters(&self) -> u32 {
+            self.spikes.len() as u32
+        }
+        fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+            &self.spikes[c.idx()]
+        }
+        fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            let end = start.0 + u64::from(len);
+            let data = if self
+                .missing_frame
+                .is_some_and(|t| (start.0..end).contains(&t))
+            {
+                &[]
+            } else {
+                &self.trace[start.0 as usize * CHANNELS..end as usize * CHANNELS]
+            };
+            TraceSlice {
+                start,
+                n_channels: self.n_channels(),
+                samples: TraceSamples::F32(data),
+            }
+        }
+        fn initial_labels(&self) -> Vec<Self::Label> {
+            vec![0; self.spikes.len()]
+        }
+        fn has_trace(&self) -> bool {
+            self.has_trace
+        }
+        fn raw_file(&self) -> Option<RawFile> {
+            self.has_file.then(|| RawFile {
+                path: self.path.clone(),
+                dtype: TraceDtype::F32,
+                offset: 0,
+                hp_filtered: true,
+            })
+        }
+        fn phy_dir(&self) -> Option<&Path> {
+            Some(self.dir.path())
+        }
+        fn session_span(&self) -> SessionSpan {
+            if self.gapped {
+                SessionSpan::from_intervals(
+                    vec![
+                        (SampleIndex(0), SampleIndex(500)),
+                        (SampleIndex(600), SampleIndex(FRAMES)),
+                    ],
+                    SpanSource::Trace,
+                )
+            } else {
+                FRAMES.into()
+            }
+        }
+    }
+
+    impl HasGeometry for Fixture {
+        fn channel_positions(&self) -> &[[f32; 2]] {
+            if !self.has_positions {
+                return &[];
+            }
+            &[
+                [0., 0.],
+                [0., 20.],
+                [0., 40.],
+                [0., 60.],
+                [200., 20.],
+                [200., 40.],
+                [0., 80.],
+            ]
+        }
+        fn channel_shanks(&self) -> &[u32] {
+            if self.has_shanks {
+                &[9, 9, 9, 9, 11, 11, 9]
+            } else {
+                &[]
+            }
+        }
+        fn channel_map(&self) -> &[ChannelId] {
+            &[
+                ChannelId(0),
+                ChannelId(2),
+                ChannelId(1),
+                ChannelId(3),
+                ChannelId(4),
+                ChannelId(5),
+                ChannelId(u32::MAX),
+            ]
+        }
+    }
+
+    impl ApplyPhyLabel for Fixture {
+        fn label_from_op(op: PhyLabelOp) -> u8 {
+            op as u8
+        }
+    }
+
+    fn config() -> RerunPlanConfig {
+        RerunPlanConfig {
+            window_core: Some((2000, 6000)),
+            pad_sec: 1.0,
+            min_effective_pad_sec: 0.5,
+            min_core_sec: 1.0,
+            max_core_sec: 7.0,
+            ..RerunPlanConfig::default()
+        }
+    }
+
+    fn payload(plan: &RerunPlan) -> RerunOutputPayload {
+        let p = &plan.provenance;
+        let resolved_device = match (p.requested_device, p.sorter) {
+            (ComputeDevice::Auto, SorterId::RtSort) => ComputeDevice::Cuda(None),
+            (ComputeDevice::Auto, _) => ComputeDevice::Cpu,
+            (explicit, _) => explicit,
+        };
+        let unit = |unit_id, frames: &[u64]| RerunOutputUnit {
+            unit_id,
+            crop_frames: frames.iter().map(|t| t - p.pad_start).collect(),
+            peak_raw_col: Some(0),
+        };
+        RerunOutputPayload {
+            provenance: RerunOutputProvenance {
+                plan_id: plan.plan_id().into(),
+                dataset_identity: p.dataset_identity.clone(),
+                raw_path: p.raw_path.clone(),
+                sample_rate_hz: p.sample_rate_hz,
+                channel_raw_cols: p.channels.iter().map(|c| c.raw_col).collect(),
+                segment_index: 0,
+                pad_start: p.pad_start,
+                pad_end: p.pad_end,
+                sorter: p.sorter,
+                requested_device: p.requested_device,
+                resolved_device,
+                preprocessing_owner: p.preprocessing_owner,
+                sorter_version: "test-version".into(),
+                effective_params_json: p
+                    .sorter
+                    .spec()
+                    .build_effective_params(
+                        resolved_device,
+                        p.preprocessing_owner,
+                        p.already_highpassed,
+                        p.channels.len(),
+                        (p.pad_end - p.pad_start) as f64 / p.sample_rate_hz,
+                        &p.sorter_params_json,
+                    )
+                    .unwrap(),
+            },
+            units: vec![
+                unit(7, &[1000, 1999, 2000, 2200, 3501, 4000, 4200, 6000]),
+                unit(8, &[3000, 3200]),
+            ],
+        }
+    }
+
+    fn match_config() -> RerunMatchConfig {
+        RerunMatchConfig {
+            tolerance_samples: 1,
+            min_shift_samples: 50,
+            ..RerunMatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_missing_raw_or_unresident_trace_and_gapped_recording() {
+        let mut fixture = Fixture::new();
+        fixture.has_trace = false;
+        assert!(matches!(
+            plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &config()),
+            Err(RerunPreflightError::MissingTrace)
+        ));
+        let mut fixture = Fixture::new();
+        fixture.has_file = false;
+        assert!(matches!(
+            plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &config()),
+            Err(RerunPreflightError::MissingRawFile)
+        ));
+        let mut fixture = Fixture::new();
+        fixture.gapped = true;
+        assert!(matches!(
+            plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &config()),
+            Err(RerunPreflightError::UnsupportedLayout(_))
+        ));
+        for frame in [1000, 3600, 6999] {
+            let mut fixture = Fixture::new();
+            fixture.missing_frame = Some(frame);
+            assert!(matches!(
+                plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &config()),
+                Err(RerunPreflightError::IncompleteTrace { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn location_required_sorters_reject_unverified_explicit_contacts() {
+        let mut fixture = Fixture::new();
+        fixture.has_positions = false;
+        fixture.rate = 12_001.0;
+        let session = Session::in_memory(fixture);
+        for sorter in [SorterId::Kilosort4, SorterId::VanillaSort] {
+            let cfg = RerunPlanConfig {
+                sorter,
+                explicit_channels: Some(vec![0, 1, 2, 3]),
+                pad_sec: 0.1,
+                min_effective_pad_sec: 0.05,
+                min_core_sec: 0.1,
+                ..config()
+            };
+            assert!(matches!(
+                plan_bounded_rerun(&session, DONOR, &cfg),
+                Err(RerunPreflightError::UnverifiedLocations { sorter: rejected })
+                    if rejected == sorter
+            ));
+        }
+    }
+
+    #[test]
+    fn vanilla_requires_more_than_12_khz_and_four_contacts_on_each_shank() {
+        let cfg = RerunPlanConfig {
+            sorter: SorterId::VanillaSort,
+            explicit_channels: Some(vec![0, 1, 4, 5]),
+            pad_sec: 0.1,
+            min_effective_pad_sec: 0.05,
+            min_core_sec: 0.1,
+            ..config()
+        };
+        for (rate, expected) in [
+            (11_999.0, "sample rate above 12000 Hz"),
+            (12_000.0, "sample rate above 12000 Hz"),
+            (12_001.0, "shank 9 has 2"),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.rate = rate;
+            let result = plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &cfg);
+            assert!(matches!(
+                result,
+                Err(RerunPreflightError::UnsupportedSorterConfig(reason)) if reason.contains(expected)
+            ));
+        }
+        let mut fixture = Fixture::new();
+        fixture.rate = 12_001.0;
+        let cfg = RerunPlanConfig {
+            explicit_channels: Some(vec![0, 1, 2, 3]),
+            ..cfg
+        };
+        assert!(plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &cfg).is_ok());
+    }
+
+    #[test]
+    fn plan_identity_binds_device_owner_and_overrides() {
+        let session = Session::in_memory(Fixture::new());
+        let baseline = plan_bounded_rerun(&session, DONOR, &config()).unwrap();
+        for cfg in [
+            RerunPlanConfig {
+                device: ComputeDevice::Cpu,
+                ..config()
+            },
+            RerunPlanConfig {
+                preprocessing_owner: PreprocessingOwner::Sorrel,
+                ..config()
+            },
+            RerunPlanConfig {
+                sorter_params_json: serde_json::json!({"apply_motion_correction": false}),
+                ..config()
+            },
+        ] {
+            let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+            assert_ne!(plan.plan_id(), baseline.plan_id());
+        }
+        assert_eq!(
+            baseline.provenance.effective_sorter_params_json,
+            serde_json::json!({"apply_preprocessing": false, "apply_motion_correction": false})
+        );
+    }
+
+    #[test]
+    fn explicit_raw_columns_can_bypass_absent_but_not_invented_shanks() {
+        let mut fixture = Fixture::new();
+        fixture.has_shanks = false;
+        let session = Session::in_memory(fixture);
+        assert!(matches!(
+            plan_bounded_rerun(&session, DONOR, &config()),
+            Err(RerunPreflightError::UnverifiedShank)
+        ));
+        let cfg = RerunPlanConfig {
+            explicit_channels: Some(vec![2, 0, 3, 1]),
+            ..config()
+        };
+        let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+        let columns: Vec<_> = plan
+            .provenance
+            .channels
+            .iter()
+            .map(|c| (c.raw_col, c.shank))
+            .collect();
+        assert_eq!(
+            columns,
+            [(2, u32::MAX), (0, u32::MAX), (3, u32::MAX), (1, u32::MAX)]
+        );
+        for columns in [vec![2, 0, 3, 6], vec![2, 0, 3, 3]] {
+            let cfg = RerunPlanConfig {
+                explicit_channels: Some(columns),
+                ..config()
+            };
+            assert!(matches!(
+                plan_bounded_rerun(&session, DONOR, &cfg),
+                Err(RerunPreflightError::InvalidConfig(_))
+            ));
+        }
+
+        fs::write(
+            session.provider.dir.path().join("probe.json"),
+            serde_json::json!({"probes": [{
+                "contact_positions": [[0, 0], [0,20], [0,40], [0,60], [200,0], [200,20], [0,80]],
+                "device_channel_indices": [0,2,1,3,4,5,-1]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            plan_bounded_rerun(&session, DONOR, &config()),
+            Err(RerunPreflightError::UnverifiedShank)
+        ));
+        assert!(plan_bounded_rerun(&session, DONOR, &cfg).is_ok());
+    }
+
+    #[test]
+    fn zero_donor_anchors_fail_and_zero_candidate_anchors_get_an_alternative() {
+        let session = Session::in_memory(Fixture::new());
+        let cfg = RerunPlanConfig {
+            window_core: Some((9000, 11_000)),
+            ..config()
+        };
+        assert!(matches!(
+            plan_bounded_rerun(&session, DONOR, &cfg),
+            Err(RerunPreflightError::NoDonorSpikesInCore { donor: DONOR })
+        ));
+        let plan = plan_bounded_rerun(&session, DONOR, &config()).unwrap();
+        assert_eq!(plan.donor_core_anchor_count, 4);
+        let candidate = plan
+            .candidate_anchors
+            .iter()
+            .find(|c| c.cluster == NO_ANCHORS)
+            .unwrap();
+        assert_eq!(candidate.status, AnchorStatus::UnassessableNoAnchors);
+        assert_eq!(candidate.core_anchor_count, 0);
+        let (start, end) = candidate.suggested_anchor_window.unwrap();
+        assert!(end - start <= 7000);
+        for cluster in [DONOR, NO_ANCHORS] {
+            assert!(session
+                .spike_times(cluster)
+                .iter()
+                .any(|t| (start..end).contains(&t.0)));
+        }
+    }
+
+    #[test]
+    fn recording_edges_trim_the_scored_core_and_keep_effective_padding() {
+        let mut fixture = Fixture::new();
+        fixture.spikes[0].extend([SampleIndex(48_000), SampleIndex(49_990)]);
+        let session = Session::in_memory(fixture);
+        for ((start, end), expected, excluded) in [
+            ((0, 3000), (500, 3000), 10),
+            ((47_000, FRAMES), (47_000, 49_500), 49_990),
+        ] {
+            let cfg = RerunPlanConfig {
+                window_core: Some((start, end)),
+                explicit_channels: Some(vec![0, 1, 2, 3]),
+                ..config()
+            };
+            let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+            assert!(plan.boundary_trimmed);
+            assert_eq!(
+                (plan.provenance.core_start, plan.provenance.core_end),
+                expected
+            );
+            assert!(plan.actual_pad_left_samples >= 500 && plan.actual_pad_right_samples >= 500);
+            assert!(plan.curated.iter().all(|c| c.session_frame != excluded));
+        }
+    }
+
+    #[test]
+    fn automatic_window_uses_densest_donor_epoch_and_verified_shank_order() {
+        let session = Session::in_memory(Fixture::new());
+        let plan = plan_bounded_rerun(
+            &session,
+            DONOR,
+            &RerunPlanConfig {
+                window_core: None,
+                ..config()
+            },
+        )
+        .unwrap();
+        let p = &plan.provenance;
+        assert_eq!(p.core_end - p.core_start, 7000);
+        assert_eq!(plan.donor_core_anchor_count, 7);
+        assert_eq!(
+            p.channels
+                .iter()
+                .map(|c| (c.raw_col, c.shank))
+                .collect::<Vec<_>>(),
+            [(0, 9), (2, 9), (1, 9), (3, 9)]
+        );
+    }
+
+    #[test]
+    fn sidecar_provenance_and_crop_bounds_fail_closed() {
+        let session = Session::in_memory(Fixture::new());
+        let plan = plan_bounded_rerun(&session, DONOR, &config()).unwrap();
+        let valid = payload(&plan);
+        for (field, value) in [
+            ("pad_start", Value::from(1001)),
+            ("channel_raw_cols", serde_json::json!([2, 0, 1, 3])),
+            ("sorter", Value::from("simple")),
+            ("requested_device", Value::from("cpu")),
+            ("preprocessing_owner", Value::from("sorrel")),
+            ("plan_id", Value::from("different-curation-basis")),
+            ("sample_rate_hz", Value::from(1000.1)),
+            ("effective_params_json", serde_json::json!([])),
+            ("segment_index", Value::from(1)),
+        ] {
+            let mut wire = serde_json::to_value(&valid).unwrap();
+            wire["provenance"][field] = value;
+            let mismatch = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                evaluate_rerun_output(&plan, &mismatch, &match_config()).unwrap_err(),
+                format!("rerun output provenance mismatch: {field}")
+            );
+        }
+        let mut invalid = valid;
+        invalid.units[0].crop_frames.push(6000);
+        assert!(evaluate_rerun_output(&plan, &invalid, &match_config())
+            .unwrap_err()
+            .contains("outside crop"));
+    }
+
+    #[test]
+    fn sidecar_device_must_match_explicit_request_or_be_a_supported_auto_resolution() {
+        let session = Session::in_memory(Fixture::new());
+        let cfg = RerunPlanConfig {
+            device: ComputeDevice::Cuda(Some(1)),
+            ..config()
+        };
+        let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+        let mut output = payload(&plan);
+        assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
+        for resolved in [
+            ComputeDevice::Cpu,
+            ComputeDevice::Cuda(Some(0)),
+            ComputeDevice::Rocm(Some(1)),
+        ] {
+            output.provenance.resolved_device = resolved;
+            assert!(evaluate_rerun_output(&plan, &output, &match_config())
+                .unwrap_err()
+                .contains("does not match explicit request cuda:1"));
+        }
+        let cfg = RerunPlanConfig {
+            sorter: SorterId::Simple,
+            ..config()
+        };
+        let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+        let mut output = payload(&plan);
+        assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
+        for resolved in [ComputeDevice::Auto, ComputeDevice::Cuda(None)] {
+            output.provenance.resolved_device = resolved;
+            assert!(evaluate_rerun_output(&plan, &output, &match_config())
+                .unwrap_err()
+                .contains("resolved_device"));
+        }
+        let cfg = RerunPlanConfig {
+            sorter: SorterId::RtSort,
+            device: ComputeDevice::Cpu,
+            ..config()
+        };
+        assert!(matches!(
+            plan_bounded_rerun(&session, DONOR, &cfg),
+            Err(RerunPreflightError::UnsupportedSorterConfig(_))
+        ));
+        let plan = plan_bounded_rerun(
+            &session,
+            DONOR,
+            &RerunPlanConfig {
+                device: ComputeDevice::Auto,
+                ..cfg
+            },
+        )
+        .unwrap();
+        let mut output = payload(&plan);
+        assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
+        output.provenance.resolved_device = ComputeDevice::Cpu;
+        assert!(evaluate_rerun_output(&plan, &output, &match_config())
+            .unwrap_err()
+            .contains("rtsort does not support compute device cpu"));
+    }
+
+    #[test]
+    fn core_only_advisory_handoff_is_atomic_and_refuses_stale_curation() {
+        let host = SessionHost::new(Session::in_memory(Fixture::new()));
+        let plan = plan_bounded_rerun(&host.read(), DONOR, &config()).unwrap();
+        let wire = serde_json::to_vec(&payload(&plan)).unwrap();
+        let report = evaluate_rerun_output(
+            &plan,
+            &serde_json::from_slice(&wire).unwrap(),
+            &match_config(),
+        )
+        .unwrap();
+        assert_eq!(plan.provenance.pad_start, 1000);
+        assert_eq!(report.matrix.contested.len(), 1);
+        assert_eq!(report.matrix.contested[0].rerun_frame, 3501);
+        assert_eq!(report.candidates.len(), 1);
+        let suggestions = &report.candidates[0].rerun_units;
+        assert_eq!(
+            suggestions.iter().map(|s| s.rerun_unit).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        assert_eq!(suggestions[0].contested_count, 1);
+        assert_eq!(suggestions[0].donor.curated_fraction, 0.5);
+        assert_eq!(suggestions[0].candidate.rerun_fraction, 0.4);
+        let commit = report
+            .commit_plan_for_candidate(&plan, &host.read(), DEST, 7, Method::Manual)
+            .unwrap();
+        let moved: Vec<_> = commit
+            .selected_global_rows
+            .iter()
+            .map(|&r| host.read().cluster_index().all_spike_times()[r as usize].0)
+            .collect();
+        assert_eq!(moved, [2000, 4000]);
+        let outcome = apply_rehome(&host, Actor::Human, &commit).unwrap();
+        assert_eq!(outcome.moved_count, 2);
+        let session = host.read();
+        assert_eq!(
+            session
+                .spike_times(DONOR)
+                .iter()
+                .map(|t| t.0)
+                .collect::<Vec<_>>(),
+            [10, 1000, 1999, 3000, 3500, 6000, 8000, 16_000, 22_000, 45_000]
+        );
+        assert!(matches!(
+            session.history_commands().next(),
+            Some(CurationCommand::Batch { .. })
+        ));
+        assert!(report
+            .commit_plan_for_candidate(&plan, &session, DEST, 8, Method::Manual)
+            .unwrap_err()
+            .contains("stale"));
+        drop(session);
+        assert!(apply_rehome(&host, Actor::Human, &commit).is_err());
+    }
+}
