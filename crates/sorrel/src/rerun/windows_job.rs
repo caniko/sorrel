@@ -1,6 +1,6 @@
 //! Own the entire sidecar process tree, including workers spawned during startup.
 
-use std::ffi::{c_void, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
@@ -463,8 +463,8 @@ fn query_windows_dir(fetch: unsafe extern "system" fn(*mut u16, u32) -> u32) -> 
 }
 
 /// Resolve an explicit bare command matching Rust's Windows inherited-PATH
-/// lookup order (application dir, System32, Windows\System, Windows, then
-/// non-empty parent PATH entries — never implicit CWD) before rewriting child PATH.
+/// lookup order (application dir, System32, Windows, then non-empty parent PATH
+/// entries — never implicit CWD) before rewriting child PATH.
 pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -476,7 +476,6 @@ pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
         dirs.push(sys);
     }
     if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
-        dirs.push(win.join("System"));
         dirs.push(win);
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -488,18 +487,18 @@ pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let mut candidates = vec![name.as_os_str().to_os_string()];
-    if name.extension().is_none() {
+    let has_dot = name.as_os_str().encode_wide().any(|u| u == u16::from(b'.'));
+    let candidate = if !has_dot {
         let mut with_exe = name.as_os_str().to_os_string();
         with_exe.push(".exe");
-        candidates.push(with_exe);
-    }
+        with_exe
+    } else {
+        name.as_os_str().to_os_string()
+    };
     for dir in dirs {
-        for candidate in &candidates {
-            let file = dir.join(candidate);
-            if file.metadata().is_ok_and(|meta| meta.is_file()) {
-                return Some(file);
-            }
+        let file = dir.join(&candidate);
+        if std::fs::symlink_metadata(&file).is_ok() {
+            return Some(file);
         }
     }
     None
@@ -712,6 +711,61 @@ fn wide_units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+fn has_local_verbatim_drive_prefix(wide: &[u16]) -> bool {
+    let extended_prefix = wide_units(r"\\?\");
+    wide.starts_with(&extended_prefix)
+        && wide.len() >= extended_prefix.len() + 3
+        && u8::try_from(wide[extended_prefix.len()]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && wide[extended_prefix.len() + 1] == u16::from(b':')
+        && wide[extended_prefix.len() + 2] == u16::from(b'\\')
+}
+
+fn is_reserved_dos_device_name(units: &[u16]) -> bool {
+    let mut stem = units.split(|u| *u == u16::from(b'.')).next().unwrap_or(&[]);
+    while stem.last() == Some(&u16::from(b' ')) {
+        stem = &stem[..stem.len() - 1];
+    }
+    if stem.len() < 3 || stem.len() > 4 {
+        return false;
+    }
+    let mut ascii = [0u8; 4];
+    for (dst, &unit) in ascii.iter_mut().zip(stem) {
+        let Ok(byte) = u8::try_from(unit) else {
+            return false;
+        };
+        *dst = byte.to_ascii_uppercase();
+    }
+    match stem.len() {
+        3 => matches!(&ascii[..3], b"CON" | b"PRN" | b"AUX" | b"NUL"),
+        4 => matches!(&ascii[..3], b"COM" | b"LPT") && ascii[3].is_ascii_digit(),
+        _ => false,
+    }
+}
+
+/// Reject components whose verbatim (`\\?\`) and Win32-normalized forms can
+/// diverge (colons, separators, trailing spaces/dots, or DOS device names).
+fn validate_safe_win32_component(part: &OsStr, display_root: &Path) -> io::Result<()> {
+    let units: Vec<u16> = part.encode_wide().collect();
+    if units.is_empty()
+        || units
+            .iter()
+            .any(|u| *u == u16::from(b':') || *u == u16::from(b'/') || *u == u16::from(b'\\'))
+        || units
+            .last()
+            .is_some_and(|u| *u == u16::from(b' ') || *u == u16::from(b'.'))
+        || is_reserved_dos_device_name(&units)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unsafe rerun job path component in {}",
+                display_root.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
     let mut components = root.components();
     let prefix = match components.next() {
@@ -743,13 +797,7 @@ fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
         ));
     }
     let dos_wide = final_path_name_wide(handle.as_raw_handle(), VOLUME_NAME_DOS)?;
-    let extended_prefix = wide_units(r"\\?\");
-    if !dos_wide.starts_with(&extended_prefix)
-        || dos_wide.len() < extended_prefix.len() + 3
-        || !u8::try_from(dos_wide[extended_prefix.len()]).is_ok_and(|b| b.is_ascii_alphabetic())
-        || dos_wide[extended_prefix.len() + 1] != u16::from(b':')
-        || dos_wide[extended_prefix.len() + 2] != u16::from(b'\\')
-    {
+    if !has_local_verbatim_drive_prefix(&dos_wide) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -758,22 +806,14 @@ fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
-    let mut expanded = PathBuf::from(OsString::from_wide(&dos_wide[extended_prefix.len()..]));
+    // Keep the `\\?\` verbatim prefix throughout the security walk and creation
+    // so Win32 path normalization cannot divert any ancestor or leaf lookup.
+    let mut expanded = PathBuf::from(OsString::from_wide(&dos_wide));
     for rest in components {
         match rest {
             Component::CurDir => continue,
             Component::Normal(part) => {
-                // Reject drive-qualified components or ADS syntax so push cannot
-                // replace or reparse the verified backing volume path.
-                if part.encode_wide().any(|unit| unit == u16::from(b':')) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "invalid colon in rerun job path component {}",
-                            root.display()
-                        ),
-                    ));
-                }
+                validate_safe_win32_component(part, root)?;
                 expanded.push(part);
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -821,7 +861,7 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
                 checked_volume_root = true;
                 continue;
             }
-            Component::Normal(_) => {
+            Component::Normal(part) => {
                 if !checked_volume_root {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -831,6 +871,7 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
                         ),
                     ));
                 }
+                validate_safe_win32_component(part, &root)?;
             }
         }
         let candidate = resolved.join(component.as_os_str());
@@ -858,6 +899,7 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
             match component {
                 Component::CurDir => continue,
                 Component::Normal(part) => {
+                    validate_safe_win32_component(part, &root)?;
                     resolved.push(part);
                     match create_private_dir_with_sddl(&resolved, &sddl) {
                         Ok(()) => {}
@@ -886,5 +928,24 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
 
     let handle = open_non_reparse_dir(&resolved)?;
     verify_dir_security(handle.as_raw_handle(), &resolved, DirRole::Leaf, &trusted)?;
-    Ok(resolved)
+    let final_wide = final_path_name_wide(handle.as_raw_handle(), VOLUME_NAME_DOS)?;
+    if !has_local_verbatim_drive_prefix(&final_wide) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "rerun job path {} has an unverifiable final path",
+                root.display()
+            ),
+        ));
+    }
+    let extended_prefix = wide_units(r"\\?\");
+    // Strip `\\?\` only for the returned normal path (CreateProcessW / uv / Python
+    // compatibility), after checking every final component is Win32-safe.
+    let returned = PathBuf::from(OsString::from_wide(&final_wide[extended_prefix.len()..]));
+    for component in returned.components() {
+        if let Component::Normal(part) = component {
+            validate_safe_win32_component(part, &returned)?;
+        }
+    }
+    Ok(returned)
 }
