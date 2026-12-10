@@ -49,6 +49,7 @@ pub struct Job<K, T> {
     rx: Receiver<T>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 pub(crate) enum JobPoll<T> {
@@ -95,7 +96,7 @@ impl<K, T> Job<K, T> {
         let (tx, rx) = channel();
         let flag = Arc::clone(&cancel);
         let finished = Arc::clone(&done);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("sorrel-preview".into())
             .spawn(move || run_worker(tx, &flag, &finished, repaint, || Some(f(&flag))))
             .expect("spawn sorrel preview thread");
@@ -104,6 +105,7 @@ impl<K, T> Job<K, T> {
             rx,
             cancel,
             done,
+            handle: Some(handle),
         }
     }
 
@@ -125,7 +127,7 @@ impl<K, T> Job<K, T> {
         let (tx, rx) = channel();
         let flag = Arc::clone(&cancel);
         let finished = Arc::clone(&done);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("sorrel-job".into())
             .spawn(move || {
                 run_worker(tx, &flag, &finished, repaint, || {
@@ -140,6 +142,7 @@ impl<K, T> Job<K, T> {
             rx,
             cancel,
             done,
+            handle: Some(handle),
         }
     }
 
@@ -151,8 +154,29 @@ impl<K, T> Job<K, T> {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Cancel and wait for worker cleanup. Ordinary job drops do not wait.
+    pub fn cancel_and_join(&mut self) {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         !self.done.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_test_job(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.is_running() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::yield_now();
+        }
     }
 
     /// The result, once the worker delivered it.
@@ -585,6 +609,7 @@ mod tests {
                 rx,
                 cancel: Arc::clone(&cancel),
                 done: Arc::clone(&done),
+                handle: None,
             }),
             ..Memo::default()
         };

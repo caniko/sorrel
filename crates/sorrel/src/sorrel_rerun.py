@@ -58,9 +58,13 @@ def check_version(name, version):
         require(Version(version) >= Version(floor), f"{name} requires >= {floor}; found {version}")
 
 
-def gpu_runtime():
-    info = dict(backend="none", available=False, device_count=0, devices=[], torch_version=None,
+def no_gpu():
+    return dict(backend="none", available=False, device_count=0, devices=[], torch_version=None,
                 cuda_version=None, hip_version=None, mps_available=False)
+
+
+def gpu_runtime():
+    info = no_gpu()
     try:
         import torch
 
@@ -102,9 +106,10 @@ def resolve_device(name, requested, gpu):
     require(backend in supported, f"{name} does not support device {requested}")
     require(not colon or (backend in ("cuda", "rocm") and index.isascii() and index.isdecimal()
                           and int(index) <= 0xFFFFFFFF), f"invalid device {requested}")
-    require(backend in live, f"requested device {requested} is unavailable (runtime: {gpu['backend']})")
-    require(not colon or int(index) < gpu["device_count"],
-            f"requested device {requested} is out of range ({gpu['device_count']} visible devices)")
+    if backend not in live:
+        raise ValueError(f"requested device {requested} is unavailable (runtime: {gpu.get('backend', 'none')})")
+    if colon and int(index) >= (count := gpu.get("device_count", 0)):
+        raise ValueError(f"requested device {requested} is out of range ({count} visible devices)")
     return requested
 
 
@@ -317,7 +322,7 @@ def run(plan_path, out, work_dir):
     version = sorter_metadata(sorters, name)
     check_version(name, version)
     defaults = sorters.get_default_sorter_params(name)
-    gpu = gpu_runtime() if SORTER_DEVICES[name] != ("cpu",) else {}
+    gpu = gpu_runtime() if SORTER_DEVICES[name] != ("cpu",) else no_gpu()
     resolved = resolve_device(name, p["requested_device"], gpu)
     params = resolve_params(p, resolved)
     raw, cols = open_raw_crop(p)

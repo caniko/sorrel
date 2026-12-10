@@ -3328,6 +3328,7 @@ where
 
     fn on_exit(&mut self) {
         self.cancel_jobs();
+        self.rehome.shutdown();
         self.save_prefs();
         if self.loading.is_none() {
             if let Err(err) = read(&self.session).invalidate_dataset_caches() {

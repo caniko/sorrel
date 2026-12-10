@@ -9,7 +9,7 @@ use crate::session::{ApplyPhyLabel, Session};
 use serde::{Deserialize, Serialize};
 use sorrel_compute::rehome::{
     estimate_channel_noise_mad, eval_rehome_temporal, preprocess_shank_window_and_slice,
-    score_donor_spikes, CandidateWaveformModel, DonorRow, HighPass, HighPassPhase,
+    score_donor_spikes_cancellable, CandidateWaveformModel, DonorRow, HighPass, HighPassPhase,
     RehomeTemporalEvidence, RehomeVerdict as WaveformVerdict, RowAssignment, RowEvidence,
     TemplateParams, TemporalStatus,
 };
@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use sorrel_compute::rehome::{
     RehomeScoreParams as RehomeScoreConfig, RehomeTemporalParams as TemporalCheckConfig,
@@ -195,7 +196,7 @@ pub enum RehomeVerdict {
     NotMergeVeto,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RehomeBasis {
     pub dataset_identity: Vec<u8>,
@@ -203,6 +204,7 @@ pub struct RehomeBasis {
     pub donor_basis: String,
     pub destination: ClusterId,
     pub dest_basis: String,
+    pub selection_basis: String,
     pub shortlist_digest: String,
     pub allow_notmerge_override: bool,
     /// Sorted shortlist membership and config fingerprint needed to verify the digest.
@@ -238,7 +240,7 @@ pub struct RehomeCommitOutcome {
 pub enum RehomeCommitError {
     #[error("stale re-home basis: {0}; analyze the donor again")]
     StaleBasis(&'static str),
-    #[error("re-home selection must be non-empty, strictly sorted and contained in the donor")]
+    #[error("re-home selection must match the bound rows and be non-empty, strictly sorted and contained in the donor")]
     InvalidSelection,
     #[error("notmerge veto between donor {donor} and destination {destination}")]
     NotMergeVeto {
@@ -705,7 +707,8 @@ fn live_channels<P: DataProvider>(
     contacts: &[Contact],
     window: Window,
     pending: &mut bool,
-) -> Result<Vec<usize>, String> {
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<usize>>, String> {
     let nc = p.n_channels() as usize;
     check_raw_window_budget(window.frames(), nc, 0)?;
     let requests: Vec<_> = strata(times.len(), ANCHORS)
@@ -714,6 +717,9 @@ fn live_channels<P: DataProvider>(
     p.prefetch(&requests);
     let mut energy = vec![0.0_f64; contacts.len()];
     for (start, len) in requests {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Some(raw) = read_window(p, start, len)? else {
             *pending = true;
             continue;
@@ -733,7 +739,7 @@ fn live_channels<P: DataProvider>(
     let mut ranked: Vec<_> = (0..energy.len()).filter(|&i| energy[i] > 0.0).collect();
     ranked.sort_unstable_by(|&a, &b| energy[b].total_cmp(&energy[a]).then(a.cmp(&b)));
     ranked.truncate(TOP_CHANNELS);
-    Ok(ranked)
+    Ok(Some(ranked))
 }
 
 fn complementary(a: &[SampleIndex], b: &[SampleIndex]) -> bool {
@@ -818,7 +824,11 @@ impl RehomeBasisSet {
         })
     }
 
-    pub(crate) fn basis_for(&self, destination: ClusterId) -> Option<RehomeBasis> {
+    pub(crate) fn basis_for(
+        &self,
+        destination: ClusterId,
+        selected_global_rows: &[u32],
+    ) -> Option<RehomeBasis> {
         let (_, dest_basis, _) = self
             .candidates
             .iter()
@@ -829,6 +839,7 @@ impl RehomeBasisSet {
             donor_basis: self.donor_basis.clone(),
             destination,
             dest_basis: dest_basis.clone(),
+            selection_basis: basis_of(selected_global_rows),
             shortlist_digest: self.shortlist_digest.clone(),
             allow_notmerge_override: self.allow_notmerge_override,
             shortlist: self.candidates.iter().map(|(id, _, _)| *id).collect(),
@@ -859,9 +870,16 @@ where
         p.sample_rate(),
         p.raw_file().is_some_and(|raw| raw.hp_filtered),
     )?;
-    scan_shortlist(session, donor, config, geometry, window, |label| {
-        *label == noise
-    })
+    scan_shortlist(
+        session,
+        donor,
+        config,
+        geometry,
+        window,
+        &AtomicBool::new(false),
+        |label| *label == noise,
+    )
+    .map(|shortlist| shortlist.expect("cancellation is disabled"))
 }
 
 fn scan_shortlist<P: DataProvider>(
@@ -870,8 +888,12 @@ fn scan_shortlist<P: DataProvider>(
     config: &RehomeConfig,
     geometry: &[Contact],
     window: Window,
+    cancel: &AtomicBool,
     is_noise: impl Fn(&P::Label) -> bool,
-) -> Result<RehomeShortlist, String> {
+) -> Result<Option<RehomeShortlist>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let p = &session.provider;
     let times = session.spike_times(donor);
     let mut pending = false;
@@ -882,13 +904,20 @@ fn scan_shortlist<P: DataProvider>(
     let donor_channels = if geometry.is_empty() {
         Vec::new()
     } else {
-        live_channels(p, times, geometry, anchor, &mut pending)?
+        let Some(channels) = live_channels(p, times, geometry, anchor, &mut pending, cancel)?
+        else {
+            return Ok(None);
+        };
+        channels
     };
     let peak = donor_channels.first().map(|&i| geometry[i]);
     let shank = peak.and_then(|contact| contact.shank);
     let mut shortlist = Vec::new();
     let parents = session.parents(donor);
     for id in (0..session.n_clusters()).map(ClusterId) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let candidate_times = session.spike_times(id);
         if id == donor
             || candidate_times.is_empty()
@@ -901,7 +930,12 @@ fn scan_shortlist<P: DataProvider>(
         let channels = if donor_channels.is_empty() {
             Vec::new()
         } else {
-            live_channels(p, candidate_times, geometry, anchor, &mut pending)?
+            let Some(channels) =
+                live_channels(p, candidate_times, geometry, anchor, &mut pending, cancel)?
+            else {
+                return Ok(None);
+            };
+            channels
         };
         let other_peak = channels.first().map(|&i| geometry[i]);
         let comparable_shank = shank.is_some() && other_peak.and_then(|c| c.shank) == shank;
@@ -938,6 +972,9 @@ fn scan_shortlist<P: DataProvider>(
             ));
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     shortlist.sort_unstable_by(|(a, _), (b, _)| {
         b.is_direct_parent
             .cmp(&a.is_direct_parent)
@@ -954,11 +991,11 @@ fn scan_shortlist<P: DataProvider>(
         .count();
     shortlist.truncate(config.max_candidates.max(parents));
     shortlist.sort_unstable_by_key(|(c, _)| c.cluster);
-    Ok(RehomeShortlist {
+    Ok(Some(RehomeShortlist {
         candidates: shortlist,
         donor_channels,
         pending,
-    })
+    }))
 }
 
 /// Capture live rows and preprocessed comparison snippets while the session is
@@ -977,12 +1014,43 @@ where
     capture_with_labels(session, donor, config, |label| *label == noise)
 }
 
+/// Capture a coherent snapshot, stopping between candidates and trace reads on cancellation.
+pub fn capture_rehome_snapshot_cancellable<P>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RehomeConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<RehomeSnapshot>, String>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
+    let noise = P::label_from_op(PhyLabelOp::SetNoise);
+    capture_with_labels_cancellable(session, donor, config, cancel, |label| *label == noise)
+}
+
 pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
     session: &Session<P>,
     donor: ClusterId,
     config: &RehomeConfig,
     is_noise: impl Fn(&P::Label) -> bool,
 ) -> Result<RehomeSnapshot, String> {
+    capture_with_labels_cancellable(session, donor, config, &AtomicBool::new(false), is_noise)
+        .map(|snapshot| snapshot.expect("cancellation is disabled"))
+}
+
+/// Capture a coherent snapshot with a caller-provided noise-label predicate.
+/// Returns `Ok(None)` when cancelled.
+pub fn capture_with_labels_cancellable<P: DataProvider + HasGeometry>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RehomeConfig,
+    cancel: &AtomicBool,
+    is_noise: impl Fn(&P::Label) -> bool,
+) -> Result<Option<RehomeSnapshot>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let global_rows = session.cluster_index().global_indices(donor);
     if global_rows.is_empty() {
         return Err(format!("donor cluster {donor} is empty or out of range"));
@@ -1013,11 +1081,14 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
     } else {
         Vec::new()
     };
-    let RehomeShortlist {
+    let Some(RehomeShortlist {
         candidates: shortlist,
         donor_channels,
-        mut pending,
-    } = scan_shortlist(session, donor, config, &geometry, window, is_noise)?;
+        pending,
+    }) = scan_shortlist(session, donor, config, &geometry, window, cancel, is_noise)?
+    else {
+        return Ok(None);
+    };
     let shank = donor_channels.first().and_then(|&i| geometry[i].shank);
 
     if let Some(shank) = shank {
@@ -1039,7 +1110,6 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
             waveforms.pool.push(contact.raw);
         }
     }
-    let mut remaining = SNAPSHOT_ELEMENTS;
     let comparable = waveforms.pool.len() >= 2 && !waveforms.comparison.is_empty();
     let anchors_pending = pending;
     if p.has_trace() {
@@ -1054,20 +1124,31 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         cutoff_hz: config.high_pass_hz,
         phase: HighPassPhase::ZeroPhase,
     };
+    let mut capture = SnippetCapture {
+        remaining: SNAPSHOT_ELEMENTS,
+        pending,
+        cancel,
+    };
     let mut candidates = Vec::with_capacity(shortlist.len());
     for (info, _) in shortlist {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let id = info.cluster;
         let train = Train::capture(session, id);
         let references = if comparable && info.comparable_shank && !anchors_pending {
-            capture_snippets(
+            let Some(references) = capture_snippets(
                 p,
                 strata(train.times.len(), config.max_reference_spikes),
                 &train.times,
                 &waveforms,
                 high_pass,
-                &mut remaining,
-                &mut pending,
+                &mut capture,
             )?
+            else {
+                return Ok(None);
+            };
+            references
         } else {
             Vec::new()
         };
@@ -1078,20 +1159,23 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         });
     }
     if comparable && !anchors_pending {
-        waveforms.donors = capture_snippets(
+        let Some(donors) = capture_snippets(
             p,
             0..times.len(),
             times,
             &waveforms,
             high_pass,
-            &mut remaining,
-            &mut pending,
+            &mut capture,
         )?
-        .into_iter()
-        .map(|(_, snippet)| snippet)
-        .collect();
+        else {
+            return Ok(None);
+        };
+        waveforms.donors = donors.into_iter().map(|(_, snippet)| snippet).collect();
     }
-    if pending {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if capture.pending {
         waveforms.status = WaveformStatus::PendingRemote;
         waveforms.donors.clear();
         for candidate in &mut candidates {
@@ -1109,7 +1193,7 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         config,
         candidates.iter().map(|c| c.info.cluster),
     )?;
-    Ok(RehomeSnapshot {
+    let snapshot = RehomeSnapshot {
         config: config.clone(),
         rate,
         trace_provenance: p.trace_provenance(),
@@ -1120,11 +1204,18 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         candidates,
         basis_set,
         waveforms,
-    })
+    };
+    Ok((!cancel.load(Ordering::Relaxed)).then_some(snapshot))
 }
 
 type Snippet = Box<[f32]>;
 type IndexedSnippets = Vec<(usize, Option<Snippet>)>;
+
+struct SnippetCapture<'a> {
+    remaining: usize,
+    pending: bool,
+    cancel: &'a AtomicBool,
+}
 
 fn capture_snippets<P: DataProvider>(
     p: &P,
@@ -1132,9 +1223,8 @@ fn capture_snippets<P: DataProvider>(
     times: &[SampleIndex],
     waveforms: &WaveformEvidence,
     high_pass: HighPass,
-    remaining: &mut usize,
-    pending: &mut bool,
-) -> Result<IndexedSnippets, String> {
+    capture: &mut SnippetCapture<'_>,
+) -> Result<Option<IndexedSnippets>, String> {
     const BATCH_SIZE: usize = 256;
     let snippet = waveforms.window.snippet();
     let per_snippet = snippet.len() * waveforms.comparison.len();
@@ -1154,6 +1244,9 @@ fn capture_snippets<P: DataProvider>(
     let mut windows = Vec::with_capacity(capacity);
     let mut out = Vec::new();
     loop {
+        if capture.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         batch.clear();
         batch.extend(
             indices
@@ -1166,16 +1259,19 @@ fn capture_snippets<P: DataProvider>(
         }
         windows.clear();
         windows.extend(batch.iter().filter_map(|&(_, w)| w));
-        *remaining = windows
+        capture.remaining = windows
             .len()
             .checked_mul(per_snippet)
-            .and_then(|elements| remaining.checked_sub(elements))
+            .and_then(|elements| capture.remaining.checked_sub(elements))
             .ok_or("re-home comparison snippets exceed the snapshot budget")?;
         p.prefetch(&windows);
         for &(i, request) in &batch {
             let samples = if let Some((start, len)) = request {
+                if capture.cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
                 let Some(values) = read_window(p, start, len)? else {
-                    *pending = true;
+                    capture.pending = true;
                     // Finish prefetched batches so a mirror can warm the whole capture in one call.
                     out.push((i, None));
                     continue;
@@ -1203,7 +1299,7 @@ fn capture_snippets<P: DataProvider>(
             out.push((i, samples));
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn estimate_snapshot_noise(
@@ -1245,8 +1341,9 @@ where
 }
 
 impl RehomeSnapshot {
-    fn basis(&self, candidate: &Candidate) -> Option<RehomeBasis> {
-        self.basis_set.basis_for(candidate.info.cluster)
+    fn basis(&self, candidate: &Candidate, selected_global_rows: &[u32]) -> Option<RehomeBasis> {
+        self.basis_set
+            .basis_for(candidate.info.cluster, selected_global_rows)
     }
 }
 
@@ -1356,6 +1453,7 @@ fn build_rehome<P: DataProvider>(
     if selected.is_empty()
         || selected.len() > live.len()
         || !selected.windows(2).all(|w| w[0] < w[1])
+        || basis_of(selected) != plan.basis.selection_basis
     {
         return Err(InvalidSelection);
     }
@@ -1411,6 +1509,17 @@ fn build_rehome<P: DataProvider>(
 
 /// Score a coherent snapshot without accessing the provider or taking a session lock.
 pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
+    analyze_rehome_cancellable(snapshot, &AtomicBool::new(false)).expect("cancellation is disabled")
+}
+
+/// Score a coherent snapshot, returning `None` when cancelled.
+pub fn analyze_rehome_cancellable(
+    snapshot: &RehomeSnapshot,
+    cancel: &AtomicBool,
+) -> Option<RehomeReport> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let waveforms = &snapshot.waveforms;
     let config = &snapshot.config;
     let mut report = RehomeReport {
@@ -1461,7 +1570,7 @@ pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
         selected_global_rows: Vec::new(),
     };
     if let Some(sigma) = &waveforms.noise_mad {
-        analyze_trace(snapshot, sigma, &mut report);
+        analyze_trace(snapshot, sigma, &mut report, cancel)?;
     }
     if report.rows.is_empty() {
         report.rows = snapshot
@@ -1478,17 +1587,31 @@ pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
     if report.shortlist.iter().any(|c| c.vetoed_notmerge) {
         report.warnings.push(RehomeWarning::NotMergeVeto);
     }
-    report
+    (!cancel.load(Ordering::Relaxed)).then_some(report)
 }
 
-fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeReport) {
+fn analyze_trace(
+    snapshot: &RehomeSnapshot,
+    sigma: &[f32],
+    report: &mut RehomeReport,
+    cancel: &AtomicBool,
+) -> Option<()> {
     let waveforms = &snapshot.waveforms;
     let config = &snapshot.config;
-    let trains: Vec<Vec<_>> = snapshot
-        .candidates
-        .iter()
-        .map(|c| c.train.times.iter().map(|t| t.0).collect())
-        .collect();
+    let mut trains = Vec::with_capacity(snapshot.candidates.len());
+    for candidate in &snapshot.candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        trains.push(
+            candidate
+                .train
+                .times
+                .iter()
+                .map(|t| t.0)
+                .collect::<Vec<_>>(),
+        );
+    }
     let seconds_to_samples = |s: f64| (s * f64::from(snapshot.rate)).round() as u64;
     let template = TemplateParams {
         bin_width_samples: seconds_to_samples(config.template_bin_s),
@@ -1497,6 +1620,9 @@ fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeRe
     };
     let mut models = Vec::new();
     for (i, candidate) in snapshot.candidates.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let snippets: Vec<_> = candidate
             .references
             .iter()
@@ -1531,8 +1657,8 @@ fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeRe
         window_post: waveforms.window.post as u64,
         ..config.score
     };
-    let Some(evidence) = score_donor_spikes(&donors, &models, score) else {
-        return;
+    let Some(evidence) = score_donor_spikes_cancellable(&donors, &models, score, cancel) else {
+        return (!cancel.load(Ordering::Relaxed)).then_some(());
     };
     report.available_waveforms = evidence.n_available_waveforms;
     report.rows = evidence.rows;
@@ -1570,6 +1696,9 @@ fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeRe
     let mut tied = false;
     let mut collisions = false;
     for row in &report.rows {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if let RowEvidence::Assessed {
             global_row,
             assignment,
@@ -1607,6 +1736,9 @@ fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeRe
     }
     let mut ranked = Vec::new();
     for (i, entry) in report.candidates.iter_mut().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some(mean) = &mut entry.mean_waveform_distance {
             *mean /= entry.evaluated_rows as f64;
             ranked.push(i);
@@ -1650,20 +1782,23 @@ fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeRe
             }
         }
         let candidate = &snapshot.candidates[i];
-        if let Some((_, rows)) = selected {
-            if candidate.info.vetoed_notmerge && !config.allow_notmerge_override {
-                verdict = RehomeVerdict::NotMergeVeto;
-            }
-            if matches!(
-                verdict,
-                RehomeVerdict::WholeMatch | RehomeVerdict::PartialMatch
-            ) {
-                report.basis = snapshot.basis(candidate);
-                report.selected_global_rows = rows;
+        if let Some((target, rows)) = selected {
+            if target == candidate.info.cluster {
+                if candidate.info.vetoed_notmerge && !config.allow_notmerge_override {
+                    verdict = RehomeVerdict::NotMergeVeto;
+                }
+                if matches!(
+                    verdict,
+                    RehomeVerdict::WholeMatch | RehomeVerdict::PartialMatch
+                ) {
+                    report.basis = snapshot.basis(candidate, &rows);
+                    report.selected_global_rows = rows;
+                }
             }
         }
     }
     report.verdict = verdict;
+    Some(())
 }
 
 fn evaluate_selection(
@@ -1727,6 +1862,8 @@ pub(crate) mod tests {
         ChannelId, RawFile, SpanSource, TraceDtype, TraceSamples, TraceSlice, UnitAnnotation,
     };
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     const DONOR: ClusterId = ClusterId(0);
     const DEST: ClusterId = ClusterId(1);
@@ -1758,6 +1895,8 @@ pub(crate) mod tests {
         pending: bool,
         stored: bool,
         highpassed: bool,
+        reads: AtomicUsize,
+        cancel_after_reads: Option<(usize, Arc<AtomicBool>)>,
     }
 
     impl DataProvider for Fixture {
@@ -1778,6 +1917,12 @@ pub(crate) mod tests {
             self.times.get(c.idx()).map_or(&[], Vec::as_slice)
         }
         fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            let count = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some((limit, cancel)) = &self.cancel_after_reads {
+                if count == *limit {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
             let lo = start.0 as usize * N_CHANNELS;
             TraceSlice {
                 start,
@@ -1919,6 +2064,8 @@ pub(crate) mod tests {
             pending: false,
             stored: false,
             highpassed: true,
+            reads: AtomicUsize::new(0),
+            cancel_after_reads: None,
         }
     }
 
@@ -1939,6 +2086,33 @@ pub(crate) mod tests {
         // Nearest matching donor/destination spikes are 25 samples apart,
         // beyond the 20-sample refractory window.
         Session::in_memory(fixture(vec![donor, unit(1_081, 32, 75, Shape::Main(5.0))]))
+    }
+
+    #[test]
+    fn rehome_cancellation_stops_trace_reads_mid_batch() {
+        let mut session = mixed_fixture();
+        let config = RehomeConfig::default();
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(
+            capture_rehome_snapshot_cancellable(&session, DONOR, &config, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(session.provider.reads.load(Ordering::Relaxed), 0);
+
+        // Read both sets of anchors, then cancel from the first reference window.
+        let limit = 2 * ANCHORS + 1;
+        cancel.store(false, Ordering::Relaxed);
+        session.provider.cancel_after_reads = Some((limit, Arc::clone(&cancel)));
+        assert!(
+            capture_rehome_snapshot_cancellable(&session, DONOR, &config, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(session.provider.reads.load(Ordering::Relaxed), limit);
+
+        let snapshot = capture_rehome_snapshot(&session, DONOR, &config).unwrap();
+        assert!(analyze_rehome_cancellable(&snapshot, &cancel).is_none());
     }
 
     fn inspect(s: &Session<Fixture>, config: &RehomeConfig) -> RehomeReport {
@@ -2243,7 +2417,7 @@ pub(crate) mod tests {
             error
         );
         assert_eq!(
-            live_channels(&p, times, &[], window, &mut false).unwrap_err(),
+            live_channels(&p, times, &[], window, &mut false, &AtomicBool::new(false)).unwrap_err(),
             error
         );
 
@@ -2267,7 +2441,11 @@ pub(crate) mod tests {
         };
         let frames = standard.window(30_000.0, false).unwrap().frames();
         assert!(check_raw_window_budget(frames, 4096, 4096).is_ok());
-        let mut remaining = SNAPSHOT_ELEMENTS;
+        let mut capture = SnippetCapture {
+            remaining: SNAPSHOT_ELEMENTS,
+            pending: false,
+            cancel: &AtomicBool::new(false),
+        };
         assert_eq!(
             capture_snippets(
                 &p,
@@ -2279,8 +2457,7 @@ pub(crate) mod tests {
                     cutoff_hz: config.high_pass_hz,
                     phase: HighPassPhase::ZeroPhase,
                 },
-                &mut remaining,
-                &mut false,
+                &mut capture,
             )
             .unwrap_err(),
             error
@@ -2519,7 +2696,9 @@ pub(crate) mod tests {
         assert!(report.shortlist[0].vetoed_notmerge);
         let snapshot = capture_rehome_snapshot(&h.read(), DONOR, &config).unwrap();
         let unchecked = RehomeCommitPlan {
-            basis: snapshot.basis(&snapshot.candidates[0]).unwrap(),
+            basis: snapshot
+                .basis(&snapshot.candidates[0], &snapshot.global_rows)
+                .unwrap(),
             selected_global_rows: snapshot.global_rows.clone(),
             method: Method::Manual,
         };
@@ -2655,6 +2834,21 @@ pub(crate) mod tests {
             assert_eq!(h.read().spike_clusters_global(), before);
             assert_eq!(h.read().history_commands().count(), 1);
         }
+    }
+
+    #[test]
+    fn bound_partial_selection_cannot_be_applied_as_a_whole_merge() {
+        let session = mixed_fixture();
+        let mut plan = inspect(&session, &RehomeConfig::default())
+            .commit_plan(Method::Manual)
+            .unwrap();
+        plan.selected_global_rows = session.cluster_index().global_indices(DONOR).to_vec();
+        let host = SessionHost::new(session);
+        assert!(matches!(
+            apply_rehome(&host, Actor::Human, &plan),
+            Err(RehomeCommitError::InvalidSelection)
+        ));
+        assert_eq!(host.read().history_commands().count(), 0);
     }
 
     #[test]

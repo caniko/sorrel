@@ -918,30 +918,61 @@ impl RerunOutputProvenance {
                 "preprocessing_owner",
                 self.preprocessing_owner == p.preprocessing_owner,
             ),
-            (
-                "effective_params_json",
-                self.effective_params_json.is_object(),
-            ),
             ("sorter_version", !self.sorter_version.trim().is_empty()),
         ];
         if let Some((field, _)) = checks.into_iter().find(|&(_, matches)| !matches) {
             return Err(format!("rerun output provenance mismatch: {field}"));
         }
-        if self.requested_device != ComputeDevice::Auto {
-            if self.resolved_device != self.requested_device {
-                return Err(format!(
-                    "rerun output resolved_device {} does not match explicit request {}",
-                    self.resolved_device, self.requested_device
-                ));
+        if self.requested_device != ComputeDevice::Auto
+            && self.resolved_device != self.requested_device
+        {
+            return Err(format!(
+                "rerun output resolved_device {} does not match explicit request {}",
+                self.resolved_device, self.requested_device
+            ));
+        }
+        if self.resolved_device == ComputeDevice::Auto {
+            return Err("rerun output resolved_device must be concrete".into());
+        }
+        let spec = self.sorter.spec();
+        spec.validate_device(self.resolved_device)
+            .map_err(|error| format!("rerun output resolved_device: {error}"))?;
+
+        const PARAMS_MISMATCH: &str = "rerun output provenance mismatch: effective_params_json";
+        let mut expected = spec
+            .build_effective_params(
+                self.resolved_device,
+                p.preprocessing_owner,
+                p.already_highpassed,
+                p.channels.len(),
+                (p.pad_end - p.pad_start) as f64 / p.sample_rate_hz,
+                &p.sorter_params_json,
+            )
+            .map_err(|_| PARAMS_MISMATCH)?;
+        // Account for the exact adapter translations in sorrel_rerun.py.
+        match self.sorter {
+            SorterId::Kilosort4
+                if p.preprocessing_owner == PreprocessingOwner::Sorter
+                    && !p.already_highpassed
+                    && self.effective_params_json["skip_kilosort_preprocessing"] == false =>
+            {
+                expected["skip_kilosort_preprocessing"] = Value::Bool(false);
             }
-        } else {
-            if self.resolved_device == ComputeDevice::Auto {
-                return Err("rerun output resolved_device must be concrete".into());
+            SorterId::Lupin
+                if expected["template_matching_kwargs"]
+                    != serde_json::json!({"torch_device": "cpu"})
+                    && p.sorter_params_json
+                        .get("template_matching_engine")
+                        .is_none_or(|engine| engine == "wobble")
+                    && self.effective_params_json["template_matching_engine"]
+                        == "sorrel-wobble" =>
+            {
+                expected["template_matching_engine"] = Value::from("sorrel-wobble");
             }
-            self.sorter
-                .spec()
-                .validate_device(self.resolved_device)
-                .map_err(|error| format!("rerun output resolved_device: {error}"))?;
+            _ => {}
+        }
+        if self.effective_params_json != expected {
+            return Err(PARAMS_MISMATCH.into());
         }
         Ok(())
     }
@@ -976,6 +1007,8 @@ pub struct RerunCoClusterEvidence {
     /// All contested detections in this rerun unit, excluded from its awards.
     pub contested_count: usize,
     pub core_only_donor_global_rows: Vec<u32>,
+    /// Binds confirmation to this plan, destination, rerun unit, and exact rows.
+    pub apply_digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -991,6 +1024,19 @@ pub struct RerunEvidenceReport {
     pub candidates: Vec<RerunCandidateSuggestion>,
     #[serde(skip)]
     plan_id: String,
+}
+
+fn apply_digest(plan_id: &str, dest: ClusterId, rerun_unit: u32, rows: &[u32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sorrel-rerun-apply-v1");
+    hasher.update(plan_id.as_bytes());
+    hasher.update(&dest.0.to_le_bytes());
+    hasher.update(&rerun_unit.to_le_bytes());
+    hasher.update(&(rows.len() as u64).to_le_bytes());
+    for row in rows {
+        hasher.update(&row.to_le_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Interpret a sidecar's crop-frame detections as advisory evidence. All
@@ -1056,13 +1102,20 @@ pub fn evaluate_rerun_output(
             .ok()
             .map_or(0, |i| matrix.rerun_units[i].contested_detections);
         for cell in cells.iter().filter(|c| c.curated_cluster != plan.donor.0) {
-            if let Some(entries) = candidates.get_mut(&ClusterId(cell.curated_cluster)) {
+            let dest = ClusterId(cell.curated_cluster);
+            if let Some(entries) = candidates.get_mut(&dest) {
                 entries.push(RerunCoClusterEvidence {
                     rerun_unit: donor.rerun_unit,
                     donor: donor.into(),
                     candidate: cell.into(),
                     contested_count,
                     core_only_donor_global_rows: donor.matched_global_rows.clone(),
+                    apply_digest: apply_digest(
+                        plan.plan_id(),
+                        dest,
+                        donor.rerun_unit,
+                        &donor.matched_global_rows,
+                    ),
                 });
             }
         }
@@ -1082,6 +1135,32 @@ pub fn evaluate_rerun_output(
 }
 
 impl RerunEvidenceReport {
+    fn unit_for_candidate(
+        &self,
+        dest: ClusterId,
+        rerun_unit: u32,
+    ) -> Option<&RerunCoClusterEvidence> {
+        self.candidates
+            .iter()
+            .find(|c| c.cluster == dest)?
+            .rerun_units
+            .iter()
+            .find(|u| u.rerun_unit == rerun_unit)
+    }
+
+    /// Confirmation digest for this candidate and rerun unit, if reported.
+    pub fn apply_digest_for(&self, dest: ClusterId, rerun_unit: u32) -> Option<&str> {
+        self.unit_for_candidate(dest, rerun_unit)
+            .map(|unit| unit.apply_digest.as_str())
+    }
+
+    /// Both curated units must exceed their own 95th-percentile chance counts.
+    pub fn exceeds_chance(&self, unit: &RerunCoClusterEvidence) -> bool {
+        self.matrix.chance_shift_trials > 0
+            && (unit.donor.matched_count as f64) > unit.donor.chance_p95_matches
+            && (unit.candidate.matched_count as f64) > unit.candidate.chance_p95_matches
+    }
+
     /// Verify the live Feature A basis, then package exactly the matched donor
     /// rows. The caller must pass the result to `apply_rehome`, which repeats
     /// the curation checks atomically with the edit.
@@ -1110,26 +1189,29 @@ impl RerunEvidenceReport {
         {
             return Err("rerun raw recording changed after planning".into());
         }
-        let basis = plan
-            .basis_set
-            .basis_for(dest)
-            .ok_or("destination was not shortlisted")?;
-        let live = validate_rehome_basis(session, &basis).map_err(|e| e.to_string())?;
-        let rows = self
-            .candidates
-            .iter()
-            .find(|c| c.cluster == dest)
-            .and_then(|c| c.rerun_units.iter().find(|u| u.rerun_unit == rerun_unit))
-            .map(|u| &u.core_only_donor_global_rows)
+        let unit = self
+            .unit_for_candidate(dest, rerun_unit)
             .ok_or("no donor/candidate co-clustering for this rerun unit")?;
-        let times = session.cluster_index().all_spike_times();
+        if self.matrix.chance_shift_trials == 0 {
+            return Err(
+                "cannot apply rerun core move without a chance baseline (0 shift trials)".into(),
+            );
+        }
+        if !self.exceeds_chance(unit) {
+            return Err(
+                "rerun co-clustering does not exceed the 95th-percentile chance baseline".into(),
+            );
+        }
+        let rows = &unit.core_only_donor_global_rows;
+        let index = session.cluster_index();
+        let live = index.global_indices(plan.donor);
+        let times = index.all_spike_times();
+        let core = p.core();
         if rows.is_empty()
             || !rows.windows(2).all(|p| p[0] < p[1])
             || rows.iter().any(|&row| {
                 live.binary_search(&row).is_err()
-                    || !times
-                        .get(row as usize)
-                        .is_some_and(|t| p.core().contains(t.0))
+                    || !times.get(row as usize).is_some_and(|t| core.contains(t.0))
             })
         {
             return Err(
@@ -1137,6 +1219,11 @@ impl RerunEvidenceReport {
                     .into(),
             );
         }
+        let basis = plan
+            .basis_set
+            .basis_for(dest, rows)
+            .ok_or("destination was not shortlisted")?;
+        validate_rehome_basis(session, &basis).map_err(|e| e.to_string())?;
         Ok(RehomeCommitPlan {
             basis,
             selected_global_rows: rows.clone(),
@@ -1170,6 +1257,7 @@ mod tests {
         has_shanks: bool,
         gapped: bool,
         missing_frame: Option<u64>,
+        highpassed: bool,
     }
 
     impl Fixture {
@@ -1210,6 +1298,7 @@ mod tests {
                 has_shanks: true,
                 gapped: false,
                 missing_frame: None,
+                highpassed: true,
             }
         }
 
@@ -1279,7 +1368,7 @@ mod tests {
                 path: self.path.clone(),
                 dtype: TraceDtype::F32,
                 offset: 0,
-                hp_filtered: true,
+                hp_filtered: self.highpassed,
             })
         }
         fn phy_dir(&self) -> Option<&Path> {
@@ -1641,11 +1730,38 @@ mod tests {
         }
         let mut fixture = Fixture::new();
         fixture.rate = 12_001.0;
+        fixture.highpassed = false;
         let cfg = RerunPlanConfig {
             explicit_channels: Some(vec![0, 1, 2, 3]),
             ..cfg
         };
         assert!(plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &cfg).is_ok());
+    }
+
+    #[test]
+    fn vanilla_preflight_rejects_bypassing_its_internal_filter() {
+        for (owner, highpassed) in [
+            (PreprocessingOwner::Sorrel, false),
+            (PreprocessingOwner::Sorter, true),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.rate = 12_001.0;
+            fixture.highpassed = highpassed;
+            let cfg = RerunPlanConfig {
+                sorter: SorterId::VanillaSort,
+                preprocessing_owner: owner,
+                explicit_channels: Some(vec![0, 1, 2, 3]),
+                pad_sec: 0.1,
+                min_effective_pad_sec: 0.05,
+                min_core_sec: 0.1,
+                ..config()
+            };
+            assert!(matches!(
+                plan_bounded_rerun(&Session::in_memory(fixture), DONOR, &cfg),
+                Err(RerunPreflightError::UnsupportedSorterConfig(reason))
+                    if reason.contains("VanillaSort cannot disable its internal filter")
+            ));
+        }
     }
 
     #[test]
@@ -1877,6 +1993,99 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_rejects_tampered_effective_params_before_correspondence() {
+        use serde_json::json;
+
+        let session = Session::in_memory(Fixture::new());
+        for (sorter, overrides, changes) in [
+            (
+                SorterId::Kilosort4,
+                json!({}),
+                vec![("torch_device", json!("cpu"))],
+            ),
+            (
+                SorterId::Lupin,
+                json!({"template_matching_kwargs": {"torch_batch_size": 16}}),
+                vec![
+                    ("apply_preprocessing", json!(true)),
+                    ("apply_motion_correction", Value::Null),
+                    (
+                        "template_matching_kwargs",
+                        json!({"engine": "torch", "torch_device": "cuda:0", "torch_batch_size": 8}),
+                    ),
+                    ("job_kwargs", json!({"n_jobs": 2})),
+                    ("unexpected", json!(true)),
+                ],
+            ),
+        ] {
+            let cfg = RerunPlanConfig {
+                sorter,
+                device: ComputeDevice::Cuda(Some(0)),
+                sorter_params_json: overrides,
+                ..config()
+            };
+            let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+            let valid = payload(&plan);
+            assert!(evaluate_rerun_output(&plan, &valid, &match_config()).is_ok());
+            for (key, value) in changes {
+                let mut output = valid.clone();
+                let params = output
+                    .provenance
+                    .effective_params_json
+                    .as_object_mut()
+                    .unwrap();
+                if value.is_null() {
+                    params.remove(key);
+                } else {
+                    params.insert(key.into(), value);
+                }
+                output.units[0].crop_frames.push(6000);
+                assert_eq!(
+                    evaluate_rerun_output(&plan, &output, &match_config()).unwrap_err(),
+                    "rerun output provenance mismatch: effective_params_json",
+                    "{sorter}: {key}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidecar_accepts_only_the_expected_adapter_translations() {
+        let mut fixture = Fixture::new();
+        fixture.highpassed = false;
+        let session = Session::in_memory(fixture);
+        for (sorter, key, translated, wrong) in [
+            (
+                SorterId::Kilosort4,
+                "skip_kilosort_preprocessing",
+                Value::Bool(false),
+                Value::Bool(true),
+            ),
+            (
+                SorterId::Lupin,
+                "template_matching_engine",
+                Value::from("sorrel-wobble"),
+                Value::from("wobble"),
+            ),
+        ] {
+            let cfg = RerunPlanConfig {
+                sorter,
+                device: ComputeDevice::Cuda(Some(0)),
+                ..config()
+            };
+            let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+            let mut output = payload(&plan);
+            output.provenance.effective_params_json[key] = translated;
+            assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
+            output.provenance.effective_params_json[key] = wrong;
+            assert_eq!(
+                evaluate_rerun_output(&plan, &output, &match_config()).unwrap_err(),
+                "rerun output provenance mismatch: effective_params_json"
+            );
+        }
+    }
+
+    #[test]
     fn sidecar_device_must_match_explicit_request_or_be_a_supported_auto_resolution() {
         let session = Session::in_memory(Fixture::new());
         let cfg = RerunPlanConfig {
@@ -1936,6 +2145,67 @@ mod tests {
     }
 
     #[test]
+    fn core_move_rejects_matches_at_chance_and_missing_chance_trials() {
+        let session = Session::in_memory(Fixture::new());
+        let plan = plan_bounded_rerun(&session, DONOR, &config()).unwrap();
+        let mut output = payload(&plan);
+        output.units.truncate(1);
+        // Both trains reproduce these matches when circularly shifted by half the core.
+        output.units[0].crop_frames = vec![1000, 1200, 3000, 3200];
+        for (chance_shift_trials, error) in [
+            (
+                1,
+                "rerun co-clustering does not exceed the 95th-percentile chance baseline",
+            ),
+            (
+                0,
+                "cannot apply rerun core move without a chance baseline (0 shift trials)",
+            ),
+        ] {
+            let cfg = RerunMatchConfig {
+                min_shift_samples: 2000,
+                chance_shift_trials,
+                ..match_config()
+            };
+            let report = evaluate_rerun_output(&plan, &output, &cfg).unwrap();
+            let unit = report.unit_for_candidate(DEST, 7).unwrap();
+            if chance_shift_trials > 0 {
+                assert_eq!(
+                    unit.donor.chance_p95_matches,
+                    unit.donor.matched_count as f64
+                );
+                assert_eq!(
+                    unit.candidate.chance_p95_matches,
+                    unit.candidate.matched_count as f64
+                );
+            }
+            assert!(!report.exceeds_chance(unit));
+            assert_eq!(
+                report
+                    .commit_plan_for_candidate(&plan, &session, DEST, 7, Method::Manual)
+                    .unwrap_err(),
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn apply_digest_binds_plan_destination_unit_and_ordered_rows() {
+        let rows = [2, 8];
+        let baseline = apply_digest("plan", DEST, 7, &rows);
+        for changed in [
+            apply_digest("other-plan", DEST, 7, &rows),
+            apply_digest("plan", NO_ANCHORS, 7, &rows),
+            apply_digest("plan", DEST, 8, &rows),
+            apply_digest("plan", DEST, 7, &[2, 9]),
+            apply_digest("plan", DEST, 7, &[8, 2]),
+            apply_digest("plan", DEST, 7, &[2]),
+        ] {
+            assert_ne!(baseline, changed);
+        }
+    }
+
+    #[test]
     fn core_only_advisory_handoff_is_atomic_and_refuses_stale_curation() {
         let host = SessionHost::new(Session::in_memory(Fixture::new()));
         let plan = plan_bounded_rerun(&host.read(), DONOR, &config()).unwrap();
@@ -1958,6 +2228,23 @@ mod tests {
         assert_eq!(suggestions[0].contested_count, 1);
         assert_eq!(suggestions[0].donor.curated_fraction, 0.5);
         assert_eq!(suggestions[0].candidate.rerun_fraction, 0.4);
+        assert!(report.exceeds_chance(&suggestions[0]));
+        let digest = report.apply_digest_for(DEST, 7).unwrap();
+        assert_eq!(
+            digest,
+            apply_digest(
+                plan.plan_id(),
+                DEST,
+                7,
+                &suggestions[0].core_only_donor_global_rows
+            )
+        );
+        let wire_report = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire_report["candidates"][0]["rerun_units"][0]["apply_digest"],
+            digest
+        );
+        assert_eq!(report.apply_digest_for(DEST, 999), None);
         let commit = report
             .commit_plan_for_candidate(&plan, &host.read(), DEST, 7, Method::Manual)
             .unwrap();

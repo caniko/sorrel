@@ -672,6 +672,9 @@ where
                 .map_err(ToolError::Failed)?
             };
             let report = analyze_rehome(&snapshot);
+            if let Some(basis) = &report.basis {
+                host.record_issued_rehome(basis.clone(), report.selected_global_rows.clone());
+            }
             text(json!({
                 "donor": report.donor,
                 "donor_spikes": report.donor_spikes,
@@ -702,6 +705,11 @@ where
                 selected_global_rows,
             } = serde_json::from_value(args.clone())
                 .map_err(|e| ToolError::Failed(format!("invalid re-home plan: {e}")))?;
+            if !host.is_issued_rehome(&basis, &selected_global_rows) {
+                return fail(
+                    "re-home plan does not match a recommendation issued by rehome_candidates for this session",
+                );
+            }
             let plan = RehomeCommitPlan {
                 basis,
                 selected_global_rows,
@@ -2639,6 +2647,7 @@ mod tests {
             (false, mixed_fixture()),
         ] {
             let rows = session.cluster_index().global_indices(donor);
+            let all_rows = rows.to_vec();
             let expected_rows: Vec<_> = rows
                 .iter()
                 .copied()
@@ -2699,6 +2708,10 @@ mod tests {
             assert_eq!(report["basis"]["donor"], donor.0);
             assert_eq!(report["basis"]["destination"], destination.0);
             assert_eq!(report["selected_global_rows"], json!(expected_rows));
+            assert_eq!(
+                report["basis"]["selection_basis"],
+                proposals::basis_of(&expected_rows)
+            );
 
             let args = json!({
                 "basis": report["basis"], "selected_global_rows": report["selected_global_rows"],
@@ -2717,6 +2730,32 @@ mod tests {
             assert!(host.proposals().is_empty());
 
             host.set_policy(AgentPolicy::Direct);
+            if !whole {
+                assert_eq!((expected_rows.len(), all_rows.len()), (12, 24));
+                let mut forged = report["basis"].clone();
+                forged["selection_basis"] = json!(proposals::basis_of(&all_rows));
+                for basis in [report["basis"].clone(), forged] {
+                    let reply = handle_line(
+                        &host,
+                        &mut env,
+                        &call(
+                            3,
+                            "apply_rehome",
+                            json!({"basis": basis, "selected_global_rows": all_rows}),
+                        ),
+                    )
+                    .unwrap();
+                    assert_eq!(reply["result"]["isError"], true, "{reply}");
+                    assert!(
+                        texts(&reply).contains("does not match a recommendation"),
+                        "{reply}"
+                    );
+                    let session = host.read();
+                    assert_eq!(session.version(), version);
+                    assert_eq!(session.spike_clusters_global(), before);
+                    assert_eq!(session.history_commands().count(), 0);
+                }
+            }
             let reply = handle_line(&host, &mut env, &call(3, "apply_rehome", args)).unwrap();
             assert_eq!(reply["result"]["isError"], false, "{reply}");
             let applied = payload(&reply);

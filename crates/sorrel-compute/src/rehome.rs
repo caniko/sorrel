@@ -4,6 +4,7 @@
 //! Use identical preprocessing, noise scales and lag bounds for every unit in
 //! a shortlist. Temporal evidence is diagnostic; it cannot nominate a target.
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::{cmp::Ordering, ops::Range};
 
 use sorrel_io::ClusterId;
@@ -251,6 +252,8 @@ pub struct CandidateWaveformModel<'a> {
 impl<'a> CandidateWaveformModel<'a> {
     /// Inputs must be ascending by time; snippets must be a nonempty subset of
     /// the candidate spike train, with one full comparison waveform per entry.
+    /// Only the first snippet per sample frame contributes to the template
+    /// and calibration; all candidate spikes remain in the collision train.
     /// A valid model can lack LOO calibration (e.g. isolated references). Its
     /// distances can still block a competing candidate from winning.
     pub fn fit(
@@ -283,6 +286,12 @@ impl<'a> CandidateWaveformModel<'a> {
             {
                 return None;
             }
+            if references.last().is_some_and(|&(prev, _)| time == prev) {
+                if !snippet.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+                continue;
+            }
             let index = time / params.bin_width_samples;
             if bins.last().is_none_or(|bin| bin.index != index) {
                 bins.push(TemplateBin {
@@ -305,11 +314,12 @@ impl<'a> CandidateWaveformModel<'a> {
             }
             bin.count += 1;
         }
-        let mut residuals = Vec::with_capacity(snippets.len());
-        let mut amplitudes = Vec::with_capacity(snippets.len());
+        let mut residuals = Vec::with_capacity(references.len());
+        let mut amplitudes = Vec::with_capacity(references.len());
         let mut whitened = Vec::with_capacity(width);
         let mut loo = vec![0.0; width];
-        for (j, &(time, snippet)) in snippets.iter().enumerate() {
+        let unique_snippets = snippets.chunk_by(|a, b| a.0 == b.0).map(|group| group[0]);
+        for (j, (time, snippet)) in unique_snippets.enumerate() {
             let neighbor = nearest_reference(
                 time,
                 j.checked_sub(1).and_then(|i| references.get(i)),
@@ -608,6 +618,19 @@ pub fn score_donor_spikes(
     candidates: &[CandidateWaveformModel<'_>],
     params: RehomeScoreParams,
 ) -> Option<RehomeEvidence> {
+    score_donor_spikes_cancellable(donors, candidates, params, &AtomicBool::new(false))
+}
+
+/// Score donor rows, returning `None` if cancelled or the inputs are invalid.
+pub fn score_donor_spikes_cancellable(
+    donors: &[DonorRow<'_>],
+    candidates: &[CandidateWaveformModel<'_>],
+    params: RehomeScoreParams,
+    cancel: &AtomicBool,
+) -> Option<RehomeEvidence> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
     if params.min_clean_support == 0
         || params.min_calibration_spikes < 2
         || ![
@@ -664,6 +687,9 @@ pub fn score_donor_spikes(
     let mut ambiguous = false;
     let mut assessed_fit = false;
     for &i in &order {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
         let DonorRow {
             global_row,
             sample,
@@ -680,10 +706,13 @@ pub fn score_donor_spikes(
         };
         n_available_waveforms += 1;
         whiten(snippet, &inverse_sigma, &mut whitened);
-        let fits: Vec<_> = candidates
-            .iter()
-            .map(|c| c.score(sample, &whitened, params, candidates.len()))
-            .collect();
+        let mut fits = Vec::with_capacity(candidates.len());
+        for c in &candidates {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            fits.push(c.score(sample, &whitened, params, candidates.len()));
+        }
         let (assignment, best) = if tied[i] {
             (RowAssignment::UnresolvedTied, None)
         } else {
@@ -741,7 +770,7 @@ pub fn score_donor_spikes(
     } else {
         RehomeVerdict::NoConfidentMatch
     };
-    Some(RehomeEvidence {
+    (!cancel.load(AtomicOrdering::Relaxed)).then_some(RehomeEvidence {
         verdict,
         n_available_waveforms,
         rows,
@@ -1083,6 +1112,42 @@ mod tests {
         assert_eq!(calibration.residual.p99, 3.0);
         assert_eq!(calibration.amplitude_ratio.median, 1.0);
         assert!(calibration.amplitude_ratio.p95 > 1.8);
+    }
+
+    #[test]
+    fn calibration_counts_unique_sample_frames() {
+        for times in [[100, 100, 100], [100, 110, 120]] {
+            let snippets = times.map(|t| (t, A.as_slice()));
+            let model =
+                CandidateWaveformModel::fit(ClusterId(1), &times, &snippets, &SIGMA, TEMPLATE)
+                    .unwrap();
+            if times[0] == times[1] {
+                assert!(model.calibration().is_none());
+            } else {
+                assert_eq!(
+                    model.calibration().unwrap().n_spikes,
+                    SCORE.min_calibration_spikes
+                );
+            }
+        }
+
+        let times = [100, 100, 100];
+        let invalid = [f32::NAN; A.len()];
+        let snippets = [(100, A.as_slice()), (100, &invalid), (100, &A)];
+        assert!(
+            CandidateWaveformModel::fit(ClusterId(1), &times, &snippets, &SIGMA, TEMPLATE)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancelled_scoring_returns_no_partial_evidence() {
+        let rows = [row(1, 105, Some(&A)), row(2, 115, Some(&A))];
+        let candidates = [model(1, &A)];
+        assert!(
+            score_donor_spikes_cancellable(&rows, &candidates, SCORE, &AtomicBool::new(true))
+                .is_none()
+        );
     }
 
     #[test]

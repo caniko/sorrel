@@ -5,16 +5,17 @@ use egui::{RichText, Ui};
 use sorrel_compute::rehome::TemporalStatus;
 use sorrel_data::command::Method;
 use sorrel_data::rehome::{
-    analyze_rehome, capture_rehome_snapshot, RehomeCandidateReport, RehomeCommitPlan, RehomeConfig,
-    RehomeReport, RehomeVerdict, RehomeWarning, ShortlistedCandidate, WaveformStatus,
+    analyze_rehome_cancellable, capture_rehome_snapshot_cancellable, RehomeCandidateReport,
+    RehomeCommitPlan, RehomeConfig, RehomeReport, RehomeVerdict, RehomeWarning,
+    ShortlistedCandidate, WaveformStatus,
 };
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{Session, SessionHost};
 use sorrel_io::{ClusterId, DataProvider, HasGeometry};
 
 use crate::brush::{BrushSource, Brushes, SpikeBrush};
-use crate::jobs::Memo;
-use crate::rerun_ui::RerunUiState;
+use crate::jobs::Job;
+use crate::rerun_ui::{repaint_on_finish, RerunUiState};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,7 +30,8 @@ type RehomeResult = Result<RehomeReport, String>;
 
 #[derive(Default)]
 pub struct RehomeState {
-    memo: Memo<RehomeKey, RehomeResult>,
+    job: Option<Job<RehomeKey, Option<RehomeResult>>>,
+    report: Option<RehomeResult>,
     requested: Option<RehomeKey>,
     include_noise: bool,
     allow_notmerge_override: bool,
@@ -54,12 +56,20 @@ impl RehomeState {
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.memo.cancel();
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
+        self.rerun.cancel_preflight();
         self.rerun.cancel();
     }
 
+    pub(crate) fn shutdown(&mut self) {
+        self.cancel();
+        self.rerun.shutdown();
+    }
+
     pub(crate) fn pending(&self) -> bool {
-        self.memo.pending()
+        self.job.as_ref().is_some_and(Job::is_running)
     }
 
     pub(crate) fn refresh(&mut self) {
@@ -106,15 +116,60 @@ impl RehomeState {
         if self.requested == next {
             return false;
         }
-        // Drop the receiver before polling, even if a superseded worker already sent its result.
-        self.memo.invalidate();
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
+        self.report = None;
         self.requested = next;
         true
     }
 
+    fn poll_report(&mut self, key: RehomeKey) {
+        if let Some(job) = self.job.take_if(|job| !job.is_running()) {
+            if *job.key() == key && !job.is_cancelled() {
+                let result = job
+                    .try_take()
+                    .flatten()
+                    .unwrap_or_else(|| Err("No analysis result. Refresh to try again.".into()));
+                self.report = Some(result);
+            }
+        }
+    }
+
+    fn ensure_report<P>(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Arc<SessionHost<P>>,
+        key: RehomeKey,
+        config: RehomeConfig,
+    ) where
+        P: DataProvider + HasGeometry + ApplyPhyLabel,
+        P::Label: PartialEq,
+    {
+        self.poll_report(key);
+        if self.report.is_none() && self.job.is_none() {
+            let host = Arc::clone(host);
+            self.job = Some(Job::spawn_owned(
+                key,
+                repaint_on_finish(ctx),
+                move |cancel| rehome_job(&host, key, &config, cancel),
+            ));
+        }
+    }
+
     #[cfg(test)]
-    pub(crate) fn settle_test_job(&mut self) {
-        self.memo.settle_test_job();
+    pub(crate) fn test_capture(&self) -> Option<(ClusterId, bool)> {
+        self.job
+            .as_ref()
+            .map(|job| (job.key().donor, job.is_cancelled()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_test_job(&self) {
+        if let Some(job) = &self.job {
+            job.settle_test_job();
+        }
+        self.rerun.settle_test_preflight();
     }
 }
 
@@ -136,18 +191,18 @@ where
         {
             return None;
         }
-        capture_rehome_snapshot(&session, key.donor, config)
+        capture_rehome_snapshot_cancellable(&session, key.donor, config, cancel)
     };
-    if cancel.load(Ordering::Relaxed) {
-        return None;
+    match snapshot {
+        Ok(Some(snapshot)) => {
+            let mut report = analyze_rehome_cancellable(&snapshot, cancel)?;
+            // The pane needs the proposed rows, not every row's candidate fits.
+            report.rows = Vec::new();
+            Some(Ok(report))
+        }
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
     }
-    // The kernel has no internal cancellation hook. Job also checks the flag before publishing.
-    Some(snapshot.map(|snapshot| {
-        let mut report = analyze_rehome(&snapshot);
-        // The pane needs the proposed rows, not every row's candidate fits.
-        report.rows = Vec::new();
-        report
-    }))
 }
 
 pub enum RehomeAction {
@@ -238,6 +293,7 @@ where
         if state.set_requested(None) {
             clear_review_brush(brushes);
         }
+        state.job.take_if(|job| !job.is_running());
         ui.weak("Select a non-empty donor cluster.");
         return None;
     };
@@ -280,24 +336,12 @@ where
     state.rerun.sync_rehome_config(&config);
     let rerun_action = ui
         .collapsing("Second opinion (Local sorter)", |ui| {
-            state.rerun.show(ui, session, donor)
+            state.rerun.show(ui, host, donor, key.metrics_version)
         })
         .body_returned
         .flatten();
-    let ctx = ui.ctx().clone();
-    let viewport = ctx.viewport_id();
-    let host = Arc::clone(host);
-    let report = state.memo.ensure_owned_optional(
-        key,
-        move || {
-            ctx.request_repaint_of(viewport);
-            if viewport != egui::ViewportId::ROOT {
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
-        },
-        move |cancel| rehome_job(&host, key, &config, cancel),
-    );
-    let rehome_action = match report {
+    state.ensure_report(ui.ctx(), host, key, config);
+    let rehome_action = match state.report.as_ref() {
         Some(report) => {
             if state.stale_basis.take().is_some() {
                 ui.ctx().request_repaint();
@@ -311,14 +355,10 @@ where
             }
         }
         None => {
-            if state.memo.pending() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.weak("Analyzing donor in the background…");
-                });
-            } else {
-                ui.weak("No analysis result. Refresh to try again.");
-            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Analyzing donor in the background…");
+            });
             None
         }
     };
@@ -531,7 +571,6 @@ fn candidate_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn rehome_discards_already_delivered_results_when_inputs_change() {
@@ -540,15 +579,12 @@ mod tests {
             let mut state = RehomeState::default();
             let old = state.key(donor, 17);
             assert!(state.set_requested(Some(old)));
-            let (done, delivered) = std::sync::mpsc::channel();
-            state.memo.ensure_owned(
+            state.job = Some(Job::spawn_owned(
                 old,
-                move || {
-                    let _ = done.send(());
-                },
-                |_| Err("old result".into()),
-            );
-            delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+                || {},
+                |_| Some(Err("old result".into())),
+            ));
+            state.settle_test_job();
 
             let next = match change {
                 0 => state.key(ClusterId(5), 17),
@@ -568,16 +604,8 @@ mod tests {
             };
             assert_ne!(old, next);
             assert!(state.set_requested(Some(next)));
-            let result = state
-                .memo
-                .ensure_owned(next, || {}, |_| Err("new result".into()));
-            assert!(result.is_none());
-            state.memo.settle_test_job();
-            assert_eq!(state.memo.last_key(), Some(&next));
-            assert_eq!(
-                state.memo.last().unwrap().as_ref().unwrap_err(),
-                "new result"
-            );
+            state.poll_report(next);
+            assert!(state.report.is_none());
         }
     }
 }

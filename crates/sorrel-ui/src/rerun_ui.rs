@@ -8,14 +8,14 @@ use sorrel_data::command::Method;
 use sorrel_data::rehome::{RehomeCommitPlan, RehomeConfig};
 use sorrel_data::rerun::{
     evaluate_rerun_output, plan_bounded_rerun, AnchorStatus, RerunEvidenceReport,
-    RerunOutputPayload, RerunPlan, RerunPlanConfig, RerunPreflightError, RerunProvenance,
+    RerunOutputPayload, RerunPlan, RerunPlanConfig, RerunPreflightError,
 };
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::sorters::{
     ComputeDevice, GpuRuntimeInfo, PreprocessingOwner, SorterAvailability, SorterId,
     SorterProbeReport,
 };
-use sorrel_data::Session;
+use sorrel_data::{Session, SessionHost};
 use sorrel_io::{ClusterId, DataProvider, HasGeometry};
 
 use crate::jobs::Job;
@@ -48,12 +48,6 @@ impl SorterSettings {
         }
     }
 
-    fn matches(self, p: &RerunProvenance) -> bool {
-        self.sorter == p.sorter
-            && self.device == p.requested_device
-            && self.preprocessing == p.preprocessing_owner
-    }
-
     fn select_sorter(&mut self, sorter: SorterId) {
         self.sorter = sorter;
         if sorter.spec().validate_device(self.device).is_err() {
@@ -61,6 +55,19 @@ impl SorterSettings {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreflightKey {
+    donor: ClusterId,
+    metrics_version: u64,
+    settings: SorterSettings,
+    window_core: Option<(u64, u64)>,
+    include_noise: bool,
+    allow_notmerge_override: bool,
+    refresh_generation: u64,
+}
+
+type PreflightResult = Option<Result<Arc<RerunPlan>, RerunPreflightError>>;
 
 #[derive(PartialEq, Eq)]
 struct RerunKey {
@@ -90,31 +97,24 @@ struct Run {
     cancelled: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct RerunUiState {
     executor: Option<RerunExecutor>,
     probe: SorterProbe,
     basis: Option<(Option<ClusterId>, u64)>,
     config: RerunPlanConfig,
-    needs_preflight: bool,
-    preflight: Option<Result<Arc<RerunPlan>, RerunPreflightError>>,
+    refresh_generation: u64,
+    preflight_key: Option<PreflightKey>,
+    preflight_job: Option<Job<PreflightKey, PreflightResult>>,
+    preflight: Option<PreflightResult>,
     run: Option<Run>,
     evidence: Option<RunResult>,
     handoff_error: Option<String>,
 }
 
-impl Default for RerunUiState {
-    fn default() -> Self {
-        Self {
-            executor: None,
-            probe: SorterProbe::default(),
-            basis: None,
-            needs_preflight: true,
-            config: RerunPlanConfig::default(),
-            preflight: None,
-            run: None,
-            evidence: None,
-            handoff_error: None,
-        }
+impl Drop for RerunUiState {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -125,6 +125,9 @@ impl RerunUiState {
     }
 
     pub(crate) fn set_probe_executor(&mut self, executor: SorterProbeExecutor) {
+        if let Some(mut job) = self.probe.job.take() {
+            job.cancel_and_join();
+        }
         self.probe = SorterProbe {
             executor: Some(executor),
             ..Default::default()
@@ -142,6 +145,23 @@ impl RerunUiState {
         }
     }
 
+    pub(crate) fn cancel_preflight(&self) {
+        if let Some(job) = &self.preflight_job {
+            job.cancel();
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.cancel_preflight();
+        self.cancel();
+        if let Some(mut job) = self.probe.job.take() {
+            job.cancel_and_join();
+        }
+        if let Some(mut run) = self.run.take() {
+            run.job.cancel_and_join();
+        }
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.run.as_ref().is_some_and(|run| run.job.is_running())
     }
@@ -154,6 +174,8 @@ impl RerunUiState {
 
     fn invalidate(&mut self) {
         self.discard_evidence();
+        self.cancel_preflight();
+        self.preflight_key = None;
         self.preflight = None;
     }
 
@@ -164,7 +186,6 @@ impl RerunUiState {
                 self.config.window_core = None;
             }
             self.invalidate();
-            self.needs_preflight = true;
             self.basis = Some(basis);
         }
     }
@@ -176,28 +197,58 @@ impl RerunUiState {
         {
             self.config.rehome_config = config.clone();
             self.invalidate();
-            self.needs_preflight = true;
         }
     }
 
     fn plan(&self) -> Option<&Arc<RerunPlan>> {
-        let plan = self.preflight.as_ref()?.as_ref().ok()?;
-        SorterSettings::from_config(&self.config)
-            .matches(&plan.provenance)
-            .then_some(plan)
+        self.preflight.as_ref()?.as_ref()?.as_ref().ok()
     }
 
-    fn preflight<P>(&mut self, session: &Session<P>, donor: ClusterId)
-    where
+    fn preflight<P>(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Arc<SessionHost<P>>,
+        donor: ClusterId,
+        metrics_version: u64,
+    ) where
         P: DataProvider + HasGeometry + ApplyPhyLabel,
         P::Label: PartialEq,
     {
-        let next = plan_bounded_rerun(session, donor, &self.config).map(Arc::new);
-        if !matches!((self.plan(), &next), (Some(old), Ok(new)) if old.plan_id() == new.plan_id()) {
-            self.discard_evidence();
+        let key = PreflightKey {
+            donor,
+            metrics_version,
+            settings: SorterSettings::from_config(&self.config),
+            window_core: self.config.window_core,
+            include_noise: self.config.rehome_config.include_noise,
+            allow_notmerge_override: self.config.rehome_config.allow_notmerge_override,
+            refresh_generation: self.refresh_generation,
+        };
+        if self.preflight_key != Some(key) {
+            self.invalidate();
+            self.preflight_key = Some(key);
         }
-        self.preflight = Some(next);
-        self.needs_preflight = false;
+        if let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) {
+            if *job.key() == key && !job.is_cancelled() {
+                self.preflight = Some(job.try_take().flatten());
+            }
+        }
+        if self.preflight.is_none() && self.preflight_job.is_none() {
+            let host = Arc::clone(host);
+            let config = self.config.clone();
+            self.preflight_job = Some(Job::spawn_owned(
+                key,
+                repaint_on_finish(ctx),
+                move |cancel| {
+                    let session = host.read();
+                    if cancel.load(Ordering::Relaxed)
+                        || session.metrics_version() != key.metrics_version
+                    {
+                        return None;
+                    }
+                    Some(plan_bounded_rerun(&session, key.donor, &config).map(Arc::new))
+                },
+            ));
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -280,8 +331,9 @@ impl RerunUiState {
     pub(crate) fn show<P>(
         &mut self,
         ui: &mut Ui,
-        session: &Session<P>,
+        host: &Arc<SessionHost<P>>,
         donor: ClusterId,
+        metrics_version: u64,
     ) -> Option<RehomeAction>
     where
         P: DataProvider + HasGeometry + ApplyPhyLabel,
@@ -300,18 +352,24 @@ impl RerunUiState {
             self.config.sorter = settings.sorter;
             self.config.device = settings.device;
             self.config.preprocessing_owner = settings.preprocessing;
-            self.invalidate();
-            self.needs_preflight = true;
         }
         self.probe.show(ui, &theme, settings.sorter);
-        if refresh || self.needs_preflight {
-            self.preflight(session, donor);
+        if refresh {
+            self.refresh_generation = self.refresh_generation.wrapping_add(1);
         }
+        self.preflight(ui.ctx(), host, donor, metrics_version);
         self.poll();
-        let window = match self.preflight.as_ref() {
+        let window = match self.preflight.as_ref().and_then(Option::as_ref) {
             Some(Ok(plan)) => show_preflight(ui, plan),
             Some(Err(error)) => {
                 ui.colored_label(theme.danger, format!("Preflight: {error}"));
+                None
+            }
+            None if self.preflight_job.is_some() => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Checking preflight…");
+                });
                 None
             }
             None => {
@@ -321,7 +379,7 @@ impl RerunUiState {
         };
         if let Some(window) = window {
             self.config.window_core = Some(window);
-            self.preflight(session, donor);
+            self.preflight(ui.ctx(), host, donor, metrics_version);
             ui.ctx().request_repaint();
             // Do not show actions under the previous preflight summary.
             return None;
@@ -386,14 +444,20 @@ impl RerunUiState {
     }
 
     #[cfg(test)]
+    pub(crate) fn settle_test_preflight(&self) {
+        if let Some(job) = &self.preflight_job {
+            job.settle_test_job();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn settle_test_job(&self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self.pending() || self.probe_pending() {
-            assert!(
-                Instant::now() < deadline,
-                "local sorter or probe worker did not finish"
-            );
-            std::thread::yield_now();
+        self.settle_test_preflight();
+        if let Some(run) = &self.run {
+            run.job.settle_test_job();
+        }
+        if let Some(job) = &self.probe.job {
+            job.settle_test_job();
         }
     }
 }
@@ -486,7 +550,7 @@ impl SorterProbe {
     }
 }
 
-fn repaint_on_finish(ctx: &egui::Context) -> impl Fn() + Send + 'static {
+pub(crate) fn repaint_on_finish(ctx: &egui::Context) -> impl Fn() + Send + 'static {
     let ctx = ctx.clone();
     let viewport = ctx.viewport_id();
     move || {
@@ -774,18 +838,27 @@ fn show_evidence(ui: &mut Ui, plan: &RerunPlan, evidence: &Evidence) -> Option<R
                             global_rows: rows.clone(),
                         });
                     }
-                    let label = format!("Apply core move ({k} spikes → #{id})");
-                    if ui.button(&label).clicked() {
-                        action = Some(RehomeAction::ConfirmCoreMove {
-                            title: format!("{label}?"),
-                            body: format!(
-                                "Move {k} matched core-window spikes from #{} to #{id}. No other spikes will move. One Undo reverts the edit.",
-                                plan.donor
-                            ),
-                            plan_id: plan.plan_id().into(),
-                            candidate: id,
-                            rerun_unit: unit.rerun_unit,
-                        });
+                    if evidence.report.exceeds_chance(unit) {
+                        let label = format!("Apply core move ({k} spikes → #{id})");
+                        if ui.button(&label).clicked() {
+                            action = Some(RehomeAction::ConfirmCoreMove {
+                                title: format!("{label}?"),
+                                body: format!(
+                                    "Move {k} matched core-window spikes from #{} to #{id}. Both donor and destination matches exceed the 95th-percentile chance baseline. No other spikes will move. One Undo reverts the edit.",
+                                    plan.donor
+                                ),
+                                plan_id: plan.plan_id().into(),
+                                candidate: id,
+                                rerun_unit: unit.rerun_unit,
+                            });
+                        }
+                    } else {
+                        let reason = if matrix.chance_shift_trials == 0 {
+                            "No chance baseline"
+                        } else {
+                            "At chance (≤ p95)"
+                        };
+                        chip(ui, Theme::from_ui(ui).warn, reason);
                     }
                 });
             });

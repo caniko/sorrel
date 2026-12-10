@@ -286,18 +286,48 @@ impl SorterSpec {
         let overrides = user_overrides
             .as_object()
             .ok_or("sorter parameters must be a JSON object")?;
+        let check = |key, expected: &Value| check_owned_param(overrides.get(key), key, expected);
         let preprocess = owner == PreprocessingOwner::Sorter && !already_highpassed;
+        if self.id == SorterId::VanillaSort && !preprocess {
+            return Err("VanillaSort cannot disable its internal filter; use raw, unfiltered traces with --preprocessing sorter".into());
+        }
         let short = duration_sec < 60.0;
         let mut params = Map::new();
         match self.id {
             SorterId::Lupin => {
+                check("apply_preprocessing", &json!(preprocess))?;
                 params.insert("apply_preprocessing".into(), json!(preprocess));
                 if short {
                     params.insert("apply_motion_correction".into(), json!(false));
                 }
+                let matching_overrides = object_override(overrides, "template_matching_kwargs")?;
                 if let Some(torch) = device.torch_device_str() {
+                    let torch = json!(torch);
+                    check_owned_param(
+                        matching_overrides.and_then(|m| m.get("torch_device")),
+                        "torch_device",
+                        &torch,
+                    )?;
                     let mut matching = json!({"torch_device": torch});
                     if device != ComputeDevice::Cpu {
+                        if overrides
+                            .get("template_matching_engine")
+                            .is_some_and(|engine| engine != "wobble")
+                        {
+                            return Err(
+                                "Lupin GPU execution requires the Wobble matching engine".into()
+                            );
+                        }
+                        check_owned_param(
+                            matching_overrides.and_then(|m| m.get("engine")),
+                            "engine",
+                            &json!("torch"),
+                        )?;
+                        check_owned_param(
+                            object_override(overrides, "job_kwargs")?.and_then(|j| j.get("n_jobs")),
+                            "n_jobs",
+                            &json!(1),
+                        )?;
                         matching["engine"] = json!("torch");
                         params.insert("job_kwargs".into(), json!({"n_jobs": 1}));
                     }
@@ -305,24 +335,33 @@ impl SorterSpec {
                 }
             }
             SorterId::Kilosort4 => {
-                let torch = device.torch_device_str().unwrap_or_else(|| "auto".into());
-                params.insert("torch_device".into(), json!(torch));
+                let torch = json!(device.torch_device_str().unwrap_or_else(|| "auto".into()));
+                if device != ComputeDevice::Auto {
+                    check("torch_device", &torch)?;
+                }
+                params.insert("torch_device".into(), torch);
                 if short || n_channels < 16 {
                     params.insert("do_correction".into(), json!(false));
                 }
+                check("skip_kilosort_preprocessing", &json!(!preprocess))?;
                 if !preprocess {
                     params.insert("skip_kilosort_preprocessing".into(), json!(true));
+                    check("do_CAR", &json!(false))?;
                     params.insert("do_CAR".into(), json!(false));
                 }
             }
             SorterId::Dartsort => {
                 if let Some(torch) = device.torch_device_str() {
-                    params.insert("device".into(), json!(torch));
+                    let torch = json!(torch);
+                    check("device", &torch)?;
+                    params.insert("device".into(), torch);
                 }
                 // High-pass and referencing do not standardize the recording.
                 // Keep DARTsort's standardization, but skip its filter and CMR.
+                check("already_preprocessed", &json!("no"))?;
                 params.insert("already_preprocessed".into(), json!("no"));
                 if !preprocess {
+                    check("preprocessing", &json!("standardize"))?;
                     params.insert("preprocessing".into(), json!("standardize"));
                 }
             }
@@ -336,15 +375,21 @@ impl SorterSpec {
                     }
                     .into()
                 });
-                params.insert("device".into(), json!(torch));
+                let torch = json!(torch);
+                if device != ComputeDevice::Auto {
+                    check("device", &torch)?;
+                }
+                params.insert("device".into(), torch);
             }
             SorterId::SpykingCircus2 | SorterId::Tridesclous2 | SorterId::Simple => {
+                check("apply_preprocessing", &json!(preprocess))?;
                 params.insert("apply_preprocessing".into(), json!(preprocess));
                 if self.id == SorterId::SpykingCircus2 {
                     params.insert("apply_whitening".into(), json!(true));
                 }
             }
             SorterId::MountainSort5 => {
+                check("filter", &json!(preprocess))?;
                 params.insert("filter".into(), json!(preprocess));
                 params.insert("whiten".into(), json!(true));
             }
@@ -352,6 +397,29 @@ impl SorterSpec {
         merge_params(&mut params, overrides);
         Ok(Value::Object(params))
     }
+}
+
+fn object_override<'a>(
+    overrides: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    overrides
+        .get(key)
+        .map(|value| {
+            value
+                .as_object()
+                .ok_or_else(|| format!("{key} must be an object"))
+        })
+        .transpose()
+}
+
+fn check_owned_param(value: Option<&Value>, key: &str, expected: &Value) -> Result<(), String> {
+    if value.is_some_and(|value| value != expected) {
+        return Err(format!(
+            "sorter parameter {key} conflicts with the requested device or preprocessing owner"
+        ));
+    }
+    Ok(())
 }
 
 fn merge_params(params: &mut Map<String, Value>, overrides: &Map<String, Value>) {
@@ -633,5 +701,73 @@ mod tests {
             params(SorterId::VanillaSort, Auto, Sorter, false, 16, 60.0),
             json!({"device": "auto"})
         );
+    }
+
+    #[test]
+    fn vanilla_rejects_bypassing_its_internal_filter() {
+        for (owner, highpassed) in [
+            (PreprocessingOwner::Sorrel, false),
+            (PreprocessingOwner::Sorter, true),
+        ] {
+            let error = SorterId::VanillaSort
+                .spec()
+                .build_effective_params(ComputeDevice::Cpu, owner, highpassed, 4, 30.0, &json!({}))
+                .unwrap_err();
+            assert!(error.contains("VanillaSort cannot disable its internal filter"));
+        }
+    }
+
+    #[test]
+    fn overrides_cannot_contradict_owned_settings() {
+        for (sorter, overrides, key) in [
+            (
+                SorterId::Kilosort4,
+                json!({"torch_device": "cpu"}),
+                "torch_device",
+            ),
+            (
+                SorterId::Kilosort4,
+                json!({"skip_kilosort_preprocessing": true}),
+                "skip_kilosort_preprocessing",
+            ),
+            (
+                SorterId::Lupin,
+                json!({"apply_preprocessing": false}),
+                "apply_preprocessing",
+            ),
+            (
+                SorterId::Lupin,
+                json!({"template_matching_kwargs": {"torch_device": "cpu"}}),
+                "torch_device",
+            ),
+            (
+                SorterId::Lupin,
+                json!({"template_matching_kwargs": {"engine": "numpy"}}),
+                "engine",
+            ),
+            (
+                SorterId::Lupin,
+                json!({"template_matching_kwargs": null}),
+                "template_matching_kwargs",
+            ),
+            (
+                SorterId::Lupin,
+                json!({"job_kwargs": {"n_jobs": 2}}),
+                "n_jobs",
+            ),
+        ] {
+            let error = sorter
+                .spec()
+                .build_effective_params(
+                    ComputeDevice::Cuda(Some(0)),
+                    PreprocessingOwner::Sorter,
+                    false,
+                    4,
+                    30.0,
+                    &overrides,
+                )
+                .unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
     }
 }

@@ -11,15 +11,25 @@ use sorrel_data::sorters::{
 };
 use sorrel_io::{RawFile, SampleIndex, TraceDtype, TraceSamples, TraceSlice};
 use std::cell::Cell;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DONOR: ClusterId = ClusterId(0);
 const DEST: ClusterId = ClusterId(1);
 const CHANNELS: usize = 9;
 const FRAMES: usize = 12_000;
+
+type Gate = Mutex<Option<(Sender<()>, Receiver<()>)>>;
+
+fn pause_once(gate: &Gate) {
+    let gate = gate.lock().unwrap().take();
+    if let Some((started, release)) = gate {
+        started.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
 
 struct Fixture {
     times: [Vec<SampleIndex>; 2],
@@ -28,6 +38,8 @@ struct Fixture {
     sample_rate: f32,
     has_positions: bool,
     has_shanks: bool,
+    trace_gate: Gate,
+    raw_file_gate: Gate,
 }
 
 impl DataProvider for Fixture {
@@ -58,6 +70,7 @@ impl DataProvider for Fixture {
     }
 
     fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+        pause_once(&self.trace_gate);
         let lo = (start.0 as usize).min(FRAMES);
         let hi = (lo + len as usize).min(FRAMES);
         TraceSlice {
@@ -68,6 +81,7 @@ impl DataProvider for Fixture {
     }
 
     fn raw_file(&self) -> Option<RawFile> {
+        pause_once(&self.raw_file_gate);
         Some(RawFile {
             path: self
                 .raw
@@ -172,6 +186,8 @@ fn build_fixture(partial: bool, local_raw: bool) -> SorrelApp<Fixture> {
         sample_rate: 10_000.0,
         has_positions: true,
         has_shanks: true,
+        trace_gate: Gate::default(),
+        raw_file_gate: Gate::default(),
     });
     let mut app = SorrelApp::new(session, |_| "unit");
     app.selection.replace(DONOR);
@@ -297,10 +313,54 @@ fn rehome_confirm_rejects_stale_basis_without_changing_selection() {
     assert!(h.query_by_label("Partial match").is_some());
 }
 
+#[test]
+fn rehome_rapid_donor_changes_wait_for_cancelled_capture() {
+    let mut app = fixture(true);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *app.host.read().provider.trace_gate.lock().unwrap() = Some((started_tx, release_rx));
+    let donor = Cell::new(DONOR);
+    let settle = Cell::new(false);
+    let capture = Cell::new(None);
+    let mut h = Harness::new_ui(|ui| {
+        {
+            let session = app.host.read();
+            rehome_view(
+                ui,
+                &session,
+                Some(donor.get()),
+                &mut app.rehome,
+                &app.host,
+                &mut app.brushes,
+            );
+        }
+        capture.set(app.rehome.test_capture());
+        if settle.get() {
+            app.rehome.settle_test_job();
+        }
+    });
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(capture.get(), Some((DONOR, false)));
+
+    for next in [DEST, DONOR, DEST] {
+        donor.set(next);
+        h.step();
+        assert_eq!(capture.get(), Some((DONOR, true)));
+        h.get_by_label("Analyzing donor in the background…");
+    }
+    release_tx.send(()).unwrap();
+    settle.set(true);
+    h.run_ok();
+    h.get_by_label("#0 (24 spikes)");
+    assert!(h.query_by_label("#1 (32 spikes)").is_none());
+}
+
 const RERUN_SECTION: &str = "Second opinion (Local sorter)";
 const RUN_SORTER: &str = "Run local sorter (advisory)";
 const MATRIX_TITLE: &str = "Rerun Unit × Curated Unit";
 const CORE_MOVE: &str = "Apply core move (2 spikes → #1)";
+const CHANCE_WINDOW: (u64, u64) = (300, 1300); // One legal circular offset: 500 frames.
 
 fn rerun_fixture(window: (u64, u64)) -> SorrelApp<Fixture> {
     let mut app = build_fixture(true, true);
@@ -451,7 +511,7 @@ fn rerun_sorter_specific_preflight_refuses_unverified_positions_and_vanilla_limi
 
 #[test]
 fn rerun_setting_changes_replan_and_discard_evidence() {
-    let app = rerun_fixture((1000, 1300));
+    let app = rerun_fixture(CHANCE_WINDOW);
     let host = Arc::clone(&app.host);
     let mut app = app.with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
     {
@@ -686,6 +746,112 @@ fn rerun_probe_cancel_signals_executor_and_discards_late_report() {
 }
 
 #[test]
+fn rerun_shutdown_waits_for_sorter_and_probe_cleanup() {
+    fn wait_for_cleanup(
+        cancel: &AtomicBool,
+        started: &Sender<()>,
+        release: &Mutex<Receiver<()>>,
+        cleaned: &AtomicBool,
+    ) {
+        started.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancel.load(Ordering::Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not signal cancellation"
+            );
+            std::thread::yield_now();
+        }
+        release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        cleaned.store(true, Ordering::Release);
+    }
+
+    let (started_tx, started_rx) = channel();
+    let (sorter_release_tx, sorter_release_rx) = channel();
+    let (probe_release_tx, probe_release_rx) = channel();
+    let sorter_release_rx = Mutex::new(sorter_release_rx);
+    let probe_release_rx = Mutex::new(probe_release_rx);
+    let sorter_cleaned = Arc::new(AtomicBool::new(false));
+    let probe_cleaned = Arc::new(AtomicBool::new(false));
+    let mut app = rerun_fixture(CHANCE_WINDOW)
+        .with_rerun_executor(Arc::new({
+            let cleaned = Arc::clone(&sorter_cleaned);
+            let started = started_tx.clone();
+            move |_, cancel| {
+                wait_for_cleanup(cancel, &started, &sorter_release_rx, &cleaned);
+                Err("cancelled".into())
+            }
+        }))
+        .with_sorter_probe_executor(Arc::new({
+            let cleaned = Arc::clone(&probe_cleaned);
+            move |cancel| {
+                wait_for_cleanup(cancel, &started_tx, &probe_release_rx, &cleaned);
+                Err("cancelled".into())
+            }
+        }));
+    {
+        let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
+        open_rerun(&mut h);
+        h.get_by_label("Probe sorters").click();
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        h.get_by_label(RUN_SORTER).click();
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let (returned_tx, returned_rx) = channel();
+    let release = std::thread::spawn(move || {
+        let early = returned_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+        sorter_release_tx.send(()).unwrap();
+        probe_release_tx.send(()).unwrap();
+        assert!(!early, "shutdown returned before cleanup was released");
+    });
+    app.rehome.shutdown();
+    let _ = returned_tx.send(());
+    release.join().unwrap();
+    assert!(sorter_cleaned.load(Ordering::Acquire));
+    assert!(probe_cleaned.load(Ordering::Acquire));
+}
+
+#[test]
+fn rerun_preflight_discards_superseded_window() {
+    let mut app = rerun_fixture((1000, 1300));
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let metrics_version = app.host.read().metrics_version();
+    *app.host.read().provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+    let window = Cell::new((1000, 1300));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        app.rehome.rerun.test_config().window_core = Some(window.get());
+        app.rehome.rerun.show(ui, &app.host, DONOR, metrics_version);
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+    });
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.get_by_label("Checking preflight…");
+
+    let old_core = "Core: [0.100, 0.130) s · [1000, 1300) frames";
+    let new_core = "Core: [0.102, 0.106) s · [1020, 1060) frames";
+    window.set((1020, 1060));
+    h.step();
+    h.get_by_label("Checking preflight…");
+    assert!(h.query_by_label(new_core).is_none());
+    release_tx.send(()).unwrap();
+    settle.set(true);
+    h.run_ok();
+    h.get_by_label(new_core);
+    assert!(h.query_by_label(old_core).is_none());
+}
+
+#[test]
 fn rerun_preflight_explains_missing_local_raw_file_or_verified_shanks() {
     let missing_shanks = rerun_fixture((1000, 1300));
     missing_shanks
@@ -737,7 +903,7 @@ fn rerun_preflight_shows_trim_and_uses_the_suggested_anchor_window() {
 
 #[test]
 fn rerun_executes_off_lock_and_membership_change_invalidates_evidence_and_confirmation() {
-    let app = rerun_fixture((1000, 1300));
+    let app = rerun_fixture(CHANCE_WINDOW);
     let host = Arc::clone(&app.host);
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
@@ -813,7 +979,7 @@ fn rerun_executes_off_lock_and_membership_change_invalidates_evidence_and_confir
 #[test]
 fn rerun_replanned_window_discards_evidence_without_a_membership_change() {
     let mut app =
-        rerun_fixture((1000, 1300)).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+        rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
     {
         let mut h = Harness::new_ui(|ui| {
             app.rehome.rerun.settle_test_job();
@@ -829,7 +995,6 @@ fn rerun_replanned_window_discards_evidence_without_a_membership_change() {
     app.rehome.rerun.test_config().window_core = Some((1020, 1060));
     let mut h = Harness::new_ui(|ui| draw_view(&mut app, ui));
     open_rerun(&mut h);
-    h.get_by_label(MATRIX_TITLE);
     h.get_by_label("Refresh Preflight").click();
     h.run_ok();
     h.get_by_label("Core: [0.102, 0.106) s · [1020, 1060) frames");
@@ -882,9 +1047,43 @@ fn rerun_cancel_signals_the_executor_and_discards_late_output() {
 }
 
 #[test]
+fn rerun_core_move_requires_an_above_chance_pair() {
+    for (window, at_chance, warning) in [
+        ((1000, 1300), false, Some("No chance baseline")),
+        (CHANCE_WINDOW, true, Some("At chance (≤ p95)")),
+        (CHANCE_WINDOW, false, None),
+    ] {
+        let mut app = rerun_fixture(window).with_rerun_executor(Arc::new(move |plan, _| {
+            let mut payload = output(plan);
+            if at_chance {
+                // This detection shifts onto the destination's 1081 anchor under the null.
+                payload.units[0]
+                    .crop_frames
+                    .insert(0, 581 - plan.provenance.pad_start);
+            }
+            Ok(payload)
+        }));
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label("Inspect core rows");
+        if let Some(warning) = warning {
+            h.get_by_label(warning);
+            assert!(h.query_by_label(CORE_MOVE).is_none());
+        } else {
+            h.get_by_label(CORE_MOVE);
+        }
+    }
+}
+
+#[test]
 fn rerun_inspects_and_commits_only_matched_core_rows_and_follows_destination() {
     let mut app =
-        rerun_fixture((1000, 1300)).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+        rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
     let config = app.rehome.rerun.test_config();
     config.device = ComputeDevice::Rocm(None);
     config.preprocessing_owner = PreprocessingOwner::Sorrel;

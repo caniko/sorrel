@@ -44,11 +44,30 @@ fn parses_preflight_ordered_columns_and_explicit_apply() {
     assert_eq!(config.pad_sec, 5.0);
     assert_eq!(config.sorter, SorterId::Lupin);
 
-    let (_, apply) = args(&["--apply-candidate", "1", "--rerun-unit", "8", "--save"]);
+    let (_, apply) = args(&[
+        "--apply-candidate",
+        "1",
+        "--rerun-unit",
+        "8",
+        "--from-output",
+        "review.json",
+        "--save",
+    ]);
     assert!(!apply.read_only());
     assert_eq!(apply.apply_candidate, Some(ClusterId(1)));
     assert_eq!(apply.rerun_unit, Some(8));
     assert!(apply.save);
+}
+
+#[test]
+fn cli_and_gui_default_to_the_same_timeout() {
+    let (_, cli) = args(&[]);
+    assert_eq!(DEFAULT_RERUN_TIMEOUT_SECS, 600);
+    assert_eq!(
+        RerunExecConfig::default().timeout_secs,
+        DEFAULT_RERUN_TIMEOUT_SECS
+    );
+    assert_eq!(cli.exec_config().timeout_secs, DEFAULT_RERUN_TIMEOUT_SECS);
 }
 
 #[test]
@@ -115,6 +134,7 @@ fn rejects_incomplete_apply_and_core_options_and_conflicting_modes() {
         &["--rerun-unit", "1"],
         &["--apply-candidate", "1"],
         &["--apply-candidate", "1", "--save"],
+        &["--apply-digest", "abc"],
         &["--core-start", "1"],
         &["--core-end", "1"],
     ] {
@@ -145,6 +165,20 @@ fn rejects_incomplete_apply_and_core_options_and_conflicting_modes() {
             ErrorKind::ArgumentConflict
         );
     }
+    for mode in ["--probe-only", "--list-sorters", "--preflight-only"] {
+        for flag in ["--from-output", "--write-output"] {
+            assert_eq!(
+                parse(&[mode, flag, "review.json"]).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+    assert_eq!(
+        parse(&["--from-output", "review.json", "--write-output", "out.json"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ArgumentConflict
+    );
     assert!(parse(&["--channels", "4,foo"]).is_err());
     assert!(parse(&["--timeout-sec", "0"]).is_err());
 }
@@ -256,14 +290,23 @@ mod subprocess {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_spike_offset(0, FRAMES)
+        }
+
+        fn with_spike_offset(offset: u64, frames: usize) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let recording = dir.path().join("recording.dat");
             let spikes = [
                 [1000, 1999, 2000, 3000, 3500, 4000, 6000, 8000].as_slice(),
                 [2200, 3200, 3502, 4200].as_slice(),
             ]
-            .map(|times| times.iter().copied().map(SampleIndex).collect::<Vec<_>>());
-            let mut trace = vec![0.0_f32; FRAMES * CHANNELS];
+            .map(|times| {
+                times
+                    .iter()
+                    .map(|time| SampleIndex(time + offset))
+                    .collect::<Vec<_>>()
+            });
+            let mut trace = vec![0.0_f32; frames * CHANNELS];
             for time in spikes.iter().flatten() {
                 trace[time.0 as usize * CHANNELS] = -10.0;
             }
@@ -296,7 +339,7 @@ mod subprocess {
     }
 
     impl DataProvider for Fixture {
-        type Label = u8;
+        type Label = PhyLabel;
 
         fn sample_rate(&self) -> f32 {
             1000.0
@@ -305,7 +348,7 @@ mod subprocess {
             CHANNELS as u32
         }
         fn n_samples(&self) -> SampleIndex {
-            SampleIndex(FRAMES as u64)
+            SampleIndex((self.trace.len() / CHANNELS) as u64)
         }
         fn n_clusters(&self) -> u32 {
             self.spikes.len() as u32
@@ -322,7 +365,7 @@ mod subprocess {
             }
         }
         fn initial_labels(&self) -> Vec<Self::Label> {
-            vec![0; self.spikes.len()]
+            vec![PhyLabel::Unsorted; self.spikes.len()]
         }
         fn has_trace(&self) -> bool {
             true
@@ -353,12 +396,20 @@ mod subprocess {
     }
 
     impl ApplyPhyLabel for Fixture {
-        fn label_from_op(op: PhyLabelOp) -> u8 {
-            op as u8
+        fn label_from_op(op: PhyLabelOp) -> PhyLabel {
+            sorrel_io::KilosortProvider::label_from_op(op)
         }
     }
 
     fn plan(host: &SessionHost<Fixture>, device: ComputeDevice) -> RerunPlan {
+        plan_for_sorter(host, SorterId::Lupin, device)
+    }
+
+    fn plan_for_sorter(
+        host: &SessionHost<Fixture>,
+        sorter: SorterId,
+        device: ComputeDevice,
+    ) -> RerunPlan {
         plan_bounded_rerun(
             &host.read(),
             DONOR,
@@ -368,6 +419,7 @@ mod subprocess {
                 min_effective_pad_sec: 0.5,
                 min_core_sec: 1.0,
                 max_core_sec: 7.0,
+                sorter,
                 device,
                 ..RerunPlanConfig::default()
             },
@@ -639,10 +691,7 @@ runpy.run_path(script, run_name='__main__')
         }
     }
 
-    #[test]
-    fn real_sidecar_preserves_preprocessing_ownership_and_rejects_unavailable_devices() {
-        let fixture = Fixture::new();
-        let exec = fixture.stub(r#"
+    const EMBEDDED_SIDECAR_STUB: &str = r#"
 import runpy, sys, types
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -679,7 +728,7 @@ class Wobble:
 matching_methods = {'wobble': Wobble}
 
 def run_sorter(name, recording, **kwargs):
-    assert name == 'lupin'
+    assert name == p['sorter']
     assert recording.chain == expected_sorter_chain, recording.chain
     if 'template_matching_kwargs' in kwargs:
         assert kwargs['template_matching_kwargs']['torch_device'] == expected_torch_device
@@ -697,7 +746,8 @@ sys.modules.update({
     'spikeinterface.preprocessing': NS(highpass_filter=highpass, common_reference=cmr),
     'spikeinterface.sortingcomponents.matching.method_list': NS(matching_methods=matching_methods),
     'spikeinterface': NS(sorters=NS(
-        sorter_dict={'lupin': NS(is_installed=lambda: True, get_sorter_version=lambda: '1')},
+        sorter_dict={name: NS(is_installed=lambda: True, get_sorter_version=lambda: '1')
+                     for name in ('lupin', 'spykingcircus2', 'tridesclous2', 'mountainsort5', 'simple')},
         get_default_sorter_params=lambda name: {} if use_legacy_lupin else {'template_matching_kwargs': {}},
         run_sorter=run_sorter)),
     'torch': NS(__version__='test', version=NS(hip='7.0'), backends=NS(),
@@ -714,6 +764,16 @@ flags = dict(zip(sys.argv[2::2], sys.argv[3::2]))
 plan_path, out, work = map(Path, (flags['--plan'], flags['--out'], flags['--work-dir']))
 plan = json.loads(plan_path.read_text())
 p = plan['provenance']
+if p['sorter'] != 'lupin':
+    expected_sorter_chain = ('annotated',)
+    expected_peak_chain = ('annotated', 'cmr')
+    expected_torch_device = 'cpu'
+    use_legacy_lupin = True
+    def unexpected_gpu_probe():
+        raise AssertionError('CPU-only sorter probed the GPU runtime')
+    run.__globals__.update(find_spec=lambda _: True, gpu_runtime=unexpected_gpu_probe)
+    run(plan_path, out, work)
+    sys.exit(0)
 outcome = []
 for owner, highpassed, device, use_legacy_lupin, expected_sorter_chain, expected_peak_chain, expected_torch_device in (
     ('sorter', False, 'auto', False, (), ('highpass', 'cmr'), 'cuda'),
@@ -740,7 +800,12 @@ for device, diagnostic in [('cuda', 'unavailable'), ('rocm:1', 'out of range'), 
     else:
         raise AssertionError(f'{device} silently fell back')
 out.write_text(json.dumps(outcome[0]))
-"#);
+"#;
+
+    #[test]
+    fn real_sidecar_preserves_preprocessing_ownership_and_rejects_unavailable_devices() {
+        let fixture = Fixture::new();
+        let exec = fixture.stub(EMBEDDED_SIDECAR_STUB);
         let host = SessionHost::new(Session::in_memory(fixture));
         let plan = plan(&host, ComputeDevice::Auto);
         let payload = execute_bounded_rerun(&plan, &exec, &AtomicBool::new(false)).unwrap();
@@ -752,9 +817,25 @@ out.write_text(json.dumps(outcome[0]))
     }
 
     #[test]
-    fn mock_sidecar_scores_bipartite_evidence_and_only_applies_core_matches() {
+    fn real_sidecar_accepts_explicit_cpu_for_every_cpu_only_sorter() {
         let fixture = Fixture::new();
-        let exec = fixture.stub(r#"
+        let exec = fixture.stub(EMBEDDED_SIDECAR_STUB);
+        let host = SessionHost::new(Session::in_memory(fixture));
+        for sorter in [
+            SorterId::SpykingCircus2,
+            SorterId::Tridesclous2,
+            SorterId::MountainSort5,
+            SorterId::Simple,
+        ] {
+            let plan = plan_for_sorter(&host, sorter, ComputeDevice::Cpu);
+            let payload = execute_bounded_rerun(&plan, &exec, &AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("{sorter}: {error}"));
+            assert_eq!(payload.provenance.resolved_device, ComputeDevice::Cpu);
+            assert_eq!(payload.units[0].crop_frames, [1234]);
+        }
+    }
+
+    const OUTPUT_STUB: &str = r#"
 import argparse, json, os, sys
 from pathlib import Path
 parser = argparse.ArgumentParser()
@@ -766,20 +847,35 @@ plan = json.loads(a.plan.read_text())
 p = plan['provenance']
 cols = [c['raw_col'] for c in p.pop('channels')]
 assert cols == [0, 2, 1, 3]
-assert [p['core_start'], p['core_end']] == [2000, 6000]
+offset = p['core_start'] - 2000
 fields = ('dataset_identity', 'raw_path', 'sample_rate_hz', 'pad_start', 'pad_end', 'segment_index',
           'sorter', 'requested_device', 'preprocessing_owner')
 provenance = {key: p[key] for key in fields}
 provenance.update(plan_id=plan['plan_id'], channel_raw_cols=cols, sorter_version='stub-1',
-                  resolved_device='cpu', effective_params_json=p['effective_sorter_params_json'])
-units = [dict(unit_id=uid, crop_frames=[t-p['pad_start'] for t in train], peak_raw_col=0) for uid, train in (
-    (7, [1000, 1999, 2000, 2200, 3501, 4000, 4200, 5000, 6000]), (8, [3000, 3200]), (9, [5100]),
-)]
+                  resolved_device='cpu', effective_params_json={
+                      **p['effective_sorter_params_json'], 'template_matching_kwargs': {'torch_device': 'cpu'}})
+counter = Path(__file__).with_name('runs')
+runs = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(runs + 1))
+trains = [
+    (7, [1000, 1999, 2000, 2200, 3501, 4000, 4200, 5000, 6000]),
+    (8, [3000, 3200]),
+    (9, [5100]),
+]
+units = [dict(unit_id=15-uid if offset and runs and uid in (7, 8) else uid,
+              crop_frames=[t+offset-p['pad_start'] for t in train if not offset or t != 6000],
+              peak_raw_col=0)
+         for uid, train in trains]
 a.work_dir.mkdir()
 tmp = a.out.with_suffix('.tmp')
 tmp.write_text(json.dumps(dict(provenance=provenance, units=units)))
 os.replace(tmp, a.out)
-"#);
+"#;
+
+    #[test]
+    fn mock_sidecar_scores_bipartite_evidence_and_only_applies_core_matches() {
+        let fixture = Fixture::new();
+        let exec = fixture.stub(OUTPUT_STUB);
         let host = SessionHost::new(Session::in_memory(fixture));
         let explicit = plan(&host, ComputeDevice::Rocm(Some(0)));
         assert!(
@@ -840,6 +936,97 @@ os.replace(tmp, a.out)
             session.spike_times(DEST),
             [2000, 2200, 3200, 3502, 4000, 4200].map(SampleIndex)
         );
+    }
+
+    #[test]
+    fn apply_refuses_permuted_unit_ids_and_replays_reviewed_output_without_rerunning() {
+        let fixture = Fixture::with_spike_offset(4000, 22_000);
+        let exec = fixture.stub(OUTPUT_STUB);
+        let dir = fixture.dir.path().to_owned();
+        let ctx = OpenCtx {
+            save_dir: dir.clone(),
+            remote: false,
+            reseal_on_save: false,
+            positions: Vec::new(),
+            shanks: Vec::new(),
+            metrics: Default::default(),
+            nwb_start_time: 0.0,
+            depth_source: None,
+        };
+        let host = SessionHost::new(Session::in_memory(fixture));
+        let path = dir.join("review.json");
+        let counter = dir.join("runs");
+        let common = [
+            "--core-start",
+            "6000",
+            "--core-end",
+            "16000",
+            "--pad-sec",
+            "5",
+            "--python",
+            exec.python_override.as_ref().unwrap().to_str().unwrap(),
+            "--timeout-sec",
+            "5",
+        ];
+        let apply = ["--apply-candidate", "1", "--rerun-unit", "7"];
+        assert_eq!(
+            parse(&[&common[..], &apply].concat()).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(!counter.exists());
+
+        let (_, review) =
+            args(&[&common[..], &["--write-output", path.to_str().unwrap()]].concat());
+        let mut text = Vec::new();
+        review.run(&host, &ctx, &mut text).unwrap();
+        let digest = String::from_utf8(text).unwrap();
+        let digest = digest
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    "Suggestion: rerun_unit=7 candidate=1 matched_count=2 apply_digest=",
+                )
+            })
+            .expect("review did not report the unit and digest");
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "1");
+
+        let assert_unchanged = || {
+            let session = host.read();
+            assert_eq!(session.spike_times(DONOR), session.provider.spikes[0]);
+            assert_eq!(session.spike_times(DEST), session.provider.spikes[1]);
+            assert_eq!(session.history_len(), 0);
+            assert_eq!(session.journal().n_records(), 0);
+        };
+        let (_, fresh_apply) = args(&[&common[..], &apply, &["--apply-digest", digest]].concat());
+        let err = fresh_apply.run(&host, &ctx, io::sink()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "rerun apply digest mismatch: rerun unit or matched rows changed since review"
+        );
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "2");
+        assert_unchanged();
+
+        let (_, replay) = args(
+            &[
+                &common[..],
+                &apply,
+                &["--from-output", path.to_str().unwrap()],
+            ]
+            .concat(),
+        );
+        replay.run(&host, &ctx, io::sink()).unwrap();
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "2");
+        let session = host.read();
+        assert_eq!(
+            session.spike_times(DONOR),
+            [5000, 5999, 7000, 7500, 10000, 12000].map(SampleIndex)
+        );
+        assert_eq!(
+            session.spike_times(DEST),
+            [6000, 6200, 7200, 7502, 8000, 8200].map(SampleIndex)
+        );
+        assert_eq!(session.history_len(), 1);
+        assert_eq!(session.journal().n_records(), 1);
     }
 }
 

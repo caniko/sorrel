@@ -73,9 +73,13 @@ fn entry(report: &SorterProbeReport, sorter: SorterId) -> &SorterAvailability {
 }
 
 #[test]
-fn list_sorters_uses_per_sorter_python_and_probes_the_default_once() {
+fn list_sorters_prefers_per_sorter_then_sorter_python_over_general_python() {
     let dir = tempfile::tempdir().unwrap();
-    let report = json_report(&mut list_sorters(dir.path(), INTERPRETER));
+    let general = dir.path().join("general-python");
+    write_launcher(&general, INTERPRETER);
+    let mut command = list_sorters(dir.path(), INTERPRETER);
+    command.env("SORREL_PYTHON", general);
+    let report = json_report(&mut command);
     assert!(report
         .sorters
         .iter()

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -38,6 +38,8 @@ const LOG_LIMIT: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 static CLI_CANCEL: AtomicBool = AtomicBool::new(false);
 
+pub const DEFAULT_RERUN_TIMEOUT_SECS: u64 = 600;
+
 pub struct RerunExecConfig {
     pub timeout_secs: u64,
     pub keep_artifacts: bool,
@@ -47,7 +49,7 @@ pub struct RerunExecConfig {
 impl Default for RerunExecConfig {
     fn default() -> Self {
         Self {
-            timeout_secs: 180,
+            timeout_secs: DEFAULT_RERUN_TIMEOUT_SECS,
             keep_artifacts: false,
             python_override: None,
         }
@@ -62,8 +64,8 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
         "SORREL_SORTER_PYTHON_{}",
         sorter.as_str().to_ascii_uppercase()
     ))
-    .or_else(|| std::env::var_os("SORREL_PYTHON"))
-    .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"));
+    .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"))
+    .or_else(|| std::env::var_os("SORREL_PYTHON"));
     const SI_PREPROCESSING: &str = "spikeinterface[preprocessing]>=0.105,<0.107";
     let uv_args: &[&str] = match sorter {
         SorterId::Lupin => &["--with", "spikeinterface[sorters_internal,lupin]>=0.105,<0.107"],
@@ -508,6 +510,7 @@ fn parse_preprocessing_owner(value: &str) -> Result<PreprocessingOwner, String> 
 }
 
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("rerun_apply_binding").args(["from_output", "apply_digest"]).multiple(true)))]
 pub(super) struct RerunArgs {
     /// Donor cluster ID
     #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u32).map(ClusterId), required_unless_present_any = ["list_sorters", "probe_only"])]
@@ -551,7 +554,7 @@ pub(super) struct RerunArgs {
     )]
     channels: Vec<usize>,
     /// Deadline in seconds for the sidecar (including environment startup)
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = DEFAULT_RERUN_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_sec: u64,
     /// Keep the sidecar's job directory, including on failure
     #[arg(long)]
@@ -559,12 +562,21 @@ pub(super) struct RerunArgs {
     /// Emit one JSON document instead of a text report
     #[arg(long)]
     json: bool,
+    /// Save validated sorter output JSON to a new file for later review or apply
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["probe_only", "list_sorters", "preflight_only", "from_output"])]
+    write_output: Option<PathBuf>,
+    /// Evaluate previously saved sorter output JSON without running a sorter
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["probe_only", "list_sorters", "preflight_only"])]
+    from_output: Option<PathBuf>,
     /// Move only matched core donor spikes to this shortlisted cluster
-    #[arg(long, value_name = "DEST", value_parser = clap::value_parser!(u32).map(ClusterId), requires = "rerun_unit", conflicts_with_all = ["probe_only", "list_sorters", "preflight_only"])]
+    #[arg(long, value_name = "DEST", value_parser = clap::value_parser!(u32).map(ClusterId), requires_all = ["rerun_unit", "rerun_apply_binding"], conflicts_with_all = ["probe_only", "list_sorters", "preflight_only"])]
     apply_candidate: Option<ClusterId>,
     /// Sorter unit with both donor and destination evidence
     #[arg(long, value_name = "UNIT", requires = "apply_candidate")]
     rerun_unit: Option<u32>,
+    /// Require the selected unit and matched donor rows to match this review digest
+    #[arg(long, value_name = "HEX", requires = "apply_candidate")]
+    apply_digest: Option<String>,
     /// With --apply-candidate, also write the phy artifacts
     #[arg(long, requires = "apply_candidate")]
     save: bool,
@@ -647,13 +659,32 @@ impl RerunArgs {
             }
             return Ok(write_preflight(&mut out, &plan)?);
         }
-        let payload = execute_bounded_rerun(&plan, &self.exec_config(), &CLI_CANCEL)
-            .map_err(anyhow::Error::msg)?;
+        let payload = if let Some(path) = &self.from_output {
+            let file = File::open(path)
+                .with_context(|| format!("open rerun output {}", path.display()))?;
+            serde_json::from_reader(BufReader::new(file))
+                .with_context(|| format!("decode rerun output {}", path.display()))?
+        } else {
+            execute_bounded_rerun(&plan, &self.exec_config(), &CLI_CANCEL)
+                .map_err(anyhow::Error::msg)?
+        };
         let config = RerunMatchConfig::for_sample_rate(plan.provenance.sample_rate_hz);
         let report = evaluate_rerun_output(&plan, &payload, &config).map_err(anyhow::Error::msg)?;
         let mut output = Output::new(&plan, &report);
         let result = (|| -> Result<()> {
-            if let Some((dest, unit)) = self.apply_candidate.zip(self.rerun_unit) {
+            let selection = self.apply_candidate.zip(self.rerun_unit);
+            if let (Some((dest, unit)), Some(expected)) = (selection, self.apply_digest.as_deref())
+            {
+                anyhow::ensure!(
+                    report.apply_digest_for(dest, unit) == Some(expected),
+                    "rerun apply digest mismatch: rerun unit or matched rows changed since review"
+                );
+            }
+            if let Some(path) = &self.write_output {
+                write_output_payload(path, &payload)
+                    .with_context(|| format!("write rerun output {}", path.display()))?;
+            }
+            if let Some((dest, unit)) = selection {
                 anyhow::ensure!(!CLI_CANCEL.load(Ordering::Relaxed), "rerun cancelled");
                 let commit = report
                     .commit_plan_for_candidate(
@@ -737,6 +768,20 @@ impl<'a> Output<'a> {
             error: None,
         }
     }
+}
+
+fn write_output_payload(path: &Path, payload: &RerunOutputPayload) -> Result<()> {
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let result = {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, payload)
+            .context("serialize rerun output")
+            .and_then(|()| writer.flush().context("flush rerun output"))
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 fn json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
@@ -894,6 +939,17 @@ fn write_evidence(out: &mut impl Write, output: &Output<'_>) -> io::Result<()> {
             "Rerun unit {}: {} contested, {} unmatched (advisory only)",
             unit.rerun_unit, unit.contested_detections, unit.unmatched_detections
         )?;
+    }
+    for candidate in &output.report.candidates {
+        for unit in &candidate.rerun_units {
+            if output.report.exceeds_chance(unit) {
+                writeln!(
+                    out,
+                    "Suggestion: rerun_unit={} candidate={} matched_count={} apply_digest={}",
+                    unit.rerun_unit, candidate.cluster, unit.donor.matched_count, unit.apply_digest
+                )?;
+            }
+        }
     }
     if let Some(commit) = output.commit {
         writeln!(
