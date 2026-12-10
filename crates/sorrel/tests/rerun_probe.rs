@@ -200,22 +200,32 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
     fs::create_dir(&rel_dir).unwrap();
     fs::create_dir(&bin_dir).unwrap();
     let cwd_log = dir.path().join("cwd.txt");
+    let real_python3 = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|entry| entry.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH for test");
     let script = format!(
-        "#!/usr/bin/env python3\nimport os, pathlib, sys\n\
+        "#!{}\nimport os, pathlib, sys\n\
          pathlib.Path({:?}).write_text(f'{{os.path.realpath(os.getcwd())}}\\n{{os.path.realpath(pathlib.Path(sys.argv[1]).parent)}}\\n')\n\
          {body}",
+        real_python3.display(),
         cwd_log.to_str().unwrap(),
         body = INTERPRETER.strip_prefix("#!/usr/bin/env python3\n").unwrap(),
     );
     write_launcher(&rel_dir.join("lupin-python"), &script);
-    write_launcher(&bin_dir.join("lupin-python"), &script);
+    // Test a purely relative PATH (no inherited entries): the wrapper resolves
+    // `helper-py` through PATH after Sorrel switches cwd to the private job dir.
+    write_launcher(
+        &bin_dir.join("lupin-python"),
+        "#!/bin/sh\nexec helper-py \"$@\"\n",
+    );
+    // Keep `runtime == "lupin-python"` when helper-py runs.
+    let helper_script = script.replace(
+        "runtime = Path(sys.argv[0]).name",
+        "runtime = 'lupin-python'",
+    );
+    write_launcher(&bin_dir.join("helper-py"), &helper_script);
 
-    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-    let relative_path = std::env::join_paths(
-        std::iter::once(std::path::PathBuf::from("./bin"))
-            .chain(std::env::split_paths(&inherited_path)),
-    )
-    .unwrap();
     let dataset_cwd = fs::canonicalize(dir.path()).unwrap();
 
     for python_arg in ["./rel/lupin-python", "lupin-python"] {
@@ -230,7 +240,7 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
                 "--python",
                 python_arg,
             ])
-            .env("PATH", &relative_path)
+            .env("PATH", "./bin")
             .env_remove("SORREL_USER_DIR")
             .env("PROBE_LOG", dir.path().join("probe-log"));
         let report = json_report(&mut command);

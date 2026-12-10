@@ -1650,13 +1650,16 @@ fn tag_split_candidates<P: DataProvider>(
 /// The SpikeInterface pipeline, embedded so an installed binary carries it.
 const AUTO_SCRIPT: &str = include_str!("sorrel_auto.py");
 
-/// Find the exact executable on PATH, without a second OS-dependent lookup.
+/// Find the exact executable in absolute PATH directories, without a second
+/// OS-dependent lookup. Empty and relative PATH entries are skipped so
+/// automatic discovery never executes tools from the dataset working directory.
 fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<PathBuf> {
     if path.is_empty() {
         return None;
     }
     let name = name.as_ref();
     std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find_map(|file| {
             let metadata = file.metadata().ok()?;
@@ -1681,6 +1684,23 @@ fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<Pat
         })
 }
 
+#[cfg(unix)]
+fn set_filtered_unix_path(command: &mut std::process::Command, allow_relative: bool) {
+    let Some(search) = std::env::var_os("PATH") else {
+        return;
+    };
+    let clean: Vec<_> = std::env::split_paths(&search)
+        .filter(|dir| !dir.as_os_str().is_empty() && (allow_relative || dir.is_absolute()))
+        .collect();
+    if clean.is_empty() {
+        // glibc's execvpe searches CWD when PATH is empty; clearing it
+        // restricts fallback lookup to _CS_PATH.
+        command.env_remove("PATH");
+    } else if let Ok(joined) = std::env::join_paths(clean) {
+        command.env("PATH", joined);
+    }
+}
+
 fn command_for_executable(path: &Path) -> std::process::Command {
     if path.is_relative() {
         if path
@@ -1690,21 +1710,17 @@ fn command_for_executable(path: &Path) -> std::process::Command {
             let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
             return std::process::Command::new(absolute);
         }
+        // Leave bare names to native OS lookup (preserving glibc execvpe ENOENT
+        // fallback across broken shebangs and Windows native search order), while
+        // stripping empty Unix PATH entries so glibc never searches CWD.
         #[cfg(unix)]
-        match std::env::var_os("PATH") {
-            Some(search) if search.is_empty() => {
-                // glibc's execvpe searches CWD when PATH is empty; clearing it
-                // restricts fallback lookup to _CS_PATH.
-                let mut command = std::process::Command::new(path);
-                command.env_remove("PATH");
-                return command;
-            }
-            Some(search) => {
-                let program = path_executable(&search, path).unwrap_or_else(|| path.to_path_buf());
-                return std::process::Command::new(program);
-            }
-            None => {}
+        {
+            let mut command = std::process::Command::new(path);
+            set_filtered_unix_path(&mut command, true);
+            return command;
         }
+        #[cfg(not(unix))]
+        return std::process::Command::new(path);
     }
     std::process::Command::new(path)
 }
@@ -1734,7 +1750,16 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
         }
         Command::new("python.exe")
     } else {
-        command_for_executable(Path::new("python3"))
+        // Automatic discovery searches only absolute PATH entries (or _CS_PATH
+        // when none exist) and preserves native execvpe continuation on ENOENT.
+        #[cfg(unix)]
+        {
+            let mut command = Command::new("python3");
+            set_filtered_unix_path(&mut command, false);
+            command
+        }
+        #[cfg(not(unix))]
+        Command::new("python3")
     }
 }
 

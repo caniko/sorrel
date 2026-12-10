@@ -385,6 +385,79 @@ fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
 
 #[cfg(unix)]
 #[test]
+fn job_dir_falls_back_to_xdg_runtime_when_home_cache_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "SORREL_TEST_RO_CACHE_FALLBACK";
+    if let Some(expected_runtime) = std::env::var_os(CHILD) {
+        let job = JobDir::new(false).unwrap();
+        let expected_root = fs::canonicalize(PathBuf::from(expected_runtime))
+            .unwrap()
+            .join("sorrel")
+            .join("rerun");
+        assert_eq!(job.path.parent(), Some(expected_root.as_path()));
+        return;
+    }
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+    let home = base.path().join("home");
+    let ro_root = home.join(".cache").join("sorrel").join("rerun");
+    fs::create_dir_all(&ro_root).unwrap();
+    fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500)).unwrap();
+    let runtime = base.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rerun::tests::job_dir_falls_back_to_xdg_runtime_when_home_cache_is_read_only",
+        ])
+        .env(CHILD, &runtime)
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("SORREL_USER_DIR")
+        .output()
+        .unwrap();
+    fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_job_root_accepts_private_and_rejects_everyone_writable_dacl() {
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+
+    let private_root = base.path().join("private").join("rerun");
+    let prepared = JobDir::prepare_trusted_root(&private_root).unwrap();
+    assert_eq!(prepared, std::path::absolute(&private_root).unwrap());
+
+    let shared_root = base.path().join("everyone-writable");
+    windows_job::create_dir_with_sddl_for_test(&shared_root, "D:P(A;OICI;FA;;;WD)").unwrap();
+    assert_eq!(
+        JobDir::prepare_trusted_root(&shared_root)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        JobDir::prepare_trusted_root(&shared_root.join("nested").join("rerun"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!shared_root.join("nested").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn path_executable_skips_inaccessible_entries_and_empty_path() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -399,6 +472,8 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
     }
 
     assert!(crate::path_executable(std::ffi::OsStr::new(""), "Cargo.toml").is_none());
+    assert!(crate::path_executable(std::ffi::OsStr::new(":/nonexistent"), "Cargo.toml").is_none());
+    assert!(crate::path_executable(std::ffi::OsStr::new(".:/nonexistent"), "Cargo.toml").is_none());
 
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first");
@@ -421,13 +496,32 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
         );
     }
 
-    // With PATH="", spawning python_sidecar_command must never execute ./python3 from CWD.
-    let marker = dir.path().join("cwd-python-ran");
-    let local_py = dir.path().join("python3");
-    // Use shell redirection (builtin) so the canary creates the marker even with PATH="".
-    fs::write(&local_py, "#!/bin/sh\n: > \"$SORREL_TEST_MARKER\"\n").unwrap();
-    fs::set_permissions(&local_py, fs::Permissions::from_mode(0o700)).unwrap();
-    let canary = Command::new(&local_py)
+    // Broken shebang in an earlier PATH directory must not block a working
+    // interpreter in a later PATH directory for bare overrides.
+    let broken_shebang = first.join("broken-wrapper");
+    let working_wrapper = second.join("broken-wrapper");
+    fs::write(&broken_shebang, "#!/nonexistent/sorrel-missing-interp\n").unwrap();
+    fs::write(&working_wrapper, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&broken_shebang, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&working_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bare = python_sidecar_command(Some(Path::new("broken-wrapper")), &[]);
+    bare.env("PATH", &search);
+    let bare_out = bare.output().unwrap();
+    assert!(
+        bare_out.status.success() && String::from_utf8_lossy(&bare_out.stdout).trim() == "ok",
+        "{bare_out:?}"
+    );
+
+    // With empty, empty-segment, or relative PATH, automatic sidecar discovery
+    // must never execute ./uv or ./python3 from CWD.
+    let marker = dir.path().join("cwd-sidecar-ran");
+    for name in ["uv", "python3"] {
+        let local = dir.path().join(name);
+        // Use shell redirection (builtin) so the canary creates the marker even with PATH="".
+        fs::write(&local, "#!/bin/sh\n: > \"$SORREL_TEST_MARKER\"\n").unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let canary = Command::new(dir.path().join("python3"))
         .env("PATH", "")
         .env("SORREL_TEST_MARKER", &marker)
         .status()
@@ -435,27 +529,29 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
     assert!(canary.success() && marker.exists());
     fs::remove_file(&marker).unwrap();
 
-    let output = Command::new(std::env::current_exe().unwrap())
-        .current_dir(dir.path())
-        .args([
-            "--exact",
-            "rerun::tests::path_executable_skips_inaccessible_entries_and_empty_path",
-        ])
-        .env(CHILD, "1")
-        .env("PATH", "")
-        .env("SORREL_TEST_MARKER", &marker)
-        .env_remove("SORREL_PYTHON")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(
-        !marker.exists(),
-        "empty PATH executed local ./python3 from CWD"
-    );
+    for path_value in ["", ":/nonexistent", "/nonexistent:", ".:/nonexistent"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "rerun::tests::path_executable_skips_inaccessible_entries_and_empty_path",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", path_value)
+            .env("SORREL_TEST_MARKER", &marker)
+            .env_remove("SORREL_PYTHON")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "PATH={path_value:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !marker.exists(),
+            "PATH={path_value:?} executed local ./uv or ./python3 from CWD"
+        );
+    }
 }
 
 #[test]

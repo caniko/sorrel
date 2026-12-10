@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::DirBuilder;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -110,8 +112,10 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
     let mut uv_args = Vec::with_capacity(2 + sorter_uv_args.len());
     uv_args.extend(["--no-config", "--no-project"]);
     uv_args.extend_from_slice(sorter_uv_args);
+    let explicit_python = python.is_some();
     let mut command = python_sidecar_command(python.as_deref().map(Path::new), &uv_args);
-    if python.is_none() && command.get_args().next().is_some_and(|arg| arg == "run") {
+    pin_child_path(&mut command, explicit_python);
+    if !explicit_python && command.get_args().next().is_some_and(|arg| arg == "run") {
         command
             .env_remove("UV_CONFIG_FILE")
             .env_remove("UV_WORKING_DIR")
@@ -120,12 +124,72 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
     command
 }
 
+/// Pin child `PATH` before `JobDir::prepare` switches `current_dir`.
+/// Empty components are always dropped; explicit interpreter overrides keep
+/// non-empty relative `PATH` entries absolutized against the caller's cwd so
+/// launcher shebangs and helpers continue to resolve, while automatic launches
+/// keep only absolute `PATH` entries.
+fn pin_child_path(command: &mut Command, allow_relative: bool) {
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let entries: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(|dir| {
+            if dir.is_absolute() {
+                Some(dir)
+            } else if allow_relative {
+                std::path::absolute(&dir).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        command.env_remove("PATH");
+    } else if let Ok(joined) = std::env::join_paths(entries) {
+        command.env("PATH", joined);
+    }
+}
+
 struct JobDir {
     path: PathBuf,
     keep: bool,
 }
 
 impl JobDir {
+    #[cfg(unix)]
+    fn check_private_leaf(path: &Path, meta: &fs::Metadata, euid: u32) -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || meta.uid() != euid
+            || meta.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "rerun job root {} must be a writable 0700 directory",
+                    path.display()
+                ),
+            ));
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL byte in rerun job root path",
+            )
+        })?;
+        // SAFETY: `c_path` is a valid NUL-terminated path for this call.
+        if unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn verify_trusted_canonical(
         canonical: &Path,
@@ -137,13 +201,14 @@ impl JobDir {
         let trusted_owner = |uid: u32| uid == 0 || uid == euid;
         for ancestor in canonical.ancestors() {
             let meta = fs::symlink_metadata(ancestor)?;
-            let is_private_leaf = require_private_leaf && ancestor == canonical;
-            let forbidden = if is_private_leaf { 0o077 } else { 0o022 };
+            if require_private_leaf && ancestor == canonical {
+                Self::check_private_leaf(ancestor, &meta, euid)?;
+                continue;
+            }
             if meta.file_type().is_symlink()
                 || !meta.file_type().is_dir()
                 || !trusted_owner(meta.uid())
-                || (is_private_leaf && meta.uid() != euid)
-                || meta.mode() & forbidden != 0
+                || meta.mode() & 0o022 != 0
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -225,8 +290,9 @@ impl JobDir {
                     format!("non-directory in rerun job path {}", candidate.display()),
                 ));
             }
-            let forbidden = if is_leaf { 0o077 } else { 0o022 };
-            if meta.mode() & forbidden != 0 || (is_leaf && meta.uid() != euid) {
+            if is_leaf {
+                Self::check_private_leaf(&candidate, &meta, euid)?;
+            } else if meta.mode() & 0o022 != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
@@ -258,26 +324,19 @@ impl JobDir {
         }
 
         let root_meta = fs::symlink_metadata(&resolved)?;
-        if root_meta.file_type().is_symlink()
-            || !root_meta.file_type().is_dir()
-            || root_meta.uid() != euid
-            || root_meta.mode() & 0o077 != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "rerun job root {} is not a private 0700 directory",
-                    resolved.display()
-                ),
-            ));
-        }
+        Self::check_private_leaf(&resolved, &root_meta, euid)?;
 
         let canonical = fs::canonicalize(&resolved)?;
         Self::verify_trusted_canonical(&canonical, euid, true)?;
         Ok(canonical)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
+        windows_job::prepare_trusted_root(root)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
         let root = std::path::absolute(root)?;
         let mut builder = DirBuilder::new();
@@ -286,21 +345,21 @@ impl JobDir {
         Ok(root)
     }
 
-    fn root() -> io::Result<PathBuf> {
+    fn candidate_roots() -> io::Result<Vec<PathBuf>> {
         let var = |key| {
             std::env::var_os(key)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
         if let Some(dir) = var("SORREL_USER_DIR") {
-            return Self::prepare_trusted_root(&dir.join("rerun"));
+            return Ok(vec![dir.join("rerun")]);
         }
         if cfg!(windows) {
             let dir = var("LOCALAPPDATA")
                 .ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?
                 .join("sorrel")
                 .join("rerun");
-            return Self::prepare_trusted_root(&dir);
+            return Ok(vec![dir]);
         }
         let mut candidates = Vec::new();
         if let Some(home) = var("HOME").filter(|path| path.is_absolute()) {
@@ -313,8 +372,16 @@ impl JobDir {
         if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|path| path.is_absolute()) {
             candidates.push(runtime.join("sorrel/rerun"));
         }
+        if candidates.is_empty() {
+            return Err(io::Error::other("HOME is not set"));
+        }
+        Ok(candidates)
+    }
+
+    #[cfg(test)]
+    fn root() -> io::Result<PathBuf> {
         let mut last_error = None;
-        for candidate in candidates {
+        for candidate in Self::candidate_roots()? {
             match Self::prepare_trusted_root(&candidate) {
                 Ok(root) => return Ok(root),
                 Err(err) => last_error = Some(err),
@@ -323,20 +390,17 @@ impl JobDir {
         Err(last_error.unwrap_or_else(|| io::Error::other("HOME is not set")))
     }
 
-    // Use atomic directory creation inside a user-private root so concurrent
-    // processes never share files and uv never searches shared temp ancestors.
-    fn new(keep: bool) -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = Self::root()?;
-        let builder = DirBuilder::new();
-        #[cfg(unix)]
+    fn allocate_in(root: &Path, nonce: u128, keep: bool) -> io::Result<Self> {
+        #[cfg(not(windows))]
         let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
+            let builder = DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
             builder
         };
         for attempt in 0..128 {
@@ -344,7 +408,11 @@ impl JobDir {
                 "sorrel-rerun-{}-{nonce}-{attempt}",
                 std::process::id()
             ));
-            match builder.create(&path) {
+            #[cfg(windows)]
+            let created = windows_job::create_private_dir(&path);
+            #[cfg(not(windows))]
+            let created = builder.create(&path);
+            match created {
                 Ok(()) => {
                     if keep {
                         eprintln!("Rerun artifacts: {}", path.display());
@@ -359,6 +427,25 @@ impl JobDir {
             io::ErrorKind::AlreadyExists,
             "could not reserve a rerun job directory",
         ))
+    }
+
+    // Use atomic directory creation inside a user-private root so concurrent
+    // processes never share files and uv never searches shared temp ancestors.
+    fn new(keep: bool) -> io::Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut last_error = None;
+        for candidate in Self::candidate_roots()? {
+            match Self::prepare_trusted_root(&candidate)
+                .and_then(|root| Self::allocate_in(&root, nonce, keep))
+            {
+                Ok(job) => return Ok(job),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("HOME is not set")))
     }
 
     fn prepare(exec: &RerunExecConfig, mut command: Command) -> Result<(Self, Command)> {
