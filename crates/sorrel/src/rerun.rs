@@ -160,62 +160,104 @@ impl JobDir {
 
     #[cfg(unix)]
     fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-
-        let root = std::path::absolute(root)?;
         // SAFETY: geteuid has no preconditions and returns the effective UID.
         let euid = unsafe { libc::geteuid() };
-        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
+        Self::prepare_trusted_root_for(root, euid, 0)
+    }
 
-        let mut prefixes: Vec<&Path> = root.ancestors().collect();
-        prefixes.reverse();
-        for prefix in prefixes {
-            let meta = match fs::symlink_metadata(prefix) {
+    #[cfg(unix)]
+    fn prepare_trusted_root_for(
+        root: &Path,
+        euid: u32,
+        allowed_symlink_uid: u32,
+    ) -> io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::path::Component;
+
+        let root = std::path::absolute(root)?;
+        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
+        let components: Vec<Component<'_>> = root.components().collect();
+        let mut resolved = PathBuf::new();
+        let mut missing_from = None;
+
+        for (index, component) in components.iter().enumerate() {
+            let is_leaf = index + 1 == components.len();
+            match component {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("parent traversal in rerun job path {}", root.display()),
+                    ));
+                }
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {}
+            }
+            let candidate = resolved.join(component.as_os_str());
+            let meta = match fs::symlink_metadata(&candidate) {
                 Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    missing_from = Some(index);
+                    break;
+                }
                 Err(err) => return Err(err),
             };
             if !trusted_owner(meta.uid()) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("untrusted owner on rerun job path {}", prefix.display()),
+                    format!("untrusted owner on rerun job path {}", candidate.display()),
                 ));
             }
             if meta.file_type().is_symlink() {
-                if prefix == root || meta.uid() != 0 {
+                if is_leaf || meta.uid() != allowed_symlink_uid {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("refusing symlink in rerun job path {}", prefix.display()),
+                        format!("refusing symlink in rerun job path {}", candidate.display()),
                     ));
                 }
-                let target = fs::canonicalize(prefix)?;
+                let target = fs::canonicalize(&candidate)?;
                 Self::verify_trusted_canonical(&target, euid, false)?;
+                resolved = target;
                 continue;
             }
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
-                    format!("non-directory in rerun job path {}", prefix.display()),
+                    format!("non-directory in rerun job path {}", candidate.display()),
                 ));
             }
-            let forbidden = if prefix == root { 0o077 } else { 0o022 };
-            if meta.mode() & forbidden != 0 || (prefix == root && meta.uid() != euid) {
+            let forbidden = if is_leaf { 0o077 } else { 0o022 };
+            if meta.mode() & forbidden != 0 || (is_leaf && meta.uid() != euid) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
                         "overly permissive rerun job path {} (mode {:o})",
-                        prefix.display(),
+                        candidate.display(),
                         meta.mode() & 0o7777
                     ),
                 ));
             }
+            resolved = candidate;
         }
 
-        let mut builder = DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(&root)?;
+        if let Some(start) = missing_from {
+            for component in &components[start..] {
+                match component {
+                    Component::CurDir => continue,
+                    Component::Normal(part) => resolved.push(part),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("invalid component in rerun job path {}", root.display()),
+                        ));
+                    }
+                }
+            }
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&resolved)?;
+        }
 
-        let root_meta = fs::symlink_metadata(&root)?;
+        let root_meta = fs::symlink_metadata(&resolved)?;
         if root_meta.file_type().is_symlink()
             || !root_meta.file_type().is_dir()
             || root_meta.uid() != euid
@@ -225,12 +267,12 @@ impl JobDir {
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "rerun job root {} is not a private 0700 directory",
-                    root.display()
+                    resolved.display()
                 ),
             ));
         }
 
-        let canonical = fs::canonicalize(&root)?;
+        let canonical = fs::canonicalize(&resolved)?;
         Self::verify_trusted_canonical(&canonical, euid, true)?;
         Ok(canonical)
     }

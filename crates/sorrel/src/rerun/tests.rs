@@ -324,6 +324,42 @@ fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
+    // An allowed ancestor symlink to an untrusted target must fail without creating children,
+    // while one to a trusted target continues from its canonical prefix.
+    let euid = unsafe { libc::geteuid() };
+    let bad_target = base.path().join("bad-symlink-target");
+    fs::create_dir(&bad_target).unwrap();
+    fs::set_permissions(&bad_target, fs::Permissions::from_mode(0o1777)).unwrap();
+    let bad_link = base.path().join("bad-ancestor-link");
+    symlink(&bad_target, &bad_link).unwrap();
+    assert_eq!(
+        JobDir::prepare_trusted_root_for(&bad_link.join("nested").join("rerun"), euid, euid)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!bad_target.join("nested").exists());
+    fs::set_permissions(&bad_target, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let canonical_via_link =
+        JobDir::prepare_trusted_root_for(&symlink_root.join("nested").join("rerun"), euid, euid)
+            .unwrap();
+    assert_eq!(
+        canonical_via_link,
+        fs::canonicalize(&target)
+            .unwrap()
+            .join("nested")
+            .join("rerun")
+    );
+    if euid != 0 {
+        assert_eq!(
+            JobDir::prepare_trusted_root(&symlink_root.join("nonroot").join("rerun"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!target.join("nonroot").exists());
+    }
 
     let loose_root = base.path().join("loose-rerun");
     fs::create_dir(&loose_root).unwrap();
@@ -355,7 +391,10 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
     const CHILD: &str = "SORREL_TEST_EMPTY_PATH_SPAWN";
     if std::env::var_os(CHILD).is_some() {
         let mut cmd = python_sidecar_command(None, &[]);
-        let _ = cmd.arg("--version").output();
+        match cmd.arg("--version").output() {
+            Ok(out) => assert!(out.status.success(), "{out:?}"),
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}"),
+        }
         return;
     }
 
@@ -385,8 +424,17 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
     // With PATH="", spawning python_sidecar_command must never execute ./python3 from CWD.
     let marker = dir.path().join("cwd-python-ran");
     let local_py = dir.path().join("python3");
-    fs::write(&local_py, format!("#!/bin/sh\ntouch {:?}\n", marker)).unwrap();
+    // Use shell redirection (builtin) so the canary creates the marker even with PATH="".
+    fs::write(&local_py, "#!/bin/sh\n: > \"$SORREL_TEST_MARKER\"\n").unwrap();
     fs::set_permissions(&local_py, fs::Permissions::from_mode(0o700)).unwrap();
+    let canary = Command::new(&local_py)
+        .env("PATH", "")
+        .env("SORREL_TEST_MARKER", &marker)
+        .status()
+        .unwrap();
+    assert!(canary.success() && marker.exists());
+    fs::remove_file(&marker).unwrap();
+
     let output = Command::new(std::env::current_exe().unwrap())
         .current_dir(dir.path())
         .args([
@@ -395,6 +443,7 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
         ])
         .env(CHILD, "1")
         .env("PATH", "")
+        .env("SORREL_TEST_MARKER", &marker)
         .env_remove("SORREL_PYTHON")
         .output()
         .unwrap();
