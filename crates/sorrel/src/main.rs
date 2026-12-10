@@ -1652,6 +1652,9 @@ const AUTO_SCRIPT: &str = include_str!("sorrel_auto.py");
 
 /// Find the exact executable on PATH, without a second OS-dependent lookup.
 fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
     let name = name.as_ref();
     std::env::split_paths(path)
         .map(|dir| dir.join(name))
@@ -1662,8 +1665,15 @@ fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<Pat
             }
             #[cfg(unix)]
             {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+                let c_path = CString::new(file.as_os_str().as_bytes()).ok()?;
+                // SAFETY: `c_path` is a valid NUL-terminated path for this call.
+                if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
                     return None;
                 }
             }
@@ -1679,20 +1689,16 @@ fn command_for_executable(path: &Path) -> std::process::Command {
         {
             std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
         } else {
-            let search = std::env::var_os("PATH").unwrap_or_default();
-            #[cfg(windows)]
-            let found = path_executable(&search, path).or_else(|| {
-                if path.extension().is_none() {
-                    let mut exe = path.as_os_str().to_os_string();
-                    exe.push(".exe");
-                    path_executable(&search, Path::new(&exe))
-                } else {
-                    None
-                }
-            });
-            #[cfg(not(windows))]
-            let found = path_executable(&search, path);
-            found.unwrap_or_else(|| path.to_path_buf())
+            #[cfg(unix)]
+            {
+                std::env::var_os("PATH")
+                    .and_then(|search| path_executable(&search, path))
+                    .unwrap_or_else(|| path.to_path_buf())
+            }
+            #[cfg(not(unix))]
+            {
+                path.to_path_buf()
+            }
         }
     } else {
         path.to_path_buf()
@@ -1723,7 +1729,7 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
             command.arg("-3");
             return command;
         }
-        command_for_executable(Path::new("python.exe"))
+        Command::new("python.exe")
     } else {
         command_for_executable(Path::new("python3"))
     }

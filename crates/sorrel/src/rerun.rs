@@ -126,40 +126,143 @@ struct JobDir {
 }
 
 impl JobDir {
+    #[cfg(unix)]
+    fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let root = std::path::absolute(root)?;
+        // SAFETY: geteuid has no preconditions and returns the effective UID.
+        let euid = unsafe { libc::geteuid() };
+        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
+
+        let mut prefixes: Vec<&Path> = root.ancestors().collect();
+        prefixes.reverse();
+        for prefix in prefixes {
+            let meta = match fs::symlink_metadata(prefix) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err),
+            };
+            if !trusted_owner(meta.uid()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("untrusted owner on rerun job path {}", prefix.display()),
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                if prefix == root || meta.uid() != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing symlink in rerun job path {}", prefix.display()),
+                    ));
+                }
+                continue;
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("non-directory in rerun job path {}", prefix.display()),
+                ));
+            }
+            let forbidden = if prefix == root { 0o077 } else { 0o022 };
+            if meta.mode() & forbidden != 0 || (prefix == root && meta.uid() != euid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "overly permissive rerun job path {} (mode {:o})",
+                        prefix.display(),
+                        meta.mode() & 0o7777
+                    ),
+                ));
+            }
+        }
+
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&root)?;
+
+        let root_meta = fs::symlink_metadata(&root)?;
+        if root_meta.file_type().is_symlink()
+            || !root_meta.file_type().is_dir()
+            || root_meta.uid() != euid
+            || root_meta.mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "rerun job root {} is not a private 0700 directory",
+                    root.display()
+                ),
+            ));
+        }
+
+        let canonical = fs::canonicalize(&root)?;
+        for ancestor in canonical.ancestors() {
+            let meta = fs::symlink_metadata(ancestor)?;
+            let forbidden = if ancestor == canonical { 0o077 } else { 0o022 };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || !trusted_owner(meta.uid())
+                || (ancestor == canonical && meta.uid() != euid)
+                || meta.mode() & forbidden != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "untrusted ancestor {} for rerun job root {}",
+                        ancestor.display(),
+                        canonical.display()
+                    ),
+                ));
+            }
+        }
+        Ok(canonical)
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
+        let root = std::path::absolute(root)?;
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        builder.create(&root)?;
+        Ok(root)
+    }
+
     fn root() -> io::Result<PathBuf> {
         let var = |key| {
             std::env::var_os(key)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let base = if let Some(dir) = var("SORREL_USER_DIR") {
-            dir.join("rerun")
-        } else if cfg!(windows) {
-            var("LOCALAPPDATA")
+        if let Some(dir) = var("SORREL_USER_DIR") {
+            return Self::prepare_trusted_root(&dir.join("rerun"));
+        }
+        if cfg!(windows) {
+            let dir = var("LOCALAPPDATA")
                 .ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?
                 .join("sorrel")
-                .join("rerun")
-        } else if let Some(home) = var("HOME").filter(|path| path.is_absolute()) {
-            if cfg!(target_os = "macos") {
+                .join("rerun");
+            return Self::prepare_trusted_root(&dir);
+        }
+        let mut candidates = Vec::new();
+        if let Some(home) = var("HOME").filter(|path| path.is_absolute()) {
+            candidates.push(if cfg!(target_os = "macos") {
                 home.join("Library/Caches/sorrel/rerun")
             } else {
                 home.join(".cache/sorrel/rerun")
-            }
-        } else if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|path| path.is_absolute()) {
-            runtime.join("sorrel/rerun")
-        } else {
-            return Err(io::Error::other("HOME is not set"));
-        };
-        let root = std::path::absolute(base)?;
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            });
         }
-        builder.create(&root)?;
-        Ok(root)
+        if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|path| path.is_absolute()) {
+            candidates.push(runtime.join("sorrel/rerun"));
+        }
+        let mut last_error = None;
+        for candidate in candidates {
+            match Self::prepare_trusted_root(&candidate) {
+                Ok(root) => return Ok(root),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("HOME is not set")))
     }
 
     // Use atomic directory creation inside a user-private root so concurrent

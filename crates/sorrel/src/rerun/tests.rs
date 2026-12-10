@@ -259,8 +259,9 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    fs::create_dir(&home).unwrap();
+    let trusted_parent = JobDir::root().unwrap();
+    let home_dir = tempfile::tempdir_in(&trusted_parent).unwrap();
+    let home = home_dir.path().to_path_buf();
     let uv = dir.path().join(if cfg!(windows) { "uv.exe" } else { "uv" });
     File::create(&uv).unwrap();
     #[cfg(unix)]
@@ -293,6 +294,84 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+
+    let world_writable = base.path().join("shared-tmp");
+    fs::create_dir(&world_writable).unwrap();
+    fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o1777)).unwrap();
+    let err = JobDir::prepare_trusted_root(&world_writable.join("rerun")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let symlink_root = base.path().join("symlink-rerun");
+    let target = base.path().join("real-target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&target, &symlink_root).unwrap();
+    assert_eq!(
+        JobDir::prepare_trusted_root(&symlink_root)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let loose_root = base.path().join("loose-rerun");
+    fs::create_dir(&loose_root).unwrap();
+    fs::set_permissions(&loose_root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        JobDir::prepare_trusted_root(&loose_root)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let writable_ancestor = base.path().join("group-writable");
+    fs::create_dir(&writable_ancestor).unwrap();
+    fs::set_permissions(&writable_ancestor, fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(
+        JobDir::prepare_trusted_root(&writable_ancestor.join("rerun"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(&writable_ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn path_executable_skips_inaccessible_entries_and_empty_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(crate::path_executable(std::ffi::OsStr::new(""), "Cargo.toml").is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let blocked = first.join("sorrel-test-py");
+    let usable = second.join("sorrel-test-py");
+    File::create(&blocked).unwrap();
+    File::create(&usable).unwrap();
+    // Mode 0001 sets an execute bit without granting execute permission to the owner.
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o001)).unwrap();
+    fs::set_permissions(&usable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let search = std::env::join_paths([&first, &second]).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            crate::path_executable(&search, "sorrel-test-py"),
+            Some(std::path::absolute(&usable).unwrap())
+        );
+    }
 }
 
 #[test]

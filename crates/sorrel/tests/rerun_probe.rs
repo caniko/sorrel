@@ -195,7 +195,6 @@ fn list_sorters_returns_the_first_error_when_every_runtime_fails() {
 #[test]
 fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
     let dir = tempfile::tempdir().unwrap();
-    let user_dir = tempfile::tempdir().unwrap();
     let rel_dir = dir.path().join("rel");
     let bin_dir = dir.path().join("bin");
     fs::create_dir(&rel_dir).unwrap();
@@ -217,7 +216,7 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
             .chain(std::env::split_paths(&inherited_path)),
     )
     .unwrap();
-    let expected_root = fs::canonicalize(user_dir.path()).unwrap().join("rerun");
+    let dataset_cwd = fs::canonicalize(dir.path()).unwrap();
 
     for python_arg in ["./rel/lupin-python", "lupin-python"] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
@@ -232,7 +231,7 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
                 python_arg,
             ])
             .env("PATH", &relative_path)
-            .env("SORREL_USER_DIR", user_dir.path())
+            .env_remove("SORREL_USER_DIR")
             .env("PROBE_LOG", dir.path().join("probe-log"));
         let report = json_report(&mut command);
         assert!(entry(&report, SorterId::Lupin).available);
@@ -243,10 +242,40 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], lines[1]);
-        assert_eq!(Path::new(&lines[0]).parent(), Some(expected_root.as_path()));
+        assert_ne!(Path::new(&lines[0]), dataset_cwd.as_path());
+        assert_eq!(
+            Path::new(&lines[0])
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("rerun")
+        );
         assert!(Path::new(&lines[0])
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("sorrel-rerun-")));
     }
+
+    // Explicitly pointing SORREL_USER_DIR at a world-writable ancestor must be rejected.
+    let untrusted_user = dir.path().join("untrusted-user");
+    fs::create_dir(&untrusted_user).unwrap();
+    fs::set_permissions(&untrusted_user, fs::Permissions::from_mode(0o1777)).unwrap();
+    let mut untrusted = Command::new(env!("CARGO_BIN_EXE_sorrel"));
+    untrusted
+        .current_dir(dir.path())
+        .args([
+            "rerun",
+            "--probe-only",
+            "--sorter",
+            "lupin",
+            "--python",
+            "./rel/lupin-python",
+            "--json",
+        ])
+        .env("SORREL_USER_DIR", &untrusted_user)
+        .env("PROBE_LOG", dir.path().join("probe-log"));
+    let output = untrusted.output().unwrap();
+    fs::set_permissions(&untrusted_user, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rerun job"));
 }
