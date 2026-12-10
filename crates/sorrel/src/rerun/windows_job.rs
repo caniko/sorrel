@@ -470,15 +470,141 @@ fn query_windows_dir(fetch: unsafe extern "system" fn(*mut u16, u32) -> u32) -> 
     }
 }
 
-fn program_exists(path: &Path) -> bool {
+/// Mirror Rust std's `sys::path::windows::get_long_path(path, false)` for
+/// NUL-terminated UTF-16 paths so `GetFileAttributesW` probes match `Command`.
+fn get_long_path_wide(mut path: Vec<u16>) -> io::Result<Vec<u16>> {
+    const LEGACY_MAX_PATH: usize = 248;
+    const SEP: u16 = b'\\' as u16;
+    const ALT_SEP: u16 = b'/' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    const DOT: u16 = b'.' as u16;
+    const U: u16 = b'U' as u16;
+    const N: u16 = b'N' as u16;
+    const C: u16 = b'C' as u16;
+    const VERBATIM_PREFIX: &[u16] = &[SEP, SEP, QUERY, SEP];
+    const NT_PREFIX: &[u16] = &[SEP, QUERY, QUERY, SEP];
+    const UNC_PREFIX: &[u16] = &[SEP, SEP, QUERY, SEP, U, N, C, SEP];
+
+    if path.starts_with(VERBATIM_PREFIX) || path.starts_with(NT_PREFIX) || path == [0] {
+        return Ok(path);
+    } else if path.len() < LEGACY_MAX_PATH {
+        match path.as_slice() {
+            [drive, COLON, 0] | [drive, COLON, SEP | ALT_SEP, ..]
+                if *drive != SEP && *drive != ALT_SEP =>
+            {
+                return Ok(path);
+            }
+            [SEP | ALT_SEP, SEP | ALT_SEP, ..] => return Ok(path),
+            _ => {}
+        }
+    }
+
+    let full = full_path_name_wide(&path)?;
+    let mut absolute = full.as_slice();
+    path.clear();
+    if absolute.len() + 1 >= LEGACY_MAX_PATH {
+        let prefix = match absolute {
+            [_, COLON, SEP, ..] => VERBATIM_PREFIX,
+            [SEP, SEP, DOT, SEP, ..] => {
+                absolute = &absolute[4..];
+                VERBATIM_PREFIX
+            }
+            [SEP, SEP, QUERY, SEP, ..] | [SEP, QUERY, QUERY, SEP, ..] => &[],
+            [SEP, SEP, ..] => {
+                absolute = &absolute[2..];
+                UNC_PREFIX
+            }
+            _ => &[],
+        };
+        path.reserve_exact(prefix.len() + absolute.len() + 1);
+        path.extend_from_slice(prefix);
+    } else {
+        path.reserve_exact(absolute.len() + 1);
+    }
+    path.extend_from_slice(absolute);
+    path.push(0);
+    Ok(path)
+}
+
+/// Mirror Rust std's `sys::args::windows::to_user_path` for NUL-terminated
+/// UTF-16 paths.
+fn to_user_path_wide(path: &Path) -> io::Result<Vec<u16>> {
+    const LEGACY_MAX_PATH: usize = 260;
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    const U: u16 = b'U' as u16;
+    const N: u16 = b'N' as u16;
+    const C: u16 = b'C' as u16;
+
     let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide_path.contains(&0) {
-        return false;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL",
+        ));
     }
     wide_path.push(0);
-    // SAFETY: `wide_path` is NUL-terminated. Matches Rust std's `program_exists`
-    // (`GetFileAttributesW` probes existence without opening or following links).
-    unsafe { GetFileAttributesW(wide_path.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+    if wide_path.len() > LEGACY_MAX_PATH {
+        return Ok(wide_path);
+    }
+    match wide_path.as_slice() {
+        [SEP, SEP, QUERY, SEP, _, COLON, SEP, ..] => {
+            let full = full_path_name_wide(&wide_path[4..])?;
+            if full == wide_path[4..wide_path.len() - 1] {
+                let mut stripped = full;
+                stripped.push(0);
+                Ok(stripped)
+            } else {
+                Ok(wide_path)
+            }
+        }
+        [SEP, SEP, QUERY, SEP, U, N, C, SEP, ..] => {
+            wide_path[6] = SEP;
+            let full = full_path_name_wide(&wide_path[6..])?;
+            if full == wide_path[6..wide_path.len() - 1] {
+                let mut stripped = full;
+                stripped.push(0);
+                Ok(stripped)
+            } else {
+                wide_path[6] = C;
+                Ok(wide_path)
+            }
+        }
+        _ => get_long_path_wide(wide_path),
+    }
+}
+
+fn program_exists(path: &Path) -> bool {
+    let Ok(user_path) = to_user_path_wide(path) else {
+        return false;
+    };
+    // SAFETY: `user_path` is NUL-terminated. Matches Rust std's `program_exists`
+    // (`args::to_user_path` + `GetFileAttributesW` without opening or following links).
+    unsafe { GetFileAttributesW(user_path.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    let open_dir = |dir: &Path| {
+        OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+    };
+    if let (Ok(ha), Ok(hb)) = (open_dir(a), open_dir(b)) {
+        if let (Ok(ga), Ok(gb)) = (
+            final_path_name_wide(ha.as_raw_handle(), VOLUME_NAME_GUID),
+            final_path_name_wide(hb.as_raw_handle(), VOLUME_NAME_GUID),
+        ) {
+            return ga == gb;
+        }
+    }
+    match (to_user_path_wide(a), to_user_path_wide(b)) {
+        (Ok(ua), Ok(ub)) => ua == ub,
+        _ => a == b,
+    }
 }
 
 fn has_exe_suffix(path: &Path) -> bool {
@@ -539,17 +665,19 @@ pub(super) fn plan_bare_executable_pin(
     if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
         system_dirs.push(win);
     }
-    let Some(sys_match) = system_dirs
-        .into_iter()
-        .map(|dir| dir.join(&candidate))
-        .find(|file| program_exists(file))
+    let Some((sys_dir, sys_match)) = system_dirs.into_iter().find_map(|dir| {
+        let file = dir.join(&candidate);
+        program_exists(&file).then_some((dir, file))
+    }) else {
+        return Ok(BareExePin::KeepBare);
+    };
+    let Some(first_path_dir) = path_entries
+        .iter()
+        .find(|dir| program_exists(&dir.join(&candidate)))
     else {
         return Ok(BareExePin::KeepBare);
     };
-    let shadowed_by_path = path_entries
-        .iter()
-        .any(|dir| program_exists(&dir.join(&candidate)));
-    if !shadowed_by_path {
+    if same_directory(first_path_dir, &sys_dir) {
         return Ok(BareExePin::KeepBare);
     }
     if has_exe_suffix(&sys_match) {
