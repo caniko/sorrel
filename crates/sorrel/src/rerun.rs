@@ -127,6 +127,38 @@ struct JobDir {
 
 impl JobDir {
     #[cfg(unix)]
+    fn verify_trusted_canonical(
+        canonical: &Path,
+        euid: u32,
+        require_private_leaf: bool,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
+        for ancestor in canonical.ancestors() {
+            let meta = fs::symlink_metadata(ancestor)?;
+            let is_private_leaf = require_private_leaf && ancestor == canonical;
+            let forbidden = if is_private_leaf { 0o077 } else { 0o022 };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || !trusted_owner(meta.uid())
+                || (is_private_leaf && meta.uid() != euid)
+                || meta.mode() & forbidden != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "untrusted ancestor {} for rerun job root {}",
+                        ancestor.display(),
+                        canonical.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
@@ -156,6 +188,8 @@ impl JobDir {
                         format!("refusing symlink in rerun job path {}", prefix.display()),
                     ));
                 }
+                let target = fs::canonicalize(prefix)?;
+                Self::verify_trusted_canonical(&target, euid, false)?;
                 continue;
             }
             if !meta.file_type().is_dir() {
@@ -197,25 +231,7 @@ impl JobDir {
         }
 
         let canonical = fs::canonicalize(&root)?;
-        for ancestor in canonical.ancestors() {
-            let meta = fs::symlink_metadata(ancestor)?;
-            let forbidden = if ancestor == canonical { 0o077 } else { 0o022 };
-            if meta.file_type().is_symlink()
-                || !meta.file_type().is_dir()
-                || !trusted_owner(meta.uid())
-                || (ancestor == canonical && meta.uid() != euid)
-                || meta.mode() & forbidden != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "untrusted ancestor {} for rerun job root {}",
-                        ancestor.display(),
-                        canonical.display()
-                    ),
-                ));
-            }
-        }
+        Self::verify_trusted_canonical(&canonical, euid, true)?;
         Ok(canonical)
     }
 

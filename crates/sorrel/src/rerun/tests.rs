@@ -307,8 +307,10 @@ fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
     let world_writable = base.path().join("shared-tmp");
     fs::create_dir(&world_writable).unwrap();
     fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o1777)).unwrap();
-    let err = JobDir::prepare_trusted_root(&world_writable.join("rerun")).unwrap_err();
+    let nested = world_writable.join("nested").join("rerun");
+    let err = JobDir::prepare_trusted_root(&nested).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    assert!(!world_writable.join("nested").exists());
     fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let symlink_root = base.path().join("symlink-rerun");
@@ -350,6 +352,13 @@ fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
 fn path_executable_skips_inaccessible_entries_and_empty_path() {
     use std::os::unix::fs::PermissionsExt;
 
+    const CHILD: &str = "SORREL_TEST_EMPTY_PATH_SPAWN";
+    if std::env::var_os(CHILD).is_some() {
+        let mut cmd = python_sidecar_command(None, &[]);
+        let _ = cmd.arg("--version").output();
+        return;
+    }
+
     assert!(crate::path_executable(std::ffi::OsStr::new(""), "Cargo.toml").is_none());
 
     let dir = tempfile::tempdir().unwrap();
@@ -372,6 +381,32 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
             Some(std::path::absolute(&usable).unwrap())
         );
     }
+
+    // With PATH="", spawning python_sidecar_command must never execute ./python3 from CWD.
+    let marker = dir.path().join("cwd-python-ran");
+    let local_py = dir.path().join("python3");
+    fs::write(&local_py, format!("#!/bin/sh\ntouch {:?}\n", marker)).unwrap();
+    fs::set_permissions(&local_py, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .current_dir(dir.path())
+        .args([
+            "--exact",
+            "rerun::tests::path_executable_skips_inaccessible_entries_and_empty_path",
+        ])
+        .env(CHILD, "1")
+        .env("PATH", "")
+        .env_remove("SORREL_PYTHON")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !marker.exists(),
+        "empty PATH executed local ./python3 from CWD"
+    );
 }
 
 #[test]

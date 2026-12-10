@@ -1682,28 +1682,31 @@ fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<Pat
 }
 
 fn command_for_executable(path: &Path) -> std::process::Command {
-    let program = if path.is_relative() {
+    if path.is_relative() {
         if path
             .parent()
             .is_some_and(|parent| !parent.as_os_str().is_empty())
         {
-            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            #[cfg(unix)]
-            {
-                std::env::var_os("PATH")
-                    .and_then(|search| path_executable(&search, path))
-                    .unwrap_or_else(|| path.to_path_buf())
-            }
-            #[cfg(not(unix))]
-            {
-                path.to_path_buf()
-            }
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            return std::process::Command::new(absolute);
         }
-    } else {
-        path.to_path_buf()
-    };
-    std::process::Command::new(program)
+        #[cfg(unix)]
+        match std::env::var_os("PATH") {
+            Some(search) if search.is_empty() => {
+                // glibc's execvpe searches CWD when PATH is empty; clearing it
+                // restricts fallback lookup to _CS_PATH.
+                let mut command = std::process::Command::new(path);
+                command.env_remove("PATH");
+                return command;
+            }
+            Some(search) => {
+                let program = path_executable(&search, path).unwrap_or_else(|| path.to_path_buf());
+                return std::process::Command::new(program);
+            }
+            None => {}
+        }
+    }
+    std::process::Command::new(path)
 }
 
 /// Prefer an explicit interpreter, then uv's script environment, then Python on PATH.
