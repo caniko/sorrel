@@ -60,7 +60,7 @@ impl Default for RerunExecConfig {
     }
 }
 
-fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
+fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Result<Command> {
     let python = exec
         .python_override
         .as_ref()
@@ -114,42 +114,81 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
     uv_args.extend_from_slice(sorter_uv_args);
     let explicit_python = python.is_some();
     let mut command = python_sidecar_command(python.as_deref().map(Path::new), &uv_args);
-    pin_child_path(&mut command, explicit_python);
-    if !explicit_python && command.get_args().next().is_some_and(|arg| arg == "run") {
+    if explicit_python {
+        command = pin_explicit_path(command)?;
+    } else if command.get_args().next().is_some_and(|arg| arg == "run") {
         command
             .env_remove("UV_CONFIG_FILE")
             .env_remove("UV_WORKING_DIR")
             .env_remove("UV_WORKING_DIRECTORY");
     }
-    command
+    Ok(command)
 }
 
-/// Pin child `PATH` before `JobDir::prepare` switches `current_dir`.
-/// Empty components are always dropped; explicit interpreter overrides keep
-/// non-empty relative `PATH` entries absolutized against the caller's cwd so
-/// launcher shebangs and helpers continue to resolve, while automatic launches
-/// keep only absolute `PATH` entries.
-fn pin_child_path(command: &mut Command, allow_relative: bool) {
+/// Pin non-empty relative `PATH` entries for explicit interpreter overrides
+/// before `JobDir::prepare` switches `current_dir`, leaving `PATH` inherited
+/// when every entry is already non-empty and absolute.
+fn pin_explicit_path(mut command: Command) -> Result<Command> {
     let Some(path) = std::env::var_os("PATH") else {
-        return;
+        return Ok(command);
     };
-    let entries: Vec<PathBuf> = std::env::split_paths(&path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .filter_map(|dir| {
-            if dir.is_absolute() {
-                Some(dir)
-            } else if allow_relative {
-                std::path::absolute(&dir).ok()
-            } else {
-                None
+    let mut changed = path.is_empty();
+    let mut entries = Vec::new();
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            changed = true;
+        } else if dir.is_absolute() {
+            entries.push(dir);
+        } else {
+            changed = true;
+            entries.push(
+                std::path::absolute(&dir)
+                    .with_context(|| format!("resolve relative PATH entry {}", dir.display()))?,
+            );
+        }
+    }
+    if !changed {
+        return Ok(command);
+    }
+    // On Windows, setting child `PATH` shifts bare-name lookup from application/
+    // system-first to PATH-first. Resolve a bare explicit launcher using native
+    // SearchPathW precedence before rewriting child `PATH`.
+    #[cfg(windows)]
+    {
+        let program = Path::new(command.get_program());
+        if program.is_relative()
+            && program
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty())
+        {
+            if let Some(resolved) = windows_job::resolve_bare_executable(program) {
+                let mut rebuilt = Command::new(resolved);
+                rebuilt.args(command.get_args());
+                for (key, value) in command.get_envs() {
+                    if let Some(value) = value {
+                        rebuilt.env(key, value);
+                    } else {
+                        rebuilt.env_remove(key);
+                    }
+                }
+                command = rebuilt;
             }
-        })
-        .collect();
+        }
+    }
     if entries.is_empty() {
         command.env_remove("PATH");
-    } else if let Ok(joined) = std::env::join_paths(entries) {
+    } else {
+        let joined = std::env::join_paths(entries)
+            .context("cannot pin relative PATH entries for rerun sidecar")?;
         command.env("PATH", joined);
     }
+    Ok(command)
+}
+
+fn same_command(a: &Command, b: &Command) -> bool {
+    a.get_program() == b.get_program()
+        && a.get_args().eq(b.get_args())
+        && a.get_envs().eq(b.get_envs())
 }
 
 struct JobDir {
@@ -618,10 +657,11 @@ pub fn probe_all_sorters(
 ) -> Result<SorterProbeReport, String> {
     let mut groups: Vec<(Command, Vec<SorterId>)> = Vec::new();
     for sorter in SorterId::ALL {
-        let command = resolve_sorter_command(sorter, exec);
-        if let Some((_, sorters)) = groups.iter_mut().find(|(other, _)| {
-            other.get_program() == command.get_program() && other.get_args().eq(command.get_args())
-        }) {
+        let command = resolve_sorter_command(sorter, exec).map_err(|err| format!("{err:#}"))?;
+        if let Some((_, sorters)) = groups
+            .iter_mut()
+            .find(|(other, _)| same_command(other, &command))
+        {
             sorters.push(sorter);
         } else {
             groups.push((command, vec![sorter]));
@@ -699,12 +739,8 @@ pub fn probe_sorter(
     exec: &RerunExecConfig,
     cancel: &AtomicBool,
 ) -> Result<SorterProbeReport, String> {
-    probe(
-        resolve_sorter_command(sorter, exec),
-        &[sorter],
-        exec,
-        cancel,
-    )
+    let command = resolve_sorter_command(sorter, exec).map_err(|err| format!("{err:#}"))?;
+    probe(command, &[sorter], exec, cancel)
 }
 
 fn probe(
@@ -766,7 +802,7 @@ pub fn execute_bounded_rerun(
     cancel: &AtomicBool,
 ) -> Result<RerunOutputPayload, String> {
     (|| -> Result<_> {
-        let command = resolve_sorter_command(plan.provenance.sorter, exec);
+        let command = resolve_sorter_command(plan.provenance.sorter, exec)?;
         let (job, mut command) = JobDir::prepare(exec, command)?;
         let plan_path = job.path.join("plan.json");
         let output = job.path.join("output.json");

@@ -1684,14 +1684,22 @@ fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<Pat
         })
 }
 
-#[cfg(unix)]
-fn set_filtered_unix_path(command: &mut std::process::Command, allow_relative: bool) {
+fn filter_path_entries(command: &mut std::process::Command, allow_relative: bool) {
     let Some(search) = std::env::var_os("PATH") else {
         return;
     };
-    let clean: Vec<_> = std::env::split_paths(&search)
-        .filter(|dir| !dir.as_os_str().is_empty() && (allow_relative || dir.is_absolute()))
-        .collect();
+    let mut changed = search.is_empty();
+    let mut clean = Vec::new();
+    for dir in std::env::split_paths(&search) {
+        if dir.as_os_str().is_empty() || (!allow_relative && !dir.is_absolute()) {
+            changed = true;
+        } else {
+            clean.push(dir);
+        }
+    }
+    if !changed {
+        return;
+    }
     if clean.is_empty() {
         // glibc's execvpe searches CWD when PATH is empty; clearing it
         // restricts fallback lookup to _CS_PATH.
@@ -1716,7 +1724,7 @@ fn command_for_executable(path: &Path) -> std::process::Command {
         #[cfg(unix)]
         {
             let mut command = std::process::Command::new(path);
-            set_filtered_unix_path(&mut command, true);
+            filter_path_entries(&mut command, true);
             return command;
         }
         #[cfg(not(unix))]
@@ -1740,26 +1748,30 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
     if let Some(uv) = path_executable(&path, uv_name) {
         let mut command = Command::new(uv);
         command.args(["run", "--script"]).args(uv_args);
+        filter_path_entries(&mut command, false);
         return command;
     }
     if cfg!(windows) {
         if let Some(launcher) = path_executable(&path, "py.exe") {
             let mut command = Command::new(launcher);
             command.arg("-3");
+            filter_path_entries(&mut command, false);
             return command;
         }
-        Command::new("python.exe")
+        // On Windows, bare `python.exe` lets Rust fall back to the parent PATH
+        // (including relative entries). Resolve strictly from absolute PATH
+        // entries or fail with NotFound rather than searching caller-relative dirs.
+        let program = path_executable(&path, "python.exe")
+            .unwrap_or_else(|| PathBuf::from(r"\sorrel-python-not-found.exe"));
+        let mut command = Command::new(program);
+        filter_path_entries(&mut command, false);
+        command
     } else {
         // Automatic discovery searches only absolute PATH entries (or _CS_PATH
         // when none exist) and preserves native execvpe continuation on ENOENT.
-        #[cfg(unix)]
-        {
-            let mut command = Command::new("python3");
-            set_filtered_unix_path(&mut command, false);
-            command
-        }
-        #[cfg(not(unix))]
-        Command::new("python3")
+        let mut command = Command::new("python3");
+        filter_path_entries(&mut command, false);
+        command
     }
 }
 

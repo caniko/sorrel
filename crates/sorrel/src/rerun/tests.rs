@@ -207,7 +207,7 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
         };
         let exec = RerunExecConfig::default();
         for sorter in SorterId::ALL {
-            let command = resolve_sorter_command(sorter, &exec);
+            let command = resolve_sorter_command(sorter, &exec).unwrap();
             assert_eq!(command.get_program(), uv.as_os_str());
             let envs: Vec<_> = command.get_envs().collect();
             for key in ["UV_CONFIG_FILE", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY"] {
@@ -402,7 +402,11 @@ fn job_dir_falls_back_to_xdg_runtime_when_home_cache_is_read_only() {
     let trusted_parent = JobDir::root().unwrap();
     let base = tempfile::tempdir_in(&trusted_parent).unwrap();
     let home = base.path().join("home");
-    let ro_root = home.join(".cache").join("sorrel").join("rerun");
+    let ro_root = if cfg!(target_os = "macos") {
+        home.join("Library/Caches/sorrel/rerun")
+    } else {
+        home.join(".cache/sorrel/rerun")
+    };
     fs::create_dir_all(&ro_root).unwrap();
     fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500)).unwrap();
     let runtime = base.path().join("runtime");
@@ -552,6 +556,80 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
             "PATH={path_value:?} executed local ./uv or ./python3 from CWD"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_explicit_and_automatic_commands_do_not_share_probe_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const MODE: &str = "SORREL_TEST_MIXED_PROBE_MODE";
+    if let Some(mode) = std::env::var_os(MODE) {
+        let exec = RerunExecConfig::default();
+        if mode == "python3" {
+            let explicit = resolve_sorter_command(SorterId::Lupin, &exec).unwrap();
+            let automatic = resolve_sorter_command(SorterId::Simple, &exec).unwrap();
+            assert_eq!(explicit.get_program(), automatic.get_program());
+            assert!(explicit.get_args().eq(automatic.get_args()));
+            assert!(!same_command(&explicit, &automatic));
+        } else if mode == "uv" {
+            let expected_dir = PathBuf::from(std::env::var_os("SORREL_TEST_UV_DIR").unwrap());
+            let shared_uv = python_sidecar_command(None, &[]);
+            assert_eq!(shared_uv.get_program(), expected_dir.join("uv").as_os_str());
+            let envs: Vec<_> = shared_uv.get_envs().collect();
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("PATH"), Some(expected_dir.as_os_str()))),
+                "shared uv launch did not filter relative PATH entries: {envs:?}"
+            );
+        }
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_abs = dir.path().join("empty-abs");
+    fs::create_dir(&empty_abs).unwrap();
+    let mixed_path = std::env::join_paths([Path::new("./rel"), &empty_abs]).unwrap();
+    let run_child = |mode: &str, path: &std::ffi::OsStr, uv_dir: Option<&Path>| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(dir.path())
+            .args([
+                "--exact",
+                "rerun::tests::mixed_explicit_and_automatic_commands_do_not_share_probe_group",
+            ])
+            .env(MODE, mode)
+            .env("PATH", path)
+            .env("SORREL_SORTER_PYTHON_LUPIN", "python3")
+            .env_remove("SORREL_SORTER_PYTHON")
+            .env_remove("SORREL_PYTHON");
+        for sorter in SorterId::ALL {
+            if sorter != SorterId::Lupin {
+                cmd.env_remove(format!(
+                    "SORREL_SORTER_PYTHON_{}",
+                    sorter.as_str().to_ascii_uppercase()
+                ));
+            }
+        }
+        if let Some(uv_dir) = uv_dir {
+            cmd.env("SORREL_TEST_UV_DIR", uv_dir);
+        }
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "mode={mode}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run_child("python3", &mixed_path, None);
+
+    let uv_dir = dir.path().join("uv-bin");
+    fs::create_dir(&uv_dir).unwrap();
+    let uv = uv_dir.join("uv");
+    File::create(&uv).unwrap();
+    fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+    let uv_path = std::env::join_paths([Path::new("./rel"), &uv_dir]).unwrap();
+    run_child("uv", &uv_path, Some(&uv_dir));
 }
 
 #[test]

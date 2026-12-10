@@ -1,9 +1,11 @@
 //! Own the entire sidecar process tree, including workers spawned during startup.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -64,16 +66,15 @@ extern "system" {
     fn ResumeThread(thread: RawHandle) -> u32;
     fn GetCurrentProcess() -> RawHandle;
     fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
-    fn CreateFileW(
+    fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
+    fn SearchPathW(
         path: *const u16,
-        access: u32,
-        share: u32,
-        attributes: *const c_void,
-        disposition: u32,
-        flags: u32,
-        template: RawHandle,
-    ) -> RawHandle;
-    fn GetFileInformationByHandle(handle: RawHandle, info: *mut ByHandleFileInfo) -> i32;
+        filename: *const u16,
+        extension: *const u16,
+        buffer_len: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
     fn LocalFree(ptr: *mut c_void) -> *mut c_void;
 }
 
@@ -107,6 +108,8 @@ extern "system" {
     ) -> u32;
     fn GetAclInformation(acl: *const c_void, info: *mut c_void, len: u32, class: u32) -> i32;
     fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
+    fn IsValidSid(sid: *const c_void) -> i32;
+    fn GetLengthSid(sid: *const c_void) -> u32;
     fn EqualSid(sid1: *const c_void, sid2: *const c_void) -> i32;
 }
 
@@ -115,21 +118,6 @@ struct SecurityAttributes {
     n_length: u32,
     security_descriptor: *mut c_void,
     inherit_handle: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ByHandleFileInfo {
-    file_attributes: u32,
-    creation_time: [u32; 2],
-    last_access_time: [u32; 2],
-    last_write_time: [u32; 2],
-    volume_serial_number: u32,
-    file_size_high: u32,
-    file_size_low: u32,
-    number_of_links: u32,
-    file_index_high: u32,
-    file_index_low: u32,
 }
 
 #[repr(C)]
@@ -148,28 +136,21 @@ struct AceHeader {
     ace_size: u16,
 }
 
-#[repr(C)]
-struct AccessAllowedAce {
-    header: AceHeader,
-    mask: u32,
-    sid_start: u32,
-}
-
 const CREATE_SUSPENDED: u32 = 0x4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const TH32CS_SNAPTHREAD: u32 = 0x4;
 const THREAD_SUSPEND_RESUME: u32 = 0x2;
 const FILE_SHARE_ALL: u32 = 0x7;
-const OPEN_EXISTING: u32 = 3;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const VOLUME_NAME_DOS: u32 = 0x0;
+const VOLUME_NAME_GUID: u32 = 0x1;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER: u32 = 1;
-const TOKEN_OWNER: u32 = 4;
 const SDDL_REVISION_1: u32 = 1;
 const SE_FILE_OBJECT: u32 = 1;
 const OWNER_SECURITY_INFORMATION: u32 = 0x1;
@@ -179,7 +160,12 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
 const INHERIT_ONLY_ACE: u8 = 0x08;
+const FILE_APPEND_DATA: u32 = 0x0004;
 const UNTRUSTED_WRITE_MASK: u32 = 0x500D_0156;
+// Volume root allows Windows' default Authenticated Users FILE_ADD_SUBDIRECTORY
+// (FILE_APPEND_DATA), while still rejecting deletion, child replacement, write,
+// and permission/ownership modification rights.
+const VOLUME_ROOT_REPLACE_MASK: u32 = UNTRUSTED_WRITE_MASK & !FILE_APPEND_DATA;
 
 pub(super) struct Job(OwnedHandle);
 
@@ -340,9 +326,7 @@ fn sid_from_string(s: &str) -> io::Result<LocalPtr> {
 
 struct TrustedSids {
     _user_buf: Vec<u8>,
-    _owner_buf: Vec<u8>,
     user_sid: *const c_void,
-    owner_sid: *const c_void,
     system_sid: LocalPtr,
     admins_sid: LocalPtr,
     trusted_installer_sid: LocalPtr,
@@ -359,10 +343,8 @@ impl TrustedSids {
         // SAFETY: OpenProcessToken succeeded and returned an owned handle.
         let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
         let user_buf = token_sid_buffer(token.as_raw_handle(), TOKEN_USER)?;
-        let owner_buf = token_sid_buffer(token.as_raw_handle(), TOKEN_OWNER)?;
-        // SAFETY: Both TOKEN_USER and TOKEN_OWNER begin with a PSID pointer.
+        // SAFETY: TOKEN_USER begins with a PSID pointer inside `user_buf`.
         let user_sid = unsafe { *user_buf.as_ptr().cast::<*const c_void>() };
-        let owner_sid = unsafe { *owner_buf.as_ptr().cast::<*const c_void>() };
 
         let mut wide_sid: *mut u16 = ptr::null_mut();
         // SAFETY: `user_sid` points inside `user_buf`; output is freed via LocalPtr.
@@ -381,9 +363,7 @@ impl TrustedSids {
 
         Ok(Self {
             _user_buf: user_buf,
-            _owner_buf: owner_buf,
             user_sid,
-            owner_sid,
             system_sid: sid_from_string("S-1-5-18")?,
             admins_sid: sid_from_string("S-1-5-32-544")?,
             trusted_installer_sid: sid_from_string(
@@ -399,19 +379,18 @@ impl TrustedSids {
         }
         let mut candidates = [
             self.user_sid,
-            self.owner_sid,
             self.system_sid.0.cast_const(),
             self.admins_sid.0.cast_const(),
             ptr::null(),
         ];
         if allow_trusted_installer {
-            candidates[4] = self.trusted_installer_sid.0.cast_const();
+            candidates[3] = self.trusted_installer_sid.0.cast_const();
         }
         candidates
             .into_iter()
             .filter(|p| !p.is_null())
             .any(|trusted| {
-                // SAFETY: Both pointers are valid Windows SIDs.
+                // SAFETY: Both pointers are validated Windows SIDs.
                 unsafe { EqualSid(sid, trusted) != 0 }
             })
     }
@@ -424,31 +403,21 @@ impl TrustedSids {
     }
 }
 
-fn open_non_reparse_dir(path: &Path) -> io::Result<OwnedHandle> {
-    let w = wide(path);
-    // SAFETY: `w` is NUL-terminated; flags open directories without following reparse points.
-    let raw = unsafe {
-        CreateFileW(
-            w.as_ptr(),
-            READ_CONTROL,
-            FILE_SHARE_ALL,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    };
-    if raw == -1_isize as RawHandle {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: CreateFileW succeeded and returned a valid handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut info = ByHandleFileInfo::default();
-    // SAFETY: Handle and output struct are valid.
-    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DirRole {
+    VolumeRoot,
+    Ancestor,
+    Leaf,
+}
+
+fn open_non_reparse_dir(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attrs = file.metadata()?.file_attributes();
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -457,19 +426,67 @@ fn open_non_reparse_dir(path: &Path) -> io::Result<OwnedHandle> {
             ),
         ));
     }
-    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
             format!("non-directory in rerun job path {}", path.display()),
         ));
     }
-    Ok(handle)
+    Ok(file)
+}
+
+fn final_path_name(handle: RawHandle, flags: u32) -> io::Result<OsString> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `handle` is live and `buf` has capacity `buf.len()`.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            return Ok(OsString::from_wide(&buf[..len]));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Resolve an explicit bare command using native Windows SearchPathW precedence
+/// (application dir, parent cwd, System32, Windows, parent PATH) before a child
+/// command modifies `PATH`.
+pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
+    let name_w = wide(name);
+    let ext_w = name.extension().is_none().then(|| wide_str(".exe"));
+    let ext_ptr = ext_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `name_w` and optional `ext_ptr` are NUL-terminated UTF-16 strings.
+        let len = unsafe {
+            SearchPathW(
+                ptr::null(),
+                name_w.as_ptr(),
+                ext_ptr,
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if len == 0 {
+            return None;
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        buf.resize(len + 1, 0);
+    }
 }
 
 fn verify_dir_security(
     handle: RawHandle,
     path: &Path,
-    is_leaf: bool,
+    role: DirRole,
     trusted: &TrustedSids,
 ) -> io::Result<()> {
     let mut owner: *mut c_void = ptr::null_mut();
@@ -492,7 +509,12 @@ fn verify_dir_security(
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let _sd_guard = LocalPtr(sd);
-    if !trusted.is_trusted(owner.cast_const(), !is_leaf) {
+    let allow_ti = role != DirRole::Leaf;
+    // SAFETY: `owner` points into the live security descriptor `sd`.
+    if owner.is_null()
+        || unsafe { IsValidSid(owner.cast_const()) } == 0
+        || !trusted.is_trusted(owner.cast_const(), allow_ti)
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("untrusted owner on rerun job path {}", path.display()),
@@ -517,6 +539,7 @@ fn verify_dir_security(
     {
         return Err(io::Error::last_os_error());
     }
+    let sid_offset = size_of::<AceHeader>() + size_of::<u32>();
     for i in 0..acl_info.ace_count {
         let mut ace_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `i < acl_info.ace_count` for this live DACL.
@@ -540,30 +563,85 @@ fn verify_dir_security(
                 ),
             ));
         }
-        // SAFETY: ACCESS_ALLOWED_ACE_TYPE has AccessAllowedAce layout.
-        let ace = unsafe { &*ace_ptr.cast::<AccessAllowedAce>() };
-        let sid = ptr::addr_of!(ace.sid_start).cast::<c_void>();
-        if trusted.is_trusted(sid, !is_leaf) {
-            continue;
+        let ace_size = usize::from(header.ace_size);
+        // An ACCESS_ALLOWED_ACE has 4-byte header + 4-byte mask + at least 8-byte SID header.
+        if ace_size < sid_offset + 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("truncated ACE on rerun job path {}", path.display()),
+            ));
         }
-        if is_leaf {
-            if ace.mask != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "overly permissive DACL on rerun job root {}",
-                        path.display()
-                    ),
-                ));
-            }
-        } else if header.ace_flags & INHERIT_ONLY_ACE == 0 && ace.mask & UNTRUSTED_WRITE_MASK != 0 {
+        let ace_bytes = ace_ptr.cast::<u8>();
+        // SAFETY: `ace_size >= sid_offset + 8`, so mask and SID header bytes are in bounds.
+        let mask =
+            unsafe { ptr::read_unaligned(ace_bytes.add(size_of::<AceHeader>()).cast::<u32>()) };
+        let sub_auth_count = unsafe { usize::from(*ace_bytes.add(sid_offset + 1)) };
+        let Some(min_sid_bytes) = sub_auth_count.checked_mul(4).and_then(|n| n.checked_add(8))
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "writable ancestor DACL on rerun job path {}",
+                    "invalid ACE SID length on rerun job path {}",
                     path.display()
                 ),
             ));
+        };
+        if sid_offset.saturating_add(min_sid_bytes) > ace_size {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("truncated ACE SID on rerun job path {}", path.display()),
+            ));
+        }
+        // Derive the SID pointer directly from `ace_ptr` with full ACE provenance.
+        // SAFETY: `sid_offset + min_sid_bytes <= ace_size`.
+        let sid = unsafe { ace_bytes.add(sid_offset).cast::<c_void>() };
+        // SAFETY: Checked that the SID header and sub-authorities fit inside `ace_size`.
+        if unsafe { IsValidSid(sid) } == 0
+            || sid_offset.saturating_add(unsafe { GetLengthSid(sid) } as usize) > ace_size
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("invalid SID in ACE on rerun job path {}", path.display()),
+            ));
+        }
+        if trusted.is_trusted(sid, allow_ti) {
+            continue;
+        }
+        match role {
+            DirRole::Leaf => {
+                if mask != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "overly permissive DACL on rerun job root {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            DirRole::Ancestor => {
+                if header.ace_flags & INHERIT_ONLY_ACE == 0 && mask & UNTRUSTED_WRITE_MASK != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "writable ancestor DACL on rerun job path {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            DirRole::VolumeRoot => {
+                if header.ace_flags & INHERIT_ONLY_ACE == 0 && mask & VOLUME_ROOT_REPLACE_MASK != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replaceable volume root DACL on rerun job path {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -608,8 +686,66 @@ fn create_private_dir_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
+    let mut components = root.components();
+    let prefix = match components.next() {
+        Some(Component::Prefix(p)) => p,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "rerun job path {} must have a local drive prefix",
+                    root.display()
+                ),
+            ));
+        }
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("rerun job path {} must be rooted", root.display()),
+        ));
+    }
+    let mut drive_root = PathBuf::from(prefix.as_os_str());
+    drive_root.push(std::path::MAIN_SEPARATOR_STR);
+    let handle = open_non_reparse_dir(&drive_root)?;
+    let guid_path = final_path_name(handle.as_raw_handle(), VOLUME_NAME_GUID)?;
+    let guid_str = guid_path.to_string_lossy();
+    if !guid_str.starts_with(r"\\?\Volume{") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("rerun job path {} is not on a local volume", root.display()),
+        ));
+    }
+    let dos_path = final_path_name(handle.as_raw_handle(), VOLUME_NAME_DOS)?;
+    let dos_str = dos_path.to_string_lossy();
+    let Some(stripped) = dos_str.strip_prefix(r"\\?\") else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "rerun job path {} has an unverifiable backing path",
+                root.display()
+            ),
+        ));
+    };
+    let mut expanded = PathBuf::from(stripped);
+    for rest in components {
+        match rest {
+            Component::CurDir => continue,
+            Component::Normal(part) => expanded.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("invalid component in rerun job path {}", root.display()),
+                ));
+            }
+        }
+    }
+    Ok(expanded)
+}
+
 pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
-    let root = std::path::absolute(root)?;
+    let root = expand_substituted_drive(&std::path::absolute(root)?)?;
     let trusted = TrustedSids::current()?;
     let components: Vec<Component<'_>> = root.components().collect();
     let mut resolved = PathBuf::new();
@@ -631,8 +767,13 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
             }
             Component::RootDir => {
                 resolved.push(component.as_os_str());
-                // Check volume root is a real directory and not a reparse point.
-                let _ = open_non_reparse_dir(&resolved)?;
+                let handle = open_non_reparse_dir(&resolved)?;
+                verify_dir_security(
+                    handle.as_raw_handle(),
+                    &resolved,
+                    DirRole::VolumeRoot,
+                    &trusted,
+                )?;
                 continue;
             }
             Component::Normal(_) => {}
@@ -646,13 +787,19 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
             }
             Err(err) => return Err(err),
         };
-        verify_dir_security(handle.as_raw_handle(), &candidate, is_leaf, &trusted)?;
+        let role = if is_leaf {
+            DirRole::Leaf
+        } else {
+            DirRole::Ancestor
+        };
+        verify_dir_security(handle.as_raw_handle(), &candidate, role, &trusted)?;
         resolved = candidate;
     }
 
     if let Some(start) = missing_from {
         let sddl = trusted.private_sddl();
-        for component in &components[start..] {
+        for (offset, component) in components[start..].iter().enumerate() {
+            let is_leaf = start + offset + 1 == components.len();
             match component {
                 Component::CurDir => continue,
                 Component::Normal(part) => {
@@ -662,6 +809,15 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
                         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                         Err(err) => return Err(err),
                     }
+                    // Verify every newly created or concurrently existing component
+                    // before descending into it.
+                    let handle = open_non_reparse_dir(&resolved)?;
+                    let role = if is_leaf {
+                        DirRole::Leaf
+                    } else {
+                        DirRole::Ancestor
+                    };
+                    verify_dir_security(handle.as_raw_handle(), &resolved, role, &trusted)?;
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(io::Error::new(
@@ -674,6 +830,6 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
     }
 
     let handle = open_non_reparse_dir(&resolved)?;
-    verify_dir_security(handle.as_raw_handle(), &resolved, true, &trusted)?;
+    verify_dir_security(handle.as_raw_handle(), &resolved, DirRole::Leaf, &trusted)?;
     Ok(resolved)
 }
