@@ -188,7 +188,7 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
     // Isolate PATH and interpreter overrides from the parallel test harness.
     const CHILD: &str = "SORREL_TEST_UV_FALLBACK";
     if let Some(uv) = std::env::var_os(CHILD) {
-        let shared = python_sidecar_command(None, &[]);
+        let shared = python_sidecar_command(None, &[]).unwrap();
         assert_eq!(shared.get_program(), uv.as_os_str());
         assert_eq!(
             shared
@@ -467,7 +467,7 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
 
     const CHILD: &str = "SORREL_TEST_EMPTY_PATH_SPAWN";
     if std::env::var_os(CHILD).is_some() {
-        let mut cmd = python_sidecar_command(None, &[]);
+        let mut cmd = python_sidecar_command(None, &[]).unwrap();
         match cmd.arg("--version").output() {
             Ok(out) => assert!(out.status.success(), "{out:?}"),
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}"),
@@ -508,7 +508,7 @@ fn path_executable_skips_inaccessible_entries_and_empty_path() {
     fs::write(&working_wrapper, "#!/bin/sh\necho ok\n").unwrap();
     fs::set_permissions(&broken_shebang, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&working_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut bare = python_sidecar_command(Some(Path::new("broken-wrapper")), &[]);
+    let mut bare = python_sidecar_command(Some(Path::new("broken-wrapper")), &[]).unwrap();
     bare.env("PATH", &search);
     let bare_out = bare.output().unwrap();
     assert!(
@@ -574,7 +574,7 @@ fn mixed_explicit_and_automatic_commands_do_not_share_probe_group() {
             assert!(!same_command(&explicit, &automatic));
         } else if mode == "uv" {
             let expected_dir = PathBuf::from(std::env::var_os("SORREL_TEST_UV_DIR").unwrap());
-            let shared_uv = python_sidecar_command(None, &[]);
+            let shared_uv = python_sidecar_command(None, &[]).unwrap();
             assert_eq!(shared_uv.get_program(), expected_dir.join("uv").as_os_str());
             let envs: Vec<_> = shared_uv.get_envs().collect();
             assert!(

@@ -67,14 +67,8 @@ extern "system" {
     fn GetCurrentProcess() -> RawHandle;
     fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
     fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
-    fn SearchPathW(
-        path: *const u16,
-        filename: *const u16,
-        extension: *const u16,
-        buffer_len: u32,
-        buffer: *mut u16,
-        file_part: *mut *mut u16,
-    ) -> u32;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn LocalFree(ptr: *mut c_void) -> *mut c_void;
 }
 
@@ -435,7 +429,7 @@ fn open_non_reparse_dir(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn final_path_name(handle: RawHandle, flags: u32) -> io::Result<OsString> {
+fn final_path_name_wide(handle: RawHandle, flags: u32) -> io::Result<Vec<u16>> {
     let mut buf = vec![0u16; 260];
     loop {
         // SAFETY: `handle` is live and `buf` has capacity `buf.len()`.
@@ -446,41 +440,69 @@ fn final_path_name(handle: RawHandle, flags: u32) -> io::Result<OsString> {
         }
         let len = len as usize;
         if len < buf.len() {
-            return Ok(OsString::from_wide(&buf[..len]));
+            buf.truncate(len);
+            return Ok(buf);
         }
         buf.resize(len + 1, 0);
     }
 }
 
-/// Resolve an explicit bare command using native Windows SearchPathW precedence
-/// (application dir, parent cwd, System32, Windows, parent PATH) before a child
-/// command modifies `PATH`.
-pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
-    let name_w = wide(name);
-    let ext_w = name.extension().is_none().then(|| wide_str(".exe"));
-    let ext_ptr = ext_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+fn query_windows_dir(fetch: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
     let mut buf = vec![0u16; 260];
     loop {
-        // SAFETY: `name_w` and optional `ext_ptr` are NUL-terminated UTF-16 strings.
-        let len = unsafe {
-            SearchPathW(
-                ptr::null(),
-                name_w.as_ptr(),
-                ext_ptr,
-                buf.len() as u32,
-                buf.as_mut_ptr(),
-                ptr::null_mut(),
-            )
-        };
+        // SAFETY: `buf` has capacity `buf.len()`.
+        let len = unsafe { fetch(buf.as_mut_ptr(), buf.len() as u32) } as usize;
         if len == 0 {
             return None;
         }
-        let len = len as usize;
         if len < buf.len() {
             return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
         }
         buf.resize(len + 1, 0);
     }
+}
+
+/// Resolve an explicit bare command matching Rust's Windows inherited-PATH
+/// lookup order (application dir, System32, Windows\System, Windows, then
+/// non-empty parent PATH entries — never implicit CWD) before rewriting child PATH.
+pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(sys) = query_windows_dir(GetSystemDirectoryW) {
+        dirs.push(sys);
+    }
+    if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
+        dirs.push(win.join("System"));
+        dirs.push(win);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.as_os_str().is_empty() {
+                if let Ok(abs) = std::path::absolute(dir) {
+                    dirs.push(abs);
+                }
+            }
+        }
+    }
+    let mut candidates = vec![name.as_os_str().to_os_string()];
+    if name.extension().is_none() {
+        let mut with_exe = name.as_os_str().to_os_string();
+        with_exe.push(".exe");
+        candidates.push(with_exe);
+    }
+    for dir in dirs {
+        for candidate in &candidates {
+            let file = dir.join(candidate);
+            if file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Some(file);
+            }
+        }
+    }
+    None
 }
 
 fn verify_dir_security(
@@ -686,6 +708,10 @@ fn create_private_dir_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn wide_units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
 fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
     let mut components = root.components();
     let prefix = match components.next() {
@@ -709,17 +735,21 @@ fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
     let mut drive_root = PathBuf::from(prefix.as_os_str());
     drive_root.push(std::path::MAIN_SEPARATOR_STR);
     let handle = open_non_reparse_dir(&drive_root)?;
-    let guid_path = final_path_name(handle.as_raw_handle(), VOLUME_NAME_GUID)?;
-    let guid_str = guid_path.to_string_lossy();
-    if !guid_str.starts_with(r"\\?\Volume{") {
+    let guid_wide = final_path_name_wide(handle.as_raw_handle(), VOLUME_NAME_GUID)?;
+    if !guid_wide.starts_with(&wide_units(r"\\?\Volume{")) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("rerun job path {} is not on a local volume", root.display()),
         ));
     }
-    let dos_path = final_path_name(handle.as_raw_handle(), VOLUME_NAME_DOS)?;
-    let dos_str = dos_path.to_string_lossy();
-    let Some(stripped) = dos_str.strip_prefix(r"\\?\") else {
+    let dos_wide = final_path_name_wide(handle.as_raw_handle(), VOLUME_NAME_DOS)?;
+    let extended_prefix = wide_units(r"\\?\");
+    if !dos_wide.starts_with(&extended_prefix)
+        || dos_wide.len() < extended_prefix.len() + 3
+        || !u8::try_from(dos_wide[extended_prefix.len()]).is_ok_and(|b| b.is_ascii_alphabetic())
+        || dos_wide[extended_prefix.len() + 1] != u16::from(b':')
+        || dos_wide[extended_prefix.len() + 2] != u16::from(b'\\')
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -727,12 +757,25 @@ fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
                 root.display()
             ),
         ));
-    };
-    let mut expanded = PathBuf::from(stripped);
+    }
+    let mut expanded = PathBuf::from(OsString::from_wide(&dos_wide[extended_prefix.len()..]));
     for rest in components {
         match rest {
             Component::CurDir => continue,
-            Component::Normal(part) => expanded.push(part),
+            Component::Normal(part) => {
+                // Reject drive-qualified components or ADS syntax so push cannot
+                // replace or reparse the verified backing volume path.
+                if part.encode_wide().any(|unit| unit == u16::from(b':')) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "invalid colon in rerun job path component {}",
+                            root.display()
+                        ),
+                    ));
+                }
+                expanded.push(part);
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -750,6 +793,7 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
     let components: Vec<Component<'_>> = root.components().collect();
     let mut resolved = PathBuf::new();
     let mut missing_from = None;
+    let mut checked_volume_root = false;
 
     for (index, component) in components.iter().enumerate() {
         let is_leaf = index + 1 == components.len();
@@ -774,9 +818,20 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
                     DirRole::VolumeRoot,
                     &trusted,
                 )?;
+                checked_volume_root = true;
                 continue;
             }
-            Component::Normal(_) => {}
+            Component::Normal(_) => {
+                if !checked_volume_root {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "unrooted rerun job path {} skipped volume root check",
+                            root.display()
+                        ),
+                    ));
+                }
+            }
         }
         let candidate = resolved.join(component.as_os_str());
         let handle = match open_non_reparse_dir(&candidate) {

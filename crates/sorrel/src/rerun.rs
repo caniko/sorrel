@@ -113,7 +113,8 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Result<Co
     uv_args.extend(["--no-config", "--no-project"]);
     uv_args.extend_from_slice(sorter_uv_args);
     let explicit_python = python.is_some();
-    let mut command = python_sidecar_command(python.as_deref().map(Path::new), &uv_args);
+    let mut command = python_sidecar_command(python.as_deref().map(Path::new), &uv_args)
+        .context("locate rerun sidecar (install uv or set SORREL_PYTHON)")?;
     if explicit_python {
         command = pin_explicit_path(command)?;
     } else if command.get_args().next().is_some_and(|arg| arg == "run") {
@@ -151,8 +152,8 @@ fn pin_explicit_path(mut command: Command) -> Result<Command> {
         return Ok(command);
     }
     // On Windows, setting child `PATH` shifts bare-name lookup from application/
-    // system-first to PATH-first. Resolve a bare explicit launcher using native
-    // SearchPathW precedence before rewriting child `PATH`.
+    // system-first to PATH-first. Resolve a bare explicit launcher using Rust's
+    // inherited-PATH lookup order before rewriting child `PATH`.
     #[cfg(windows)]
     {
         let program = Path::new(command.get_program());

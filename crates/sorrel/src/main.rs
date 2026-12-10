@@ -1734,14 +1734,17 @@ fn command_for_executable(path: &Path) -> std::process::Command {
 }
 
 /// Prefer an explicit interpreter, then uv's script environment, then Python on PATH.
-fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std::process::Command {
+fn python_sidecar_command(
+    override_path: Option<&Path>,
+    uv_args: &[&str],
+) -> std::io::Result<std::process::Command> {
     use std::process::Command;
 
     if let Some(path) = override_path {
-        return command_for_executable(path);
+        return Ok(command_for_executable(path));
     }
     if let Some(python) = std::env::var_os("SORREL_PYTHON") {
-        return command_for_executable(Path::new(&python));
+        return Ok(command_for_executable(Path::new(&python)));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
@@ -1749,29 +1752,33 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
         let mut command = Command::new(uv);
         command.args(["run", "--script"]).args(uv_args);
         filter_path_entries(&mut command, false);
-        return command;
+        return Ok(command);
     }
     if cfg!(windows) {
         if let Some(launcher) = path_executable(&path, "py.exe") {
             let mut command = Command::new(launcher);
             command.arg("-3");
             filter_path_entries(&mut command, false);
-            return command;
+            return Ok(command);
         }
         // On Windows, bare `python.exe` lets Rust fall back to the parent PATH
         // (including relative entries). Resolve strictly from absolute PATH
-        // entries or fail with NotFound rather than searching caller-relative dirs.
-        let program = path_executable(&path, "python.exe")
-            .unwrap_or_else(|| PathBuf::from(r"\sorrel-python-not-found.exe"));
+        // entries or fail with NotFound without spawning.
+        let Some(program) = path_executable(&path, "python.exe") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no uv.exe, py.exe, or python.exe found in absolute PATH directories (install uv or set SORREL_PYTHON)",
+            ));
+        };
         let mut command = Command::new(program);
         filter_path_entries(&mut command, false);
-        command
+        Ok(command)
     } else {
         // Automatic discovery searches only absolute PATH entries (or _CS_PATH
         // when none exist) and preserves native execvpe continuation on ENOENT.
         let mut command = Command::new("python3");
         filter_path_entries(&mut command, false);
-        command
+        Ok(command)
     }
 }
 
@@ -1833,7 +1840,8 @@ fn run_auto_sidecar(open: &OpenArgs, out: &Path, flags: &[String]) -> Result<()>
 
     // One prompt source with the MCP `review` prompt; a path override is resolved to text.
     let (rubric, _) = serve::effective_prompts()?;
-    let mut cmd = python_sidecar_command(None, &[]);
+    let mut cmd = python_sidecar_command(None, &[])
+        .context("locate the sorrel_auto.py sidecar (install uv, or set SORREL_PYTHON)")?;
     log::info!("running the SpikeInterface pipeline (first run computes the analyzer; slow)");
     let status = cmd
         .args(&args)
