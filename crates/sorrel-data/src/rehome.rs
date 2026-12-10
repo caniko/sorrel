@@ -14,9 +14,11 @@ use sorrel_compute::rehome::{
     TemplateParams, TemporalStatus,
 };
 use sorrel_compute::RefractoryParams;
-use sorrel_io::probeinterface::ProbeGeometry;
 use sorrel_io::{ClusterId, DataProvider, HasGeometry, SampleIndex, SessionSpan};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::Path;
 
 pub use sorrel_compute::rehome::{
     RehomeScoreParams as RehomeScoreConfig, RehomeTemporalParams as TemporalCheckConfig,
@@ -348,7 +350,7 @@ impl Train {
 struct Candidate {
     info: ShortlistedCandidate,
     train: Train,
-    references: Vec<(usize, Option<Vec<f32>>)>,
+    references: IndexedSnippets,
 }
 
 /// Owned input to scoring; contains no provider or session guard.
@@ -362,14 +364,15 @@ pub struct RehomeSnapshot {
     donor_train: Train,
     candidates: Vec<Candidate>,
     basis_set: RehomeBasisSet,
-    raw: RawEvidence,
+    waveforms: WaveformEvidence,
 }
 
-struct RawEvidence {
+struct WaveformEvidence {
     status: WaveformStatus,
     pool: Vec<u32>,
     comparison: Vec<usize>,
-    donors: Vec<Option<Vec<f32>>>,
+    donors: Vec<Option<Snippet>>,
+    noise_mad: Option<Vec<f32>>,
     window: Window,
     highpassed: bool,
 }
@@ -460,7 +463,7 @@ pub(crate) struct Contact {
     pub(crate) shank: Option<u32>,
 }
 
-pub(crate) fn probe_path<P: DataProvider>(session: &Session<P>) -> Option<std::path::PathBuf> {
+fn probe_path<P: DataProvider>(session: &Session<P>) -> Option<std::path::PathBuf> {
     [session.provider.phy_dir(), session.cache_dataset_dir()]
         .into_iter()
         .flatten()
@@ -470,59 +473,164 @@ pub(crate) fn probe_path<P: DataProvider>(session: &Session<P>) -> Option<std::p
         .find(|path| path.is_file())
 }
 
-fn contacts<P: DataProvider + HasGeometry>(session: &Session<P>) -> Result<Vec<Contact>, String> {
+#[derive(Deserialize)]
+struct ProbeGroup {
+    probes: Vec<Probe>,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    si_units: Option<String>,
+    contact_positions: Vec<Vec<f32>>,
+    device_channel_indices: Option<Vec<i64>>,
+    shank_ids: Option<Vec<serde_json::Value>>,
+}
+
+fn probe_contacts(
+    path: &Path,
+    n_channels: usize,
+    assume_single_shank: bool,
+) -> Result<Vec<Contact>, String> {
+    let error = |message: &str| format!("{}: {message}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| error(&e.to_string()))?;
+    let group: ProbeGroup = serde_json::from_slice(&bytes).map_err(|e| error(&e.to_string()))?;
+    let mut out = Vec::new();
+    let single_probe = group.probes.len() == 1;
+    if group.probes.is_empty() {
+        return Err(error("no probes"));
+    }
+    let numeric_id = |id: &serde_json::Value| {
+        id.as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| u32::try_from(id.as_u64()?).ok())
+            .filter(|&id| id != u32::MAX)
+    };
+    // Keep numeric IDs unless two probes reuse one. Reserve all original IDs
+    // before allocating replacements so an earlier probe can't steal one.
+    let reserved: Option<BTreeSet<_>> = group
+        .probes
+        .iter()
+        .filter_map(|probe| probe.shank_ids.as_ref())
+        .flatten()
+        .filter(|id| id.as_str() != Some(""))
+        .map(numeric_id)
+        .collect();
+    let mut used_numeric = BTreeSet::new();
+    let mut available_ids =
+        (0..u32::MAX).filter(|id| reserved.as_ref().is_none_or(|ids| !ids.contains(id)));
+    for probe in group.probes {
+        let n = probe.contact_positions.len();
+        if n == 0
+            || n > 4096
+            || probe.si_units.as_deref().is_some_and(|u| u != "um")
+            || probe
+                .device_channel_indices
+                .as_ref()
+                .map_or(!single_probe || n != n_channels, |v| v.len() != n)
+            || probe.shank_ids.as_ref().is_some_and(|v| v.len() != n)
+        {
+            return Err(error(
+                "inconsistent contact positions, device map, shank ids, or position units",
+            ));
+        }
+        let mut assigned_numeric = BTreeMap::new();
+        let mut assigned_named = BTreeMap::new();
+        for (i, position) in probe.contact_positions.into_iter().enumerate() {
+            let raw = probe
+                .device_channel_indices
+                .as_ref()
+                .map_or(i as i64, |cols| cols[i]);
+            if raw == -1 || raw == i64::from(u32::MAX) {
+                continue;
+            }
+            let raw = u32::try_from(raw).map_err(|_| error("invalid device channel index"))?;
+            let [x, y, ..] = position.as_slice() else {
+                return Err(error("missing contact coordinates"));
+            };
+            if !x.is_finite() || !y.is_finite() {
+                return Err(error("non-finite contact coordinates"));
+            }
+            let shank = match probe.shank_ids.as_ref().map(|ids| &ids[i]) {
+                None if single_probe && assume_single_shank => Some(0),
+                None => None,
+                Some(id) if id.as_str() == Some("") => None,
+                Some(id) if reserved.is_some() => {
+                    let id = numeric_id(id).expect("all nonempty shank IDs are numeric");
+                    Some(*assigned_numeric.entry(id).or_insert_with(|| {
+                        if used_numeric.insert(id) {
+                            id
+                        } else {
+                            available_ids.next().expect("shank IDs are not exhausted")
+                        }
+                    }))
+                }
+                Some(id) => {
+                    let key = if let Some(name) = id.as_str() {
+                        Cow::Borrowed(name)
+                    } else {
+                        Cow::Owned(
+                            id.as_u64()
+                                .ok_or_else(|| error("invalid shank id"))?
+                                .to_string(),
+                        )
+                    };
+                    Some(*assigned_named.entry(key).or_insert_with(|| {
+                        available_ids.next().expect("shank IDs are not exhausted")
+                    }))
+                }
+            };
+            out.push(Contact {
+                raw,
+                xy: Some([*x, *y]),
+                shank,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn contacts<P: DataProvider + HasGeometry>(
+    session: &Session<P>,
+    assume_single_shank: bool,
+) -> Result<Vec<Contact>, String> {
     let p = &session.provider;
     let nc = p.n_channels() as usize;
-    let probe_path = probe_path(session);
-    let probe = probe_path
-        .as_ref()
-        .map(ProbeGeometry::read)
-        .transpose()
-        .map_err(|e| format!("probe geometry: {e:#}"))?;
-    let (xy, shanks, map) = match &probe {
-        Some(g) => (
-            g.channel_positions.as_slice(),
-            g.channel_shanks.as_slice(),
-            g.channel_map.as_slice(),
-        ),
-        None => (p.channel_positions(), p.channel_shanks(), p.channel_map()),
+    let out = if let Some(path) = probe_path(session) {
+        probe_contacts(&path, nc, assume_single_shank)?
+    } else {
+        let (map, shanks, xy) = (p.channel_map(), p.channel_shanks(), p.channel_positions());
+        let n = if map.is_empty() { nc } else { map.len() };
+        if n > 4096
+            || (!xy.is_empty() && xy.len() != n)
+            || (!shanks.is_empty() && shanks.len() != n)
+        {
+            return Err("inconsistent provider contact, shank, or channel map lengths".into());
+        }
+        (0..n)
+            .filter_map(|i| {
+                let raw = map.get(i).map_or(i as u32, |id| id.0);
+                (raw != u32::MAX).then(|| Contact {
+                    raw,
+                    xy: xy
+                        .get(i)
+                        .copied()
+                        .filter(|pos| pos.iter().all(|v| v.is_finite())),
+                    shank: shanks
+                        .get(i)
+                        .copied()
+                        .or_else(|| (assume_single_shank && !xy.is_empty()).then_some(0))
+                        .filter(|&s| s != u32::MAX),
+                })
+            })
+            .collect()
     };
-    let n = if !map.is_empty() { map.len() } else { nc };
-    if n > 4096
-        || nc > 4096
-        || (!xy.is_empty() && xy.len() != n)
-        || (!shanks.is_empty() && shanks.len() != n)
+    let mut used = BTreeSet::new();
+    if nc > 4096
+        || out
+            .iter()
+            .any(|c| c.raw as usize >= nc || !used.insert(c.raw))
     {
-        return Err("inconsistent re-home probe channel geometry".into());
-    }
-    let mut seen = vec![false; nc];
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let raw = map.get(i).map_or(i as u32, |id| id.0);
-        if raw == u32::MAX {
-            continue;
-        }
-        let Some(seen) = seen.get_mut(raw as usize) else {
-            return Err(format!(
-                "probe contact {i} maps to nonexistent raw channel {raw}"
-            ));
-        };
-        if std::mem::replace(seen, true) {
-            return Err(format!("multiple probe contacts map to raw channel {raw}"));
-        }
-        out.push(Contact {
-            raw,
-            xy: xy
-                .get(i)
-                .copied()
-                .filter(|v| v.iter().all(|x| x.is_finite())),
-            // HasGeometry's documented default is single-shank. Require
-            // actual contact metadata, not just a count of ADC inputs.
-            shank: shanks
-                .get(i)
-                .copied()
-                .or_else(|| (!xy.is_empty()).then_some(0)),
-        });
+        return Err("probe mapping has an out-of-bounds or duplicate raw column".into());
     }
     Ok(out)
 }
@@ -820,9 +928,9 @@ fn scan_shortlist<P: DataProvider>(
     })
 }
 
-/// Capture live rows and raw samples while the session is stable. Trace
-/// reads and brief spatial anchors happen here; CMR, filtering, calibration,
-/// row scoring and temporal checks run in [`analyze_rehome`] after release.
+/// Capture live rows and preprocessed comparison snippets while the session is
+/// stable. Template fitting, calibration, row scoring and temporal checks run
+/// in [`analyze_rehome`] after release.
 pub fn capture_rehome_snapshot<P>(
     session: &Session<P>,
     donor: ClusterId,
@@ -850,17 +958,25 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
     let rate = p.sample_rate();
     let highpassed = p.raw_file().is_some_and(|raw| raw.hp_filtered);
     let window = config.window(rate, highpassed)?;
-    let mut raw = RawEvidence {
-        status: WaveformStatus::Unavailable(if p.stored_snippet_window().is_some() {
-            "stored snippets lack a verified common channel, gain, reference, filter and alignment contract"
-        } else {
-            "no continuous trace or verified stored snippets"
-        }.into()),
-        pool: Vec::new(), comparison: Vec::new(), donors: Vec::new(), window, highpassed,
+    let mut waveforms = WaveformEvidence {
+        status: WaveformStatus::Unavailable(
+            if p.stored_snippet_window().is_some() {
+                "stored snippets lack a verified common channel, gain, reference, filter and alignment contract"
+            } else {
+                "no continuous trace or verified stored snippets"
+            }
+            .into(),
+        ),
+        pool: Vec::new(),
+        comparison: Vec::new(),
+        donors: Vec::new(),
+        noise_mad: None,
+        window,
+        highpassed,
     };
     let times = session.spike_times(donor);
     let geometry = if p.has_trace() {
-        contacts(session)?
+        contacts(session, true)?
     } else {
         Vec::new()
     };
@@ -885,31 +1001,37 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
             .filter(|(_, c)| c.shank == Some(shank))
         {
             if wanted.contains(&i) {
-                raw.comparison.push(raw.pool.len());
+                waveforms.comparison.push(waveforms.pool.len());
             }
-            raw.pool.push(contact.raw);
+            waveforms.pool.push(contact.raw);
         }
     }
     let mut remaining = SNAPSHOT_ELEMENTS;
-    let comparable = raw.pool.len() >= 2 && !raw.comparison.is_empty();
+    let comparable = waveforms.pool.len() >= 2 && !waveforms.comparison.is_empty();
     let anchors_pending = pending;
     if p.has_trace() {
-        raw.status = if comparable {
+        waveforms.status = if comparable {
             WaveformStatus::Usable
         } else {
             WaveformStatus::Unavailable("no verified common shank reference pool".into())
         };
     }
+    let high_pass = HighPass {
+        sample_rate: rate,
+        cutoff_hz: config.high_pass_hz,
+        phase: HighPassPhase::ZeroPhase,
+    };
     let mut candidates = Vec::with_capacity(shortlist.len());
     for (info, _) in shortlist {
         let id = info.cluster;
         let train = Train::capture(session, id);
         let references = if comparable && info.comparable_shank && !anchors_pending {
-            capture_windows(
+            capture_snippets(
                 p,
                 strata(train.times.len(), config.max_reference_spikes),
                 &train.times,
-                &raw,
+                &waveforms,
+                high_pass,
                 &mut remaining,
                 &mut pending,
             )?
@@ -923,16 +1045,29 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         });
     }
     if comparable && !anchors_pending {
-        raw.donors = capture_windows(p, 0..times.len(), times, &raw, &mut remaining, &mut pending)?
-            .into_iter()
-            .map(|(_, samples)| samples)
-            .collect();
+        waveforms.donors = capture_snippets(
+            p,
+            0..times.len(),
+            times,
+            &waveforms,
+            high_pass,
+            &mut remaining,
+            &mut pending,
+        )?
+        .into_iter()
+        .map(|(_, snippet)| snippet)
+        .collect();
     }
     if pending {
-        raw.status = WaveformStatus::PendingRemote;
-        raw.donors.clear();
+        waveforms.status = WaveformStatus::PendingRemote;
+        waveforms.donors.clear();
         for candidate in &mut candidates {
             candidate.references.clear();
+        }
+    } else if waveforms.status == WaveformStatus::Usable {
+        waveforms.noise_mad = estimate_snapshot_noise(&waveforms, &candidates, config.noise_floor);
+        if waveforms.noise_mad.is_none() {
+            waveforms.status = WaveformStatus::Unavailable("no usable waveform baseline".into());
         }
     }
     let basis_set = RehomeBasisSet::capture(
@@ -951,37 +1086,50 @@ pub(crate) fn capture_with_labels<P: DataProvider + HasGeometry>(
         donor_train: Train::capture(session, donor),
         candidates,
         basis_set,
-        raw,
+        waveforms,
     })
 }
 
-type IndexedWindows = Vec<(usize, Option<Vec<f32>>)>;
+type Snippet = Box<[f32]>;
+type IndexedSnippets = Vec<(usize, Option<Snippet>)>;
 
-fn capture_windows<P: DataProvider>(
+fn capture_snippets<P: DataProvider>(
     p: &P,
-    indices: impl ExactSizeIterator<Item = usize>,
+    mut indices: impl ExactSizeIterator<Item = usize>,
     times: &[SampleIndex],
-    raw: &RawEvidence,
+    waveforms: &WaveformEvidence,
+    high_pass: HighPass,
     remaining: &mut usize,
     pending: &mut bool,
-) -> Result<IndexedWindows, String> {
-    let requests: Vec<_> = indices
-        .map(|i| (i, raw.window.request(times[i], p.n_samples().0)))
-        .collect();
-    let per_window = raw.window.frames() * raw.pool.len();
-    let elements = requests
-        .iter()
-        .filter(|(_, w)| w.is_some())
-        .count()
-        .saturating_mul(per_window);
-    *remaining = remaining.checked_sub(elements).ok_or(
-        "re-home capture exceeds the raw snapshot budget; narrow the snippet or settling window",
-    )?;
-    let mut out = Vec::with_capacity(requests.len());
-    for batch in requests.chunks(256) {
-        let windows: Vec<_> = batch.iter().filter_map(|&(_, w)| w).collect();
+) -> Result<IndexedSnippets, String> {
+    const BATCH_SIZE: usize = 256;
+    let snippet = waveforms.window.snippet();
+    let per_snippet = snippet.len() * waveforms.comparison.len();
+    let n_channels = p.n_channels();
+    let n_samples = p.n_samples().0;
+    let full_shank = waveforms.pool.iter().copied().eq(0..n_channels);
+    let capacity = indices.len().min(BATCH_SIZE);
+    let mut batch = Vec::with_capacity(capacity);
+    let mut windows = Vec::with_capacity(capacity);
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        batch.extend(
+            indices
+                .by_ref()
+                .take(BATCH_SIZE)
+                .map(|i| (i, waveforms.window.request(times[i], n_samples))),
+        );
+        if batch.is_empty() {
+            break;
+        }
+        windows.clear();
+        windows.extend(batch.iter().filter_map(|&(_, w)| w));
+        *remaining = remaining
+            .checked_sub(windows.len() * per_snippet)
+            .ok_or("re-home comparison snippets exceed the snapshot budget")?;
         p.prefetch(&windows);
-        for &(i, request) in batch {
+        for &(i, request) in &batch {
             let samples = if let Some((start, len)) = request {
                 let Some(values) = read_window(p, start, len)? else {
                     *pending = true;
@@ -989,16 +1137,23 @@ fn capture_windows<P: DataProvider>(
                     out.push((i, None));
                     continue;
                 };
-                if raw.pool.iter().copied().eq(0..p.n_channels()) {
-                    Some(values)
+                let shank = if full_shank {
+                    values
                 } else {
-                    Some(
-                        values
-                            .chunks_exact(p.n_channels() as usize)
-                            .flat_map(|frame| raw.pool.iter().map(|&ch| frame[ch as usize]))
-                            .collect(),
-                    )
-                }
+                    values
+                        .chunks_exact(n_channels as usize)
+                        .flat_map(|frame| waveforms.pool.iter().map(|&ch| frame[ch as usize]))
+                        .collect()
+                };
+                preprocess_shank_window_and_slice(
+                    &shank,
+                    waveforms.pool.len(),
+                    &waveforms.comparison,
+                    snippet.clone(),
+                    Some(high_pass),
+                    waveforms.highpassed,
+                )
+                .map(Vec::into_boxed_slice)
             } else {
                 None
             };
@@ -1006,6 +1161,30 @@ fn capture_windows<P: DataProvider>(
         }
     }
     Ok(out)
+}
+
+fn estimate_snapshot_noise(
+    waveforms: &WaveformEvidence,
+    candidates: &[Candidate],
+    noise_floor: f32,
+) -> Option<Vec<f32>> {
+    // Use the outer pre-event baseline, not the waveform trough or settling frames.
+    let nc = waveforms.comparison.len();
+    let baseline_width = (waveforms.window.pre / 2).max(1) * nc;
+    let baseline: Vec<_> = candidates
+        .iter()
+        .flat_map(|c| c.references.iter().filter_map(|(_, v)| v.as_deref()))
+        .chain(
+            waveforms
+                .donors
+                .iter()
+                .flatten()
+                .take(64)
+                .map(|v| v.as_ref()),
+        )
+        .flat_map(|v| v[..baseline_width].iter().copied())
+        .collect();
+    estimate_channel_noise_mad(&baseline, nc, noise_floor)
 }
 
 /// Capture then analyze without a host. Call capture and analyze separately
@@ -1189,7 +1368,7 @@ fn build_rehome<P: DataProvider>(
 
 /// Score a coherent snapshot without accessing the provider or taking a session lock.
 pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
-    let raw = &snapshot.raw;
+    let waveforms = &snapshot.waveforms;
     let config = &snapshot.config;
     let mut report = RehomeReport {
         donor: snapshot.donor,
@@ -1197,19 +1376,23 @@ pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
         provenance: serde_json::json!({
             "trace": snapshot.trace_provenance,
             "sample_rate_hz": snapshot.rate,
-            "input_highpassed": raw.highpassed,
+            "input_highpassed": waveforms.highpassed,
             "reference": "shank_median",
-            "applied_high_pass_hz": (!raw.highpassed).then_some(config.high_pass_hz),
-            "window_pre_samples": raw.window.pre,
-            "window_post_samples": raw.window.post,
-            "filter_settling_samples": raw.window.margin,
+            "applied_high_pass_hz": (!waveforms.highpassed).then_some(config.high_pass_hz),
+            "window_pre_samples": waveforms.window.pre,
+            "window_post_samples": waveforms.window.post,
+            "filter_settling_samples": waveforms.window.margin,
             "config": config,
         }),
         shortlist: snapshot.candidates.iter().map(|c| c.info.clone()).collect(),
-        waveform_status: raw.status.clone(),
+        waveform_status: waveforms.status.clone(),
         available_waveforms: 0,
-        comparison_raw_channels: raw.comparison.iter().map(|&i| raw.pool[i]).collect(),
-        reference_raw_channels: raw.pool.clone(),
+        comparison_raw_channels: waveforms
+            .comparison
+            .iter()
+            .map(|&i| waveforms.pool[i])
+            .collect(),
+        reference_raw_channels: waveforms.pool.clone(),
         verdict: RehomeVerdict::InsufficientEvidence,
         best: None,
         runner_up: None,
@@ -1234,8 +1417,8 @@ pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
         basis: None,
         selected_global_rows: Vec::new(),
     };
-    if raw.status == WaveformStatus::Usable {
-        analyze_trace(snapshot, &mut report);
+    if let Some(sigma) = &waveforms.noise_mad {
+        analyze_trace(snapshot, sigma, &mut report);
     }
     if report.rows.is_empty() {
         report.rows = snapshot
@@ -1255,52 +1438,9 @@ pub fn analyze_rehome(snapshot: &RehomeSnapshot) -> RehomeReport {
     report
 }
 
-fn analyze_trace(snapshot: &RehomeSnapshot, report: &mut RehomeReport) {
-    let raw = &snapshot.raw;
+fn analyze_trace(snapshot: &RehomeSnapshot, sigma: &[f32], report: &mut RehomeReport) {
+    let waveforms = &snapshot.waveforms;
     let config = &snapshot.config;
-    let preprocess = |values: &[f32]| {
-        preprocess_shank_window_and_slice(
-            values,
-            raw.pool.len(),
-            &raw.comparison,
-            raw.window.snippet(),
-            Some(HighPass {
-                sample_rate: snapshot.rate,
-                cutoff_hz: config.high_pass_hz,
-                phase: HighPassPhase::ZeroPhase,
-            }),
-            raw.highpassed,
-        )
-    };
-    let references: Vec<Vec<_>> = snapshot
-        .candidates
-        .iter()
-        .map(|c| {
-            c.references
-                .iter()
-                .filter_map(|(i, v)| Some((c.train.times[*i].0, preprocess(v.as_deref()?)?)))
-                .collect()
-        })
-        .collect();
-    let donor_snippets: Vec<_> = raw
-        .donors
-        .iter()
-        .map(|v| v.as_deref().and_then(preprocess))
-        .collect();
-    // Use the outer pre-event baseline, not the waveform trough or settling frames.
-    let nc = raw.comparison.len();
-    let baseline_width = (raw.window.pre / 2).max(1) * nc;
-    let baseline: Vec<_> = references
-        .iter()
-        .flatten()
-        .map(|(_, v)| v)
-        .chain(donor_snippets.iter().flatten().take(64))
-        .flat_map(|v| v[..baseline_width].iter().copied())
-        .collect();
-    let Some(sigma) = estimate_channel_noise_mad(&baseline, nc, config.noise_floor) else {
-        report.waveform_status = WaveformStatus::Unavailable("no usable waveform baseline".into());
-        return;
-    };
     let trains: Vec<Vec<_>> = snapshot
         .candidates
         .iter()
@@ -1314,15 +1454,16 @@ fn analyze_trace(snapshot: &RehomeSnapshot, report: &mut RehomeReport) {
     };
     let mut models = Vec::new();
     for (i, candidate) in snapshot.candidates.iter().enumerate() {
-        let snippets: Vec<_> = references[i]
+        let snippets: Vec<_> = candidate
+            .references
             .iter()
-            .map(|(t, v)| (*t, v.as_slice()))
+            .filter_map(|(j, v)| Some((trains[i][*j], v.as_deref()?)))
             .collect();
         if let Some(model) = CandidateWaveformModel::fit(
             candidate.info.cluster,
             &trains[i],
             &snippets,
-            &sigma,
+            sigma,
             template,
         ) {
             report.candidates[i].n_calibration_spikes =
@@ -1334,7 +1475,7 @@ fn analyze_trace(snapshot: &RehomeSnapshot, report: &mut RehomeReport) {
         .global_rows
         .iter()
         .zip(&snapshot.donor_train.times)
-        .zip(&donor_snippets)
+        .zip(&waveforms.donors)
         .map(|((&global_row, &sample), snippet)| DonorRow {
             global_row,
             sample: sample.0,
@@ -1343,8 +1484,8 @@ fn analyze_trace(snapshot: &RehomeSnapshot, report: &mut RehomeReport) {
         })
         .collect();
     let score = RehomeScoreConfig {
-        window_pre: raw.window.pre as u64,
-        window_post: raw.window.post as u64,
+        window_pre: waveforms.window.pre as u64,
+        window_post: waveforms.window.post as u64,
         ..config.score
     };
     let Some(evidence) = score_donor_spikes(&donors, &models, score) else {
@@ -1797,6 +1938,183 @@ pub(crate) mod tests {
         assert_eq!(report.verdict, expected, "{name}: {:?}", report.candidates);
         assert_eq!(report.selected_global_rows, rows, "{name}");
         assert_eq!(report.basis.is_some(), !rows.is_empty(), "{name}");
+    }
+
+    struct PulseFixture {
+        dir: tempfile::TempDir,
+        times: [Vec<SampleIndex>; 2],
+        channels: u32,
+        frames: u64,
+        highpassed: bool,
+    }
+
+    impl DataProvider for PulseFixture {
+        type Label = u8;
+
+        fn sample_rate(&self) -> f32 {
+            30_000.0
+        }
+        fn n_channels(&self) -> u32 {
+            self.channels
+        }
+        fn n_samples(&self) -> SampleIndex {
+            SampleIndex(self.frames)
+        }
+        fn n_clusters(&self) -> u32 {
+            2
+        }
+        fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+            &self.times[c.idx()]
+        }
+        fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            let mut values = vec![0.0; len as usize * self.channels as usize];
+            let end = SampleIndex(start.0 + u64::from(len));
+            for times in &self.times {
+                let first = times.partition_point(|&t| t < start);
+                for t in times[first..].iter().take_while(|&&t| t < end) {
+                    values[(t.0 - start.0) as usize * self.channels as usize] = -1000.0;
+                }
+            }
+            TraceSlice {
+                start,
+                n_channels: self.channels,
+                samples: TraceSamples::OwnedF32(values),
+            }
+        }
+        fn initial_labels(&self) -> Vec<Self::Label> {
+            vec![0; self.times.len()]
+        }
+        fn raw_file(&self) -> Option<RawFile> {
+            Some(RawFile {
+                path: PathBuf::new(),
+                dtype: TraceDtype::F32,
+                offset: 0,
+                hp_filtered: self.highpassed,
+            })
+        }
+        fn phy_dir(&self) -> Option<&Path> {
+            Some(self.dir.path())
+        }
+    }
+
+    impl HasGeometry for PulseFixture {
+        fn channel_positions(&self) -> &[[f32; 2]] {
+            &[]
+        }
+    }
+
+    impl ApplyPhyLabel for PulseFixture {
+        fn label_from_op(op: PhyLabelOp) -> u8 {
+            op as u8
+        }
+    }
+
+    fn pulse_fixture(
+        donor: impl IntoIterator<Item = u64>,
+        offset: u64,
+        channels: u32,
+        frames: u64,
+        highpassed: bool,
+        shank_ids: serde_json::Value,
+    ) -> PulseFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = serde_json::json!({"probes": [{
+            "contact_positions": (0..channels).map(|i| [0, i * 20]).collect::<Vec<_>>(),
+            "device_channel_indices": (0..channels).collect::<Vec<_>>(),
+            "shank_ids": shank_ids,
+        }]});
+        std::fs::write(dir.path().join("probe.json"), probe.to_string()).unwrap();
+        let donor: Vec<_> = donor.into_iter().map(SampleIndex).collect();
+        let recipient = donor.iter().map(|t| SampleIndex(t.0 + offset)).collect();
+        PulseFixture {
+            dir,
+            times: [donor, recipient],
+            channels,
+            frames,
+            highpassed,
+        }
+    }
+
+    #[test]
+    fn sparse_refractory_lookalike_is_not_a_whole_match() {
+        let fixture = pulse_fixture(
+            [15_000, 45_000, 75_000, 105_000],
+            40,
+            4,
+            120_000,
+            true,
+            serde_json::json!([0, 0, 0, 0]),
+        );
+        let report = rehome_cluster(
+            &Session::in_memory(fixture),
+            DONOR,
+            &RehomeConfig::default(),
+        )
+        .unwrap();
+        assert_verdict(
+            "sparse refractory lookalike",
+            &report,
+            RehomeVerdict::ContradictedByTemporal,
+            &[],
+        );
+        let temporal = report.candidates[0].temporal.unwrap();
+        assert_eq!(temporal.donor_spikes_violating, 4);
+        assert!((temporal.expected_coincidences - 0.016).abs() < 1e-12);
+        assert_eq!(temporal.status, TemporalStatus::Contradicts);
+    }
+
+    #[test]
+    fn named_shanks_keep_the_donor_reference_on_its_own_shank() {
+        for (ids, expected) in [
+            (
+                serde_json::json!(["left", "left", "right", "right"]),
+                [0, 0, 1, 1],
+            ),
+            (serde_json::json!([9, "9", "right", "right"]), [0, 0, 1, 1]),
+            (serde_json::json!([9, "9", 11, "11"]), [9, 9, 11, 11]),
+        ] {
+            let fixture = pulse_fixture([15_000, 45_000, 75_000], 3000, 4, 120_000, true, ids);
+            let session = Session::in_memory(fixture);
+            let report = rehome_cluster(&session, DONOR, &RehomeConfig::default()).unwrap();
+            assert_eq!(report.reference_raw_channels, [0, 1]);
+            let parsed = contacts(&session, false).unwrap();
+            assert!(parsed.iter().map(|c| c.shank).eq(expected.map(Some)));
+        }
+    }
+
+    #[test]
+    fn numeric_shanks_keep_their_ids_unless_probes_reuse_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.json");
+        let probe = serde_json::json!({"probes": [
+            {"contact_positions": [[0, 0], [0, 20]], "device_channel_indices": [0, 1], "shank_ids": [9, 9]},
+            {"contact_positions": [[0, 0], [0, 20]], "device_channel_indices": [2, 3], "shank_ids": ["9", 0]},
+        ]});
+        std::fs::write(&path, probe.to_string()).unwrap();
+        let contacts = probe_contacts(&path, 4, false).unwrap();
+        assert!(contacts.iter().map(|c| c.shank).eq([9, 9, 1, 0].map(Some)));
+    }
+
+    #[test]
+    fn wide_shank_snapshot_scores_all_300_donor_spikes() {
+        let fixture = pulse_fixture(
+            (0..300).map(|i| 1500 + i * 1200),
+            600,
+            384,
+            380_000,
+            false,
+            serde_json::json!(vec![0; 384]),
+        );
+        let report = rehome_cluster(
+            &Session::in_memory(fixture),
+            DONOR,
+            &RehomeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(report.waveform_status, WaveformStatus::Usable);
+        assert_eq!(report.reference_raw_channels.len(), 384);
+        assert_eq!(report.available_waveforms, 300);
+        assert_eq!(report.shortlist[0].n_spikes, 300);
     }
 
     #[test]

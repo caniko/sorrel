@@ -6218,6 +6218,7 @@ dependencies = [
  "egui",
  "embed-resource",
  "env_logger",
+ "libc",
  "log",
  "nexus-review",
  "rand 0.9.5",

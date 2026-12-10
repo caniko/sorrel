@@ -370,6 +370,50 @@ time.sleep(30)
     }
 
     #[test]
+    fn probe_kills_worker_when_sidecar_leader_exits() {
+        let fixture = Fixture::new();
+        for status in [0, 1] {
+            let ready = fixture.dir.path().join("worker-listener");
+            let exec = fixture.stub(
+                &r#"
+import os, runpy, socket, sys, time
+from pathlib import Path
+from types import SimpleNamespace as NS
+ready = Path(__file__).with_name('worker-listener')
+if os.fork() == 0:
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    sock.listen()
+    tmp = ready.with_suffix('.tmp')
+    tmp.write_text(f'127.0.0.1:{sock.getsockname()[1]}')
+    tmp.replace(ready)
+    time.sleep(5)
+    os._exit(0)
+while not ready.exists():
+    time.sleep(0.01)
+if TEST_STATUS == 0:
+    sys.modules['torch'] = None
+    sys.modules['spikeinterface'] = NS(__version__='0.106', sorters=NS(sorter_dict={}))
+    try:
+        runpy.run_path(sys.argv.pop(1), run_name='__main__')
+    except SystemExit as exc:
+        os._exit(exc.code)
+os._exit(TEST_STATUS)
+"#
+                .replace("TEST_STATUS", &status.to_string()),
+            );
+            let result = probe_sorter(SorterId::Lupin, &exec, &AtomicBool::new(false));
+            assert_listener_closed(listener_address(&ready));
+            fs::remove_file(ready).unwrap();
+            if status == 0 {
+                assert_eq!(result.unwrap().sorters[0].sorter, SorterId::Lupin);
+            } else {
+                assert!(result.unwrap_err().contains("sorter probe failed"));
+            }
+        }
+    }
+
+    #[test]
     fn overflowing_stdout_and_stderr_keep_only_their_tails() {
         let mut command = Command::new("python3");
         command.args(["-c", "import sys; print('x' * 2000000 + 'stdout end'); print('y' * 2000000 + 'stderr end', file=sys.stderr)"]);
@@ -570,7 +614,7 @@ for owner, highpassed, device, use_legacy_lupin, expected_sorter_chain, expected
     ('sorter', False, 'auto', False, (), ('highpass', 'cmr'), 'cuda'),
     ('sorrel', False, 'rocm:0', True, ('highpass', 'cmr'), ('highpass', 'cmr'), 'cuda:0'),
     ('sorter', True, 'cpu', True, ('annotated',), ('annotated', 'cmr'), 'cpu'),
-    ('sorrel', True, 'cpu', False, ('annotated',), ('annotated', 'cmr'), 'cpu'),
+    ('sorrel', True, 'cpu', False, ('annotated', 'cmr'), ('annotated', 'cmr'), 'cpu'),
 ):
     p.update(preprocessing_owner=owner, already_highpassed=highpassed, requested_device=device)
     plan_path.write_text(json.dumps(plan))

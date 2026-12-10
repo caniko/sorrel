@@ -63,11 +63,8 @@ impl SorterId {
 
     pub const fn spec(self) -> SorterSpec {
         use GpuSupport::{CpuOnly, OptionalGpu, RequiredGpu};
-        use SorterCategory::{External, SpikeInterfaceInternal};
         let base = SorterSpec {
             id: self,
-            display_name: self.display_name(),
-            category: SpikeInterfaceInternal,
             gpu_support: CpuOnly,
             supports_cuda: false,
             supports_rocm: false,
@@ -75,20 +72,15 @@ impl SorterId {
             requires_locations: false,
             min_contacts_per_shank: 1,
             min_sample_rate_hz: None,
-            min_sorter_version: None,
-            min_python_minor: 11,
-            default_preprocessing_owner: PreprocessingOwner::Sorter,
             nix_env_hint: None,
         };
         let torch_cuda = SorterSpec {
-            category: External,
             gpu_support: OptionalGpu,
             supports_cuda: true,
             ..base
         };
         match self {
             Self::Lupin => SorterSpec {
-                category: SpikeInterfaceInternal,
                 supports_rocm: true,
                 supports_mps: true,
                 nix_env_hint: Some("lupin-cuda / lupin-rocm / lupin-mps / lupin-cpu"),
@@ -97,30 +89,23 @@ impl SorterId {
             Self::Kilosort4 => SorterSpec {
                 supports_rocm: true,
                 requires_locations: true,
-                min_sorter_version: Some("4.1.1"),
                 ..torch_cuda
             },
             Self::Dartsort => SorterSpec {
                 supports_rocm: true,
-                min_python_minor: 12,
                 ..torch_cuda
             },
             Self::VanillaSort => SorterSpec {
                 requires_locations: true,
                 min_contacts_per_shank: 4,
                 min_sample_rate_hz: Some(12_000.0),
-                min_sorter_version: Some("0.2.2"),
                 ..torch_cuda
             },
             Self::RtSort => SorterSpec {
                 gpu_support: RequiredGpu,
                 ..torch_cuda
             },
-            Self::MountainSort5 => SorterSpec {
-                category: External,
-                ..base
-            },
-            Self::SpykingCircus2 | Self::Tridesclous2 | Self::Simple => base,
+            Self::MountainSort5 | Self::SpykingCircus2 | Self::Tridesclous2 | Self::Simple => base,
         }
     }
 }
@@ -247,12 +232,6 @@ pub enum PreprocessingOwner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SorterCategory {
-    SpikeInterfaceInternal,
-    External,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuSupport {
     CpuOnly,
     OptionalGpu,
@@ -262,8 +241,6 @@ pub enum GpuSupport {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SorterSpec {
     pub id: SorterId,
-    pub display_name: &'static str,
-    pub category: SorterCategory,
     pub gpu_support: GpuSupport,
     pub supports_cuda: bool,
     pub supports_rocm: bool,
@@ -272,9 +249,6 @@ pub struct SorterSpec {
     pub min_contacts_per_shank: usize,
     /// When present, the recording's sample rate must strictly exceed this value.
     pub min_sample_rate_hz: Option<f64>,
-    pub min_sorter_version: Option<&'static str>,
-    pub min_python_minor: u8,
-    pub default_preprocessing_owner: PreprocessingOwner,
     pub nix_env_hint: Option<&'static str>,
 }
 
@@ -427,6 +401,16 @@ pub struct SorterProbeReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectable_sorters_have_distinct_display_names() {
+        let mut names = std::collections::BTreeSet::new();
+        for sorter in SorterId::ALL {
+            let name = sorter.display_name();
+            assert!(!name.trim().is_empty());
+            assert!(names.insert(name), "duplicate sorter display name: {name}");
+        }
+    }
 
     #[test]
     fn sorter_wire_ids_are_exact_and_exclude_legacy_sorters() {

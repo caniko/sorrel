@@ -325,7 +325,7 @@ def run(plan_path, out, work_dir):
     require(owner in ("sorrel", "sorter"), f"invalid preprocessing owner {owner!r}")
     highpassed = p["already_highpassed"]
     peak_recording = apply_sorrel_preprocessing(raw, highpassed)
-    recording = peak_recording if owner == "sorrel" and not highpassed else raw
+    recording = peak_recording if owner == "sorrel" else raw
     with sorter_arguments(name, params, defaults) as args:
         sorting = sorters.run_sorter(name, recording, folder=work_dir, remove_existing_folder=True,
                                     verbose=False, **deepcopy(args))

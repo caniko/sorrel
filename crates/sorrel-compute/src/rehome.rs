@@ -873,9 +873,11 @@ pub struct RehomeTemporalEvidence {
 /// Observation opportunity uses the candidate rate in each sorted, disjoint
 /// half-open epoch and clips the continuous symmetric refractory window to
 /// that epoch. Do not infer consistency for donor spikes outside exposure.
-/// With sufficient opportunity, a hard donor-fraction violation or a donor
-/// count above `expected + 3 sqrt(expected)` contradicts; the latter is a
-/// conservative excess-count heuristic, not a significance test.
+/// An observed hard donor-fraction violation contradicts even at low exposure.
+/// With sufficient opportunity, a donor count above `expected + 3 sqrt(expected)`
+/// also contradicts; this is an excess-count heuristic, not a significance test.
+/// Low opportunity is uninformative only in the absence of a hard violation.
+///
 /// Returns `None` for invalid settings, trains, or exposure intervals.
 pub fn eval_rehome_temporal(
     moved: &[u64],
@@ -937,16 +939,14 @@ pub fn eval_rehome_temporal(
         }
     }
     let donor_violation_fraction = donor_spikes_violating as f64 / moved.len().max(1) as f64;
-    let status = if expected_coincidences < params.min_expected_coincidences {
-        TemporalStatus::Uninformative {
-            expected_coincidences,
-        }
-    } else if donor_violation_fraction > params.max_donor_violation_fraction
-        || donor_spikes_violating as f64
-            > expected_coincidences + 3.0 * expected_coincidences.sqrt()
+    let enough_opportunity = expected_coincidences >= params.min_expected_coincidences;
+    let status = if donor_violation_fraction > params.max_donor_violation_fraction
+        || (enough_opportunity
+            && donor_spikes_violating as f64
+                > expected_coincidences + 3.0 * expected_coincidences.sqrt())
     {
         TemporalStatus::Contradicts
-    } else if donor_spikes_in_exposure != moved.len() {
+    } else if !enough_opportunity || donor_spikes_in_exposure != moved.len() {
         TemporalStatus::Uninformative {
             expected_coincidences,
         }
@@ -1326,6 +1326,23 @@ mod tests {
     }
 
     #[test]
+    fn observed_refractory_violations_contradict_at_low_opportunity() {
+        let moved = [15_000, 45_000, 75_000, 105_000];
+        let candidate = moved.map(|t| t + 40);
+        let got = eval_rehome_temporal(
+            &moved,
+            &candidate,
+            30_000.0,
+            std::slice::from_ref(&(0..120_000)),
+            RehomeTemporalParams::default(),
+        )
+        .unwrap();
+        assert!((got.expected_coincidences - 0.016).abs() < 1e-12);
+        assert_eq!(got.donor_violation_fraction, 1.0);
+        assert_eq!(got.status, TemporalStatus::Contradicts);
+    }
+
+    #[test]
     fn low_temporal_opportunity_and_no_waveforms_cannot_promote() {
         let candidate: Vec<_> = (0..50).map(|i| i * 200).collect();
         let moved = [100, 500, 900];
@@ -1370,12 +1387,7 @@ mod tests {
         assert_eq!(got.donor_spikes_in_exposure, 2);
         assert!((got.expected_coincidences - (20.0 * 2.0 / 100.0 + 40.0 / 201.0)).abs() < 1e-12);
         let zero = eval_rehome_temporal(&moved, &candidate, 10_000.0, &[], params).unwrap();
-        assert_eq!(
-            zero.status,
-            TemporalStatus::Uninformative {
-                expected_coincidences: 0.0
-            }
-        );
+        assert_eq!(zero.status, TemporalStatus::Contradicts);
         let candidate: Vec<_> = (0..200).map(|i| i * 100).collect();
         let moved: Vec<_> = (0..200).map(|i| i * 100 + 50).collect();
         let consistent = eval_rehome_temporal(

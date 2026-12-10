@@ -52,37 +52,28 @@ impl Default for RerunExecConfig {
     }
 }
 
-fn resolve_sorter_command(sorter: Option<SorterId>, exec: &RerunExecConfig) -> Command {
+fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
     if let Some(python) = &exec.python_override {
         return Command::new(python);
     }
-    let python = sorter
-        .and_then(|id| {
-            std::env::var_os(format!(
-                "SORREL_SORTER_PYTHON_{}",
-                id.as_str().to_ascii_uppercase()
-            ))
-        })
-        .or_else(|| std::env::var_os("SORREL_PYTHON"))
-        .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"));
+    let python = std::env::var_os(format!(
+        "SORREL_SORTER_PYTHON_{}",
+        sorter.as_str().to_ascii_uppercase()
+    ))
+    .or_else(|| std::env::var_os("SORREL_PYTHON"))
+    .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"));
     const SI_PREPROCESSING: &str = "spikeinterface[preprocessing]>=0.105,<0.107";
     let uv_args: &[&str] = match sorter {
-        None => &["--with", "spikeinterface>=0.105,<0.107"],
-        Some(SorterId::Lupin) => &[
-            "--with",
-            "spikeinterface[sorters_internal,lupin]>=0.105,<0.107",
-        ],
-        Some(SorterId::Kilosort4) => &["--with", SI_PREPROCESSING, "--with", "kilosort>=4.1.1"],
-        Some(SorterId::Dartsort) => &[
-            "--python", "3.12", "--with", SI_PREPROCESSING, "--with", "dartsort",
-        ],
-        Some(SorterId::VanillaSort) => &[
+        SorterId::Lupin => &["--with", "spikeinterface[sorters_internal,lupin]>=0.105,<0.107"],
+        SorterId::Kilosort4 => &["--with", SI_PREPROCESSING, "--with", "kilosort>=4.1.1"],
+        SorterId::Dartsort => &["--python", "3.12", "--with", SI_PREPROCESSING, "dartsort"],
+        SorterId::VanillaSort => &[
             "--with",
             "spikeinterface[preprocessing]>=0.106,<0.107",
             "--with",
             "vanillasort>=0.2.2",
         ],
-        Some(SorterId::RtSort) => &[
+        SorterId::RtSort => &[
             "--with",
             SI_PREPROCESSING,
             "--with",
@@ -92,13 +83,13 @@ fn resolve_sorter_command(sorter: Option<SorterId>, exec: &RerunExecConfig) -> C
             "--with",
             "torch-tensorrt; sys_platform == 'linux'",
         ],
-        Some(SorterId::SpykingCircus2) => &["--with", "spikeinterface[spykingcircus2]>=0.105,<0.107"],
-        Some(SorterId::Tridesclous2) => &[
+        SorterId::SpykingCircus2 => &["--with", "spikeinterface[spykingcircus2]>=0.105,<0.107"],
+        SorterId::Tridesclous2 => &[
             "--with",
             "spikeinterface[sorters_internal,tridesclous2]>=0.105,<0.107",
         ],
-        Some(SorterId::MountainSort5) => &["--with", SI_PREPROCESSING, "--with", "mountainsort5"],
-        Some(SorterId::Simple) => &["--with", "spikeinterface[sorters_internal]>=0.105,<0.107"],
+        SorterId::MountainSort5 => &["--with", SI_PREPROCESSING, "--with", "mountainsort5"],
+        SorterId::Simple => &["--with", "spikeinterface[sorters_internal]>=0.105,<0.107"],
     };
     python_sidecar_command(python.as_deref().map(Path::new), uv_args)
 }
@@ -146,11 +137,10 @@ impl JobDir {
         ))
     }
 
-    fn prepare(exec: &RerunExecConfig, sorter: Option<SorterId>) -> Result<(Self, Command)> {
+    fn prepare(exec: &RerunExecConfig, mut command: Command) -> Result<(Self, Command)> {
         let job = Self::new(exec.keep_artifacts).context("create rerun job directory")?;
         let script = job.path.join("sorrel_rerun.py");
         fs::write(&script, SCRIPT).context("write sorrel_rerun.py")?;
-        let mut command = resolve_sorter_command(sorter, exec);
         command.arg(script);
         Ok((job, command))
     }
@@ -209,26 +199,37 @@ fn capture_tail(mut pipe: impl Read + Send + 'static) -> Receiver<String> {
 }
 
 #[cfg(unix)]
-fn kill_group(child: &mut Child) {
-    use std::os::raw::c_int;
-
-    extern "C" {
-        fn kill(pid: c_int, sig: c_int) -> c_int;
-    }
-    const SIGKILL: c_int = 9;
-    if let Ok(pid) = c_int::try_from(child.id()) {
-        // SAFETY: Command::process_group(0) creates a group with this positive
-        // PID. The unreaped child holds its PID; kill takes only scalar values.
-        if unsafe { kill(-pid, SIGKILL) } == 0 {
-            return;
+fn child_has_exited(child: &Child) -> io::Result<bool> {
+    // SAFETY: An all-zero siginfo_t is valid and means no event was reported.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is writable and the child PID is valid until reaped.
+        // WNOWAIT keeps it reserved until the group has been signaled.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
-    let _ = child.kill();
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(unix)]
 fn kill_group(child: &mut Child) {
-    let _ = child.kill();
+    // SAFETY: process_group(0) creates a group with this positive PID, and the
+    // unreaped leader still reserves it. kill takes only scalar values.
+    if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } != 0 {
+        let _ = child.kill();
+    }
 }
 
 fn run_sidecar(
@@ -257,7 +258,7 @@ fn run_sidecar(
         .context("spawn rerun sidecar (install uv or set SORREL_PYTHON)")?;
     let stdout = child.stdout.take().map(capture_tail);
     let stderr = child.stderr.take().map(capture_tail);
-    let status = loop {
+    let outcome = loop {
         if cancel.load(Ordering::Relaxed) {
             break Err(anyhow::anyhow!("rerun cancelled"));
         }
@@ -265,25 +266,29 @@ fn run_sidecar(
         if remaining.is_zero() {
             break Err(anyhow::anyhow!("rerun timed out after {timeout_secs}s"));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => std::thread::sleep(POLL_INTERVAL.min(remaining)),
+        #[cfg(unix)]
+        let exited = child_has_exited(&child);
+        #[cfg(not(unix))]
+        let exited = child.try_wait().map(|status| status.is_some());
+        match exited {
+            Ok(true) => break Ok(()),
+            Ok(false) => std::thread::sleep(POLL_INTERVAL.min(remaining)),
             Err(err) => break Err(anyhow::Error::new(err).context("poll rerun sidecar")),
         }
     };
+    #[cfg(unix)]
+    kill_group(&mut child);
+    #[cfg(not(any(unix, windows)))]
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
     #[cfg(windows)]
     drop(job);
-    let status = match status {
-        Ok(status) => status,
-        Err(err) => {
-            #[cfg(not(windows))]
-            kill_group(&mut child);
-            child
-                .wait()
-                .with_context(|| format!("{err}: reap rerun sidecar"))?;
-            return Err(err);
-        }
-    };
+    let status = child.wait().with_context(|| match &outcome {
+        Ok(()) => "reap rerun sidecar".to_owned(),
+        Err(err) => format!("{err}: reap rerun sidecar"),
+    })?;
+    outcome?;
     let read = |tail: Option<Receiver<String>>| {
         tail.and_then(|tail| tail.recv_timeout(Duration::from_millis(250)).ok())
             .unwrap_or_default()
@@ -299,7 +304,33 @@ pub fn probe_all_sorters(
     exec: &RerunExecConfig,
     cancel: &AtomicBool,
 ) -> Result<SorterProbeReport, String> {
-    probe(None, exec, cancel)
+    let mut groups: Vec<(Command, Vec<SorterId>)> = Vec::new();
+    for sorter in SorterId::ALL {
+        let command = resolve_sorter_command(sorter, exec);
+        if let Some((_, sorters)) = groups.iter_mut().find(|(other, _)| {
+            other.get_program() == command.get_program() && other.get_args().eq(command.get_args())
+        }) {
+            sorters.push(sorter);
+        } else {
+            groups.push((command, vec![sorter]));
+        }
+    }
+    let mut groups = groups.into_iter();
+    let (command, sorters) = groups.next().expect("nonempty sorter registry");
+    // Keep the first runtime's metadata; availability is specific to each group.
+    let mut report = probe(command, &sorters, exec, cancel)?;
+    for (command, sorters) in groups {
+        report
+            .sorters
+            .extend(probe(command, &sorters, exec, cancel)?.sorters);
+    }
+    report.sorters.sort_unstable_by_key(|entry| {
+        SorterId::ALL
+            .iter()
+            .position(|id| *id == entry.sorter)
+            .expect("validated sorter probe response")
+    });
+    Ok(report)
 }
 
 pub fn probe_sorter(
@@ -307,25 +338,32 @@ pub fn probe_sorter(
     exec: &RerunExecConfig,
     cancel: &AtomicBool,
 ) -> Result<SorterProbeReport, String> {
-    probe(Some(sorter), exec, cancel)
+    probe(
+        resolve_sorter_command(sorter, exec),
+        &[sorter],
+        exec,
+        cancel,
+    )
 }
 
 fn probe(
-    sorter: Option<SorterId>,
+    command: Command,
+    sorters: &[SorterId],
     exec: &RerunExecConfig,
     cancel: &AtomicBool,
 ) -> Result<SorterProbeReport, String> {
     (|| -> Result<_> {
-        let (job, mut command) = JobDir::prepare(exec, sorter)?;
+        let (job, mut command) = JobDir::prepare(exec, command)?;
         let output = job.path.join("probe.json");
-        if let Some(id) = sorter {
-            command.args(["--probe", "--sorter", id.as_str()]);
+        if let [sorter] = sorters {
+            command.args(["--probe", "--sorter", sorter.as_str()]);
         } else {
-            command.args([
-                "--probe-all",
-                "--sorters",
-                &SorterId::ALL.map(SorterId::as_str).join(","),
-            ]);
+            let names = sorters
+                .iter()
+                .copied()
+                .map(SorterId::as_str)
+                .collect::<Vec<_>>();
+            command.args(["--probe-all", "--sorters", &names.join(",")]);
         }
         command.arg("--out").arg(&output);
         let exit = run_sidecar(command, exec.timeout_secs, cancel)?;
@@ -338,15 +376,12 @@ fn probe(
             .with_context(|| format!("open sorter probe JSON: {}", exit.diagnostic()))?;
         let report: SorterProbeReport =
             serde_json::from_reader(BufReader::new(output)).context("decode sorter probe JSON")?;
-        let expected = sorter
-            .as_ref()
-            .map_or(SorterId::ALL.as_slice(), std::slice::from_ref);
         anyhow::ensure!(
             report
                 .sorters
                 .iter()
                 .map(|entry| entry.sorter)
-                .eq(expected.iter().copied()),
+                .eq(sorters.iter().copied()),
             "sorter probe response disagrees with invocation"
         );
         Ok(report)
@@ -360,7 +395,8 @@ pub fn execute_bounded_rerun(
     cancel: &AtomicBool,
 ) -> Result<RerunOutputPayload, String> {
     (|| -> Result<_> {
-        let (job, mut command) = JobDir::prepare(exec, Some(plan.provenance.sorter))?;
+        let command = resolve_sorter_command(plan.provenance.sorter, exec);
+        let (job, mut command) = JobDir::prepare(exec, command)?;
         let plan_path = job.path.join("plan.json");
         let output = job.path.join("output.json");
         let mut writer =
@@ -545,17 +581,7 @@ impl RerunArgs {
         }
         let payload = execute_bounded_rerun(&plan, &self.exec_config(), &CLI_CANCEL)
             .map_err(anyhow::Error::msg)?;
-        // The kernel defaults are specified at 30 kHz. Keep the tolerance and
-        // null-shift exclusion physically comparable at other sample rates.
-        let defaults = RerunMatchConfig::default();
-        let scale = plan.provenance.sample_rate_hz / 30_000.0;
-        let config = RerunMatchConfig {
-            tolerance_samples: (defaults.tolerance_samples as f64 * scale).round().max(1.0) as u64,
-            contested_tie_margin_samples: (defaults.contested_tie_margin_samples as f64 * scale)
-                .round() as u64,
-            min_shift_samples: (defaults.min_shift_samples as f64 * scale).round() as u64,
-            ..defaults
-        };
+        let config = RerunMatchConfig::for_sample_rate(plan.provenance.sample_rate_hz);
         let report = evaluate_rerun_output(&plan, &payload, &config).map_err(anyhow::Error::msg)?;
         let mut output = Output::new(&plan, &report);
         let result = (|| -> Result<()> {

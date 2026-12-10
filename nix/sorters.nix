@@ -60,7 +60,6 @@ else let
       packages = [env];
       shellHook = ''
         export SORREL_SORTER_PYTHON="${env}/bin/python"
-        export SORREL_PYTHON="''${SORREL_PYTHON:-$SORREL_SORTER_PYTHON}"
       '';
     };
 in {

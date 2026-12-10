@@ -44,6 +44,21 @@ impl Default for RerunMatchConfig {
     }
 }
 
+impl RerunMatchConfig {
+    /// Scale the 30 kHz timing defaults to a positive, finite recording sample rate.
+    pub fn for_sample_rate(sample_rate_hz: f64) -> Self {
+        let defaults = Self::default();
+        let scale = sample_rate_hz / 30_000.0;
+        let samples = |at_30_khz| (at_30_khz as f64 * scale).round() as u64;
+        Self {
+            tolerance_samples: samples(defaults.tolerance_samples).max(1),
+            contested_tie_margin_samples: samples(defaults.contested_tie_margin_samples),
+            min_shift_samples: samples(defaults.min_shift_samples),
+            ..defaults
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RerunCoreWindow {
     pub core_start: u64,
@@ -445,6 +460,16 @@ pub fn match_rerun_to_curated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_defaults_preserve_physical_time_across_sample_rates() {
+        for (rate, expected_tie_samples) in [(10_000.0, 0), (30_000.0, 1)] {
+            let config = RerunMatchConfig::for_sample_rate(rate);
+            assert!((config.tolerance_samples as f64 / rate - 0.0004).abs() < 1e-12);
+            assert!((config.min_shift_samples as f64 / rate - 0.05).abs() < 1e-12);
+            assert_eq!(config.contested_tie_margin_samples, expected_tie_samples);
+        }
+    }
 
     fn r(rerun_unit: u32, session_frame: u64) -> RerunDetection {
         RerunDetection {

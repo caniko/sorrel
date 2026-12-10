@@ -20,8 +20,7 @@ self: {
         inherit (cfg.package) meta;
         postBuild = ''
           wrapProgram "$out/bin/sorrel" \
-            --set-default SORREL_SORTER_PYTHON ${lib.escapeShellArg python} \
-            --set-default SORREL_PYTHON ${lib.escapeShellArg python}
+            --set-default SORREL_SORTER_PYTHON ${lib.escapeShellArg python}
         '';
       };
 in {

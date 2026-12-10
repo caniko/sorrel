@@ -17,11 +17,14 @@ use sorrel_io::{ClusterId, DataProvider, HasGeometry, RawFile, SampleIndex};
 
 use crate::command::Method;
 use crate::rehome::{
-    probe_path, rehome_shortlist, validate_rehome_basis, Contact, RehomeBasisSet, RehomeCommitPlan,
+    contacts, rehome_shortlist, validate_rehome_basis, Contact, RehomeBasisSet, RehomeCommitPlan,
     RehomeConfig,
 };
 use crate::session::{ApplyPhyLabel, Session};
 use crate::sorters::{ComputeDevice, PreprocessingOwner, SorterId, SorterSpec};
+
+const MAX_PAD_SEC: f64 = 60.0;
+const MAX_PADDED_SEC: f64 = 240.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -357,144 +360,17 @@ fn verify_crop(p: &impl DataProvider, crop: Range<u64>) -> Result<(), RerunPrefl
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct ProbeGroup {
-    probes: Vec<Probe>,
-}
-
-#[derive(Deserialize)]
-struct Probe {
-    si_units: Option<String>,
-    contact_positions: Vec<Vec<f32>>,
-    device_channel_indices: Option<Vec<i64>>,
-    shank_ids: Option<Vec<Value>>,
-}
-
-fn probe_contacts(path: &Path, n_channels: u32) -> Result<Vec<Contact>, RerunPreflightError> {
-    let error = |message: &str| {
-        RerunPreflightError::InvalidGeometry(format!("{}: {message}", path.display()))
-    };
-    let bytes = fs::read(path).map_err(|e| error(&e.to_string()))?;
-    // The general viewer parser can synthesize shank 0 from absent metadata.
-    // Inspect the explicit per-contact fields instead for rerun selection.
-    let group: ProbeGroup = serde_json::from_slice(&bytes).map_err(|e| error(&e.to_string()))?;
-    let mut out = Vec::new();
-    let mut next_shank = 0;
-    let implicit_map = group.probes.len() == 1;
-    if group.probes.is_empty() {
-        return Err(error("no probes"));
-    }
-    for probe in group.probes {
-        let n = probe.contact_positions.len();
-        if n == 0
-            || n > 4096
-            || probe.si_units.as_deref().is_some_and(|u| u != "um")
-            || probe
-                .device_channel_indices
-                .as_ref()
-                .map_or(!implicit_map || n != n_channels as usize, |v| v.len() != n)
-            || probe.shank_ids.as_ref().is_some_and(|v| v.len() != n)
-        {
-            return Err(error(
-                "inconsistent contact positions, device map, shank ids, or position units",
-            ));
-        }
-        let mut shanks = BTreeMap::new();
-        for (i, position) in probe.contact_positions.into_iter().enumerate() {
-            let raw = probe
-                .device_channel_indices
-                .as_ref()
-                .map_or(i as i64, |cols| cols[i]);
-            if raw == -1 || raw == i64::from(u32::MAX) {
-                continue;
-            }
-            let raw = u32::try_from(raw).map_err(|_| error("invalid device channel index"))?;
-            let [x, y, ..] = position.as_slice() else {
-                return Err(error("missing contact coordinates"));
-            };
-            if !x.is_finite() || !y.is_finite() {
-                return Err(error("non-finite contact coordinates"));
-            }
-            let shank = match probe.shank_ids.as_ref().map(|ids| &ids[i]) {
-                None => None,
-                Some(Value::String(id)) if id.is_empty() => None,
-                Some(id @ Value::String(_)) => id.as_str().map(str::to_owned),
-                Some(id) => Some(
-                    id.as_u64()
-                        .ok_or_else(|| error("invalid shank id"))?
-                        .to_string(),
-                ),
-            }
-            .map(|id| {
-                *shanks.entry(id).or_insert_with(|| {
-                    let shank = next_shank;
-                    next_shank += 1;
-                    shank
-                })
-            });
-            out.push(Contact {
-                raw,
-                xy: Some([*x, *y]),
-                shank,
-            });
-        }
-    }
-    Ok(out)
-}
-
 fn geometry<P: DataProvider + HasGeometry>(
     session: &Session<P>,
-    n_channels: u32,
     explicit: bool,
 ) -> Result<Vec<Contact>, RerunPreflightError> {
-    let invalid = |s: &str| RerunPreflightError::InvalidGeometry(s.into());
-    let out = if let Some(path) = probe_path(session) {
-        probe_contacts(&path, n_channels)?
-    } else {
-        let p = &session.provider;
-        let (map, shanks, xy) = (p.channel_map(), p.channel_shanks(), p.channel_positions());
-        let n = if map.is_empty() {
-            n_channels as usize
-        } else {
-            map.len()
-        };
-        if n > 4096
-            || (!shanks.is_empty() && shanks.len() != n)
-            || (!xy.is_empty() && xy.len() != n)
-        {
-            return Err(invalid(
-                "inconsistent provider contact, shank, or channel map lengths",
-            ));
-        }
-        (0..n)
-            .filter_map(|i| {
-                let raw = map.get(i).map_or(i as u32, |id| id.0);
-                (raw != u32::MAX).then(|| Contact {
-                    raw,
-                    xy: xy
-                        .get(i)
-                        .copied()
-                        .filter(|p| p.iter().all(|v| v.is_finite())),
-                    shank: shanks.get(i).copied().filter(|&s| s != u32::MAX),
-                })
-            })
-            .collect()
-    };
-    let mut used = BTreeSet::new();
-    if out
-        .iter()
-        .any(|c| c.raw >= n_channels || !used.insert(c.raw))
-    {
-        return Err(invalid(
-            "probe mapping has an out-of-bounds or duplicate raw column",
-        ));
-    }
+    let out = contacts(session, false).map_err(RerunPreflightError::InvalidGeometry)?;
     if !explicit && (out.is_empty() || out.iter().any(|c| c.shank.is_none())) {
         return Err(RerunPreflightError::UnverifiedShank);
     }
     if !explicit && out.iter().any(|c| c.xy.is_none()) {
-        return Err(invalid(
-            "verified contact positions are required for automatic channel selection",
+        return Err(RerunPreflightError::InvalidGeometry(
+            "verified contact positions are required for automatic channel selection".into(),
         ));
     }
     Ok(out)
@@ -616,6 +492,11 @@ fn window_limits(config: &RerunPlanConfig, rate: f64) -> Result<WindowLimits, Re
             "duration must be finite, nonnegative, and fit in sample coordinates",
         ));
     };
+    if config.pad_sec > MAX_PAD_SEC {
+        return Err(RerunPreflightError::InvalidConfig(
+            "requested padding exceeds 60 seconds per side",
+        ));
+    }
     if min_core == 0
         || min_core > max_core
         || min_pad > pad
@@ -773,6 +654,11 @@ where
     }
     let pad_start = requested.start.saturating_sub(limits.pad);
     let pad_end = requested.end.saturating_add(limits.pad).min(trace.n_frames);
+    if pad_end - pad_start > (MAX_PADDED_SEC * trace.rate) as u64 {
+        return Err(RerunPreflightError::InvalidConfig(
+            "padded sorter input exceeds 240 seconds",
+        ));
+    }
     let core = requested
         .start
         .max(pad_start.saturating_add(limits.min_pad))
@@ -784,11 +670,7 @@ where
     if core.end - core.start < limits.min_core {
         return Err(invalid(&core));
     }
-    let contacts = geometry(
-        session,
-        trace.n_channels,
-        config.explicit_channels.is_some(),
-    )?;
+    let contacts = geometry(session, config.explicit_channels.is_some())?;
     let explicit = config
         .explicit_channels
         .as_ref()
@@ -1207,6 +1089,7 @@ mod tests {
         path: PathBuf,
         spikes: Vec<Vec<SampleIndex>>,
         trace: Vec<f32>,
+        n_frames: u64,
         has_trace: bool,
         has_positions: bool,
         rate: f32,
@@ -1246,6 +1129,7 @@ mod tests {
                 path,
                 spikes,
                 trace,
+                n_frames: FRAMES,
                 has_trace: true,
                 has_file: true,
                 has_positions: true,
@@ -1266,7 +1150,7 @@ mod tests {
             CHANNELS as u32
         }
         fn n_samples(&self) -> SampleIndex {
-            SampleIndex(FRAMES)
+            SampleIndex(self.n_frames)
         }
         fn n_clusters(&self) -> u32 {
             self.spikes.len() as u32
@@ -1317,7 +1201,7 @@ mod tests {
                     SpanSource::Trace,
                 )
             } else {
-                FRAMES.into()
+                self.n_frames.into()
             }
         }
     }
@@ -1426,6 +1310,44 @@ mod tests {
             tolerance_samples: 1,
             min_shift_samples: 50,
             ..RerunMatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_oversized_padding_before_reading_the_crop() {
+        let mut fixture = Fixture::new();
+        fixture.n_frames = 300_000;
+        fixture.spikes[0] = vec![SampleIndex(80_000), SampleIndex(84_000)];
+        fixture.missing_frame = Some(0);
+        File::options()
+            .write(true)
+            .open(&fixture.path)
+            .unwrap()
+            .set_len(fixture.n_frames * CHANNELS as u64 * 4)
+            .unwrap();
+        let session = Session::in_memory(fixture);
+        for (window, pad_sec, error) in [
+            (
+                (80_000, 100_000),
+                120.0,
+                "requested padding exceeds 60 seconds per side",
+            ),
+            (
+                (60_000, 241_000),
+                60.0,
+                "padded sorter input exceeds 240 seconds",
+            ),
+        ] {
+            let config = RerunPlanConfig {
+                window_core: Some(window),
+                pad_sec,
+                max_core_sec: 190.0,
+                ..RerunPlanConfig::default()
+            };
+            assert!(matches!(
+                plan_bounded_rerun(&session, DONOR, &config),
+                Err(RerunPreflightError::InvalidConfig(reason)) if reason == error
+            ));
         }
     }
 

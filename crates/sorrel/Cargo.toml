@@ -47,6 +47,9 @@ blake3 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 rand = { version = "0.9", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # eframe's Linux window backends are deliberately enabled only for Linux
 # targets. Windows uses the native Win32 backend and macOS uses Cocoa/Metal;
 # neither should inherit Wayland/X11 feature dependencies.

@@ -217,9 +217,10 @@ impl RerunUiState {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Local sorter cancelled".into());
             }
+            let config = RerunMatchConfig::for_sample_rate(plan.provenance.sample_rate_hz);
             Ok(Evidence {
                 total_units: payload.units.len(),
-                report: evaluate_rerun_output(&plan, &payload, &RerunMatchConfig::default())?,
+                report: evaluate_rerun_output(&plan, &payload, &config)?,
             })
         });
         self.discard_evidence();
