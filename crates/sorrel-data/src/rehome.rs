@@ -487,6 +487,24 @@ struct Probe {
     shank_ids: Option<Vec<serde_json::Value>>,
 }
 
+impl Probe {
+    fn connected_channel(&self, i: usize) -> Option<i64> {
+        let raw = match &self.device_channel_indices {
+            Some(cols) => *cols.get(i)?,
+            None => i as i64,
+        };
+        (raw != -1 && raw != i64::from(u32::MAX)).then_some(raw)
+    }
+
+    fn connected_shank_ids(&self) -> impl Iterator<Item = &serde_json::Value> {
+        self.shank_ids
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, id)| self.connected_channel(i).map(|_| id))
+    }
+}
+
 fn canonical_numeric_id(id: &serde_json::Value) -> Option<u32> {
     if let Some(n) = id.as_u64() {
         u32::try_from(n).ok().filter(|&n| n != u32::MAX)
@@ -516,8 +534,7 @@ fn probe_contacts(
     let reserved: BTreeSet<u32> = group
         .probes
         .iter()
-        .filter_map(|probe| probe.shank_ids.as_ref())
-        .flatten()
+        .flat_map(Probe::connected_shank_ids)
         .filter_map(canonical_numeric_id)
         .collect();
     let mut used_numeric = BTreeSet::new();
@@ -538,12 +555,15 @@ fn probe_contacts(
             ));
         }
         let all_empty_shanks = probe
-            .shank_ids
-            .as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| id.as_str() == Some("")));
+            .connected_shank_ids()
+            .all(|id| id.as_str() == Some(""));
         let shank_ids = probe.shank_ids.as_ref().filter(|_| !all_empty_shanks);
         let mut assigned = BTreeMap::new();
-        for (i, position) in probe.contact_positions.into_iter().enumerate() {
+        for (i, position) in probe.contact_positions.iter().enumerate() {
+            let Some(raw) = probe.connected_channel(i) else {
+                continue;
+            };
+            let raw = u32::try_from(raw).map_err(|_| error("invalid device channel index"))?;
             let shank = match shank_ids.map(|ids| &ids[i]) {
                 None if single_probe && assume_single_shank => Some(0),
                 None => None,
@@ -567,14 +587,6 @@ fn probe_contacts(
                     }))
                 }
             };
-            let raw = probe
-                .device_channel_indices
-                .as_ref()
-                .map_or(i as i64, |cols| cols[i]);
-            if raw == -1 || raw == i64::from(u32::MAX) {
-                continue;
-            }
-            let raw = u32::try_from(raw).map_err(|_| error("invalid device channel index"))?;
             let [x, y, ..] = position.as_slice() else {
                 return Err(error("missing contact coordinates"));
             };
@@ -2163,6 +2175,22 @@ pub(crate) mod tests {
                 probe_contacts(&path, 1, false),
                 Err(error) if error.ends_with(": invalid shank id")
             ));
+        }
+    }
+
+    #[test]
+    fn disconnected_contacts_do_not_affect_shank_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.json");
+        for id in ["", "left"] {
+            let probe = serde_json::json!({"probes": [{
+                "contact_positions": [[0, 0], [0, 20], [0, 40]],
+                "device_channel_indices": [0, -1, u32::MAX],
+                "shank_ids": [id, null, 0]
+            }]});
+            std::fs::write(&path, probe.to_string()).unwrap();
+            let contacts = probe_contacts(&path, 1, true).unwrap();
+            assert!(contacts.iter().map(|c| (c.raw, c.shank)).eq([(0, Some(0))]));
         }
     }
 

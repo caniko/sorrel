@@ -478,17 +478,17 @@ struct WindowLimits {
 }
 
 fn window_limits(config: &RerunPlanConfig, rate: f64) -> Result<WindowLimits, RerunPreflightError> {
-    let frames = |sec: f64| {
-        let frames = (sec * rate).round();
+    let frames = |sec: f64, round: fn(f64) -> f64| {
+        let frames = round(sec * rate);
         (frames.is_finite() && (0.0..u64::MAX as f64).contains(&frames) && sec >= 0.0)
             .then_some(frames as u64)
     };
     let (Some(pad), Some(min_pad), Some(min_core), Some(max_core), Some(max_padded)) = (
-        frames(config.pad_sec),
-        frames(config.min_effective_pad_sec),
-        frames(config.min_core_sec),
-        frames(config.max_core_sec),
-        frames(MAX_PADDED_SEC),
+        frames(config.pad_sec, f64::round),
+        frames(config.min_effective_pad_sec, f64::round),
+        frames(config.min_core_sec, f64::round),
+        frames(config.max_core_sec, f64::round),
+        frames(MAX_PADDED_SEC, f64::floor),
     ) else {
         return Err(RerunPreflightError::InvalidConfig(
             "duration must be finite, nonnegative, and fit in sample coordinates",
@@ -532,54 +532,105 @@ fn centered(lo: u64, hi: u64, width: u64, domain: Range<u64>) -> Range<u64> {
     start..start + width
 }
 
-fn auto_max_core(limits: &WindowLimits, n_frames: u64) -> u64 {
-    if n_frames <= limits.max_padded {
-        limits.max_core
-    } else {
-        limits.max_core.min(
-            limits
-                .max_padded
-                .saturating_sub(limits.pad.saturating_mul(2)),
-        )
-    }
-}
-
 fn padded_window(core: &Range<u64>, pad: u64, n_frames: u64) -> Range<u64> {
     core.start.saturating_sub(pad)..core.end.saturating_add(pad).min(n_frames)
 }
 
-fn auto_core(
-    times: &[SampleIndex],
-    domain: Range<u64>,
+fn fit_valid_core(
+    lo: u64,
+    hi: u64,
+    width: u64,
+    safe: &Range<u64>,
     n_frames: u64,
     limits: &WindowLimits,
 ) -> Option<Range<u64>> {
-    let max_core = auto_max_core(limits, n_frames);
-    let times = &times[anchor_range(times, &domain)];
-    let (lo, hi) = (times.first()?.0, times.last()?.0 + 1);
-    if hi - lo <= max_core {
-        let width = (hi - lo)
-            .max(limits.min_core)
-            .min(domain.end - domain.start);
-        return Some(centered(lo, hi, width, domain));
+    if !(limits.min_core..=limits.max_core).contains(&width)
+        || hi <= lo
+        || hi - lo > width
+        || lo < safe.start
+        || hi > safe.end
+        || width > safe.end.saturating_sub(safe.start)
+    {
+        return None;
     }
+    let s_min = hi.saturating_sub(width).max(safe.start);
+    let s_max = lo.min(safe.end - width);
+    if s_min > s_max {
+        return None;
+    }
+    let fits = |core: &Range<u64>| {
+        let padded = padded_window(core, limits.pad, n_frames);
+        padded.end - padded.start <= limits.max_padded
+    };
+    let mid = centered(lo, hi, width, safe.clone());
+    if fits(&mid) {
+        return Some(mid);
+    }
+    // Padded length is concave in the core start, so an endpoint must fit
+    // if any start fits. Prefer the one closest to the centered crop.
+    [s_min..s_min + width, s_max..s_max + width]
+        .into_iter()
+        .filter(fits)
+        .min_by_key(|core| core.start.abs_diff(mid.start))
+}
+
+fn auto_core(
+    times: &[SampleIndex],
+    donor: ClusterId,
+    domain: Range<u64>,
+    n_frames: u64,
+    limits: &WindowLimits,
+) -> Result<Range<u64>, RerunPreflightError> {
+    let times = &times[anchor_range(times, &domain)];
+    let Some((first, rest)) = times.split_first() else {
+        return Err(RerunPreflightError::NoDonorSpikesInCore { donor });
+    };
+    let domain_width = domain.end - domain.start;
+    if domain_width < limits.min_core {
+        // Let preflight report the undersized core with its actual bounds.
+        return Ok(domain);
+    }
+    let fit = |lo, hi, width| fit_valid_core(lo, hi, width, &domain, n_frames, limits);
+    let min_width = |lo: u64, hi: u64| (hi - lo).max(limits.min_core);
+    let (lo, hi) = (first.0, rest.last().unwrap_or(first).0 + 1);
+    if let Some(window) = fit(lo, hi, min_width(lo, hi)) {
+        return Ok(window);
+    }
+
     let mut end = 0;
     let mut best = 0..0;
     for (start, t) in times.iter().enumerate() {
-        while times.get(end).is_some_and(|last| last.0 - t.0 < max_core) {
+        end = end.max(start);
+        while times.get(end).is_some_and(|last| {
+            let hi = last.0 + 1;
+            fit(t.0, hi, min_width(t.0, hi)).is_some()
+        }) {
             end += 1;
         }
         if end - start > best.len() {
             best = start..end;
         }
     }
-    let epoch = &times[best];
-    Some(centered(
-        epoch.first()?.0,
-        epoch.last()?.0 + 1,
-        max_core,
-        domain,
-    ))
+    if best.is_empty() {
+        return Err(RerunPreflightError::InvalidConfig(
+            "padded sorter input exceeds 240 seconds",
+        ));
+    }
+
+    let (lo, hi) = (times[best.start].0, times[best.end - 1].0 + 1);
+    let mut min = min_width(lo, hi);
+    let mut max = limits.max_core.min(domain_width);
+    // A fitted core can always shrink around the same anchors without
+    // increasing its padded length, so feasibility is monotone in width.
+    while min < max {
+        let width = min + (max - min).div_ceil(2);
+        if fit(lo, hi, width).is_some() {
+            min = width;
+        } else {
+            max = width - 1;
+        }
+    }
+    Ok(fit(lo, hi, min).expect("winning donor epoch fits"))
 }
 
 fn alternative_core(
@@ -589,8 +640,7 @@ fn alternative_core(
     n_frames: u64,
     limits: &WindowLimits,
 ) -> Option<(u64, u64)> {
-    let max_core = auto_max_core(limits, n_frames);
-    if max_core < limits.min_core || safe.end.saturating_sub(safe.start) < limits.min_core {
+    if safe.end.saturating_sub(safe.start) < limits.min_core {
         return None;
     }
     let donor = &donor[anchor_range(donor, &safe)];
@@ -606,17 +656,15 @@ fn alternative_core(
             .into_iter()
             .chain(i.checked_sub(1).and_then(|j| donor.get(j)))
         {
-            let gap = t.0.abs_diff(frame);
-            if gap < max_core {
-                let next = (gap, t.0.min(frame), t.0.max(frame) + 1);
+            let (lo, hi) = (t.0.min(frame), t.0.max(frame) + 1);
+            let width = (hi - lo).max(limits.min_core);
+            if let Some(window) = fit_valid_core(lo, hi, width, &safe, n_frames, limits) {
+                let next = (hi - lo - 1, lo, hi, (window.start, window.end));
                 best = Some(best.map_or(next, |old| std::cmp::min(old, next)));
             }
         }
     }
-    let (_, lo, hi) = best?;
-    let proposed = centered(lo, hi, (hi - lo).max(limits.min_core), safe);
-    let padded = padded_window(&proposed, limits.pad, n_frames);
-    (padded.end - padded.start <= limits.max_padded).then_some((proposed.start, proposed.end))
+    best.map(|(_, _, _, window)| window)
 }
 
 fn extend_core_events<P: DataProvider>(
@@ -663,15 +711,7 @@ where
     let donor_times = session.spike_times(donor);
     let requested = match config.window_core {
         Some((start, end)) => start..end,
-        None => {
-            if auto_max_core(&limits, trace.n_frames) < limits.min_core {
-                return Err(RerunPreflightError::InvalidConfig(
-                    "padded sorter input exceeds 240 seconds",
-                ));
-            }
-            auto_core(donor_times, safe.clone(), trace.n_frames, &limits)
-                .ok_or(RerunPreflightError::NoDonorSpikesInCore { donor })?
-        }
+        None => auto_core(donor_times, donor, safe.clone(), trace.n_frames, &limits)?,
     };
     let invalid = |window: &Range<u64>| RerunPreflightError::InvalidCore {
         start: window.start,
@@ -1172,6 +1212,27 @@ mod tests {
                 missing_frame: None,
             }
         }
+
+        fn long_recording(spikes: [&[u64]; 3]) -> Self {
+            let mut fixture = Self::new();
+            fixture.n_frames = 500_000;
+            fixture
+                .trace
+                .resize(fixture.n_frames as usize * CHANNELS, 0.0);
+            fixture.spikes = spikes
+                .map(|times| times.iter().copied().map(SampleIndex).collect())
+                .into();
+            for spike in fixture.spikes.iter().flatten() {
+                fixture.trace[spike.0 as usize * CHANNELS] = -10.0;
+            }
+            File::options()
+                .write(true)
+                .open(&fixture.path)
+                .unwrap()
+                .set_len(fixture.n_frames * CHANNELS as u64 * 4)
+                .unwrap();
+            fixture
+        }
     }
 
     impl DataProvider for Fixture {
@@ -1347,6 +1408,12 @@ mod tests {
     }
 
     #[test]
+    fn padded_frame_cap_floors_fractional_rates() {
+        let limits = window_limits(&config(), 1000.003).unwrap();
+        assert_eq!(limits.max_padded, 240_000);
+    }
+
+    #[test]
     fn preflight_rejects_oversized_padding_before_reading_the_crop() {
         let mut fixture = Fixture::new();
         fixture.n_frames = 300_000;
@@ -1386,24 +1453,11 @@ mod tests {
 
     #[test]
     fn automatic_and_alternative_cores_respect_padded_duration() {
-        let mut fixture = Fixture::new();
-        fixture.n_frames = 500_000;
-        fixture
-            .trace
-            .resize(fixture.n_frames as usize * CHANNELS, 0.0);
-        fixture.spikes = [[140_000, 290_000].as_slice(), &[265_000], &[430_000]]
-            .map(|times| times.iter().copied().map(SampleIndex).collect())
-            .into();
-        for spike in fixture.spikes.iter().flatten() {
-            fixture.trace[spike.0 as usize * CHANNELS] = -10.0;
-        }
-        File::options()
-            .write(true)
-            .open(&fixture.path)
-            .unwrap()
-            .set_len(fixture.n_frames * CHANNELS as u64 * 4)
-            .unwrap();
-        let session = Session::in_memory(fixture);
+        let session = Session::in_memory(Fixture::long_recording([
+            &[140_000, 290_000],
+            &[265_000],
+            &[430_000],
+        ]));
         let config = RerunPlanConfig {
             pad_sec: 60.0,
             ..RerunPlanConfig::default()
@@ -1413,6 +1467,7 @@ mod tests {
         let p = &plan.provenance;
         assert_eq!(plan.donor_core_anchor_count, 1);
         assert!(p.pad_end - p.pad_start <= limits.max_padded);
+        assert_eq!(p.core_end - p.core_start, 175_000);
         let suggestion = |cluster| {
             plan.candidate_anchors
                 .iter()
@@ -1430,16 +1485,81 @@ mod tests {
             .iter()
             .any(|report| report.cluster == DEST && report.status == AnchorStatus::Assessable));
         assert_eq!(suggestion(NO_ANCHORS), None);
+    }
 
-        let impossible = RerunPlanConfig {
+    #[test]
+    fn automatic_core_fits_a_minimum_width_only_near_the_edge() {
+        let config = RerunPlanConfig {
+            pad_sec: 60.0,
             min_core_sec: 121.0,
-            ..config
+            ..RerunPlanConfig::default()
         };
+        let limits = window_limits(&config, 1000.0).unwrap();
+        let session = Session::in_memory(Fixture::long_recording([
+            &[140_000],
+            &[265_000],
+            &[430_000],
+        ]));
+        let plan = plan_bounded_rerun(&session, DONOR, &config).unwrap();
+        let p = &plan.provenance;
+        assert_eq!(p.pad_start, 0);
+        assert!(p.pad_end - p.pad_start <= limits.max_padded);
+        assert!(p.core_end - p.core_start >= 121_000);
+
+        let session = Session::in_memory(Fixture::long_recording([
+            &[250_000],
+            &[265_000],
+            &[430_000],
+        ]));
         assert!(matches!(
-            plan_bounded_rerun(&session, DONOR, &impossible),
+            plan_bounded_rerun(&session, DONOR, &config),
             Err(RerunPreflightError::InvalidConfig(
                 "padded sorter input exceeds 240 seconds"
             ))
+        ));
+    }
+
+    #[test]
+    fn alternative_core_fits_widely_separated_anchors_near_the_edge() {
+        let session =
+            Session::in_memory(Fixture::long_recording([&[10_000], &[150_000], &[430_000]]));
+        let mut config = RerunPlanConfig {
+            pad_sec: 60.0,
+            min_core_sec: 121.0,
+            ..RerunPlanConfig::default()
+        };
+        let plan = plan_bounded_rerun(&session, DONOR, &config).unwrap();
+        let report = plan
+            .candidate_anchors
+            .iter()
+            .find(|r| r.cluster == DEST)
+            .unwrap();
+        assert_eq!(report.status, AnchorStatus::UnassessableNoAnchors);
+        config.window_core = Some(report.suggested_anchor_window.unwrap());
+        let plan = plan_bounded_rerun(&session, DONOR, &config).unwrap();
+        let p = &plan.provenance;
+        assert_eq!(p.pad_start, 0);
+        assert_eq!(Some((p.core_start, p.core_end)), config.window_core);
+        assert!(p.pad_end - p.pad_start <= 240_000);
+        assert!(plan
+            .candidate_anchors
+            .iter()
+            .any(|report| report.cluster == DEST && report.status == AnchorStatus::Assessable));
+    }
+
+    #[test]
+    fn automatic_core_reports_invalid_core_when_the_safe_domain_is_too_short() {
+        let session = Session::in_memory(Fixture::new());
+        let config = RerunPlanConfig {
+            min_core_sec: 45.0,
+            ..RerunPlanConfig::default()
+        };
+        assert!(matches!(
+            plan_bounded_rerun(&session, DONOR, &config),
+            Err(RerunPreflightError::InvalidCore {
+                start: 5_000,
+                end: 45_000
+            })
         ));
     }
 
