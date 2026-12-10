@@ -1670,21 +1670,36 @@ fn path_executable(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
         })
 }
 
+fn command_for_executable(path: &Path) -> std::process::Command {
+    let program = if path.is_relative()
+        && path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    std::process::Command::new(program)
+}
+
 /// Prefer an explicit interpreter, then uv's script environment, then Python on PATH.
 fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std::process::Command {
     use std::process::Command;
 
     if let Some(path) = override_path {
-        return Command::new(path);
+        return command_for_executable(path);
     }
     if let Some(python) = std::env::var_os("SORREL_PYTHON") {
-        return Command::new(python);
+        return command_for_executable(Path::new(&python));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
     if let Some(uv) = path_executable(&path, uv_name) {
         let mut command = Command::new(uv);
-        command.args(["run", "--script"]).args(uv_args);
+        command
+            .args(["run", "--no-config", "--no-project", "--script"])
+            .args(uv_args);
         return command;
     }
     if cfg!(windows) {

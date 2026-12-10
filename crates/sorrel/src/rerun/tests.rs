@@ -188,18 +188,23 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
     // Isolate PATH and interpreter overrides from the parallel test harness.
     const CHILD: &str = "SORREL_TEST_UV_FALLBACK";
     if let Some(uv) = std::env::var_os(CHILD) {
+        let exec = RerunExecConfig::default();
         for sorter in SorterId::ALL {
-            let mut command = resolve_sorter_command(sorter, &RerunExecConfig::default());
+            let command = resolve_sorter_command(sorter, &exec);
             assert_eq!(command.get_program(), uv.as_os_str());
-            command.arg("sorter-probe.py");
+            let (job, command) = JobDir::prepare(&exec, command).unwrap();
+            assert_eq!(command.get_current_dir(), Some(job.path.as_path()));
             let args: Vec<_> = command
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
                 .collect();
             let (script, args) = args.split_last().unwrap();
-            assert_eq!(*script, "sorter-probe.py");
-            assert_eq!(&args[..2], ["run", "--script"]);
-            let (options, remainder) = args[2..].as_chunks::<2>();
+            assert_eq!(Path::new(*script), job.path.join("sorrel_rerun.py"));
+            assert_eq!(
+                &args[..4],
+                ["run", "--no-config", "--no-project", "--script"]
+            );
+            let (options, remainder) = args[4..].as_chunks::<2>();
             assert!(remainder.is_empty(), "{sorter}: {args:?}");
             for [flag, value] in options {
                 assert!(
@@ -213,7 +218,7 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
             }
             if sorter == SorterId::Dartsort {
                 assert_eq!(
-                    &args[2..],
+                    &args[4..],
                     [
                         "--python",
                         "3.12",

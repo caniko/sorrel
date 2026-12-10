@@ -59,15 +59,18 @@ impl Default for RerunExecConfig {
 }
 
 fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
-    if let Some(python) = &exec.python_override {
-        return Command::new(python);
-    }
-    let python = std::env::var_os(format!(
-        "SORREL_SORTER_PYTHON_{}",
-        sorter.as_str().to_ascii_uppercase()
-    ))
-    .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"))
-    .or_else(|| std::env::var_os("SORREL_PYTHON"));
+    let python = exec
+        .python_override
+        .as_ref()
+        .map(|path| path.as_os_str().to_os_string())
+        .or_else(|| {
+            std::env::var_os(format!(
+                "SORREL_SORTER_PYTHON_{}",
+                sorter.as_str().to_ascii_uppercase()
+            ))
+        })
+        .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"))
+        .or_else(|| std::env::var_os("SORREL_PYTHON"));
     const SI_PREPROCESSING: &str = "spikeinterface[preprocessing]>=0.105,<0.107";
     let uv_args: &[&str] = match sorter {
         SorterId::Lupin => &["--with", "spikeinterface[sorters_internal,lupin]>=0.105,<0.107"],
@@ -119,7 +122,7 @@ impl JobDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir();
+        let root = std::path::absolute(std::env::temp_dir())?;
         let builder = DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -154,6 +157,7 @@ impl JobDir {
         let job = Self::new(exec.keep_artifacts).context("create rerun job directory")?;
         let script = job.path.join("sorrel_rerun.py");
         fs::write(&script, SCRIPT).context("write sorrel_rerun.py")?;
+        command.current_dir(&job.path);
         command.arg(script);
         Ok((job, command))
     }
