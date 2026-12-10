@@ -66,12 +66,12 @@ impl RehomeState {
             job.cancel();
         }
         self.rerun.cancel_preflight();
-        self.rerun.cancel_probe();
         self.rerun.cancel();
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.cancel();
+        self.rerun.cancel_probe();
         if let Some(mut job) = self.job.take() {
             job.cancel_and_join();
         }
