@@ -576,34 +576,14 @@ fn to_user_path_wide(path: &Path) -> io::Result<Vec<u16>> {
     }
 }
 
-fn program_exists(path: &Path) -> bool {
-    let Ok(user_path) = to_user_path_wide(path) else {
-        return false;
-    };
+fn program_exists(path: &Path) -> Option<Vec<u16>> {
+    let user_path = to_user_path_wide(path).ok()?;
     // SAFETY: `user_path` is NUL-terminated. Matches Rust std's `program_exists`
     // (`args::to_user_path` + `GetFileAttributesW` without opening or following links).
-    unsafe { GetFileAttributesW(user_path.as_ptr()) != INVALID_FILE_ATTRIBUTES }
-}
-
-fn same_directory(a: &Path, b: &Path) -> bool {
-    let open_dir = |dir: &Path| {
-        OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(dir)
-    };
-    if let (Ok(ha), Ok(hb)) = (open_dir(a), open_dir(b)) {
-        if let (Ok(ga), Ok(gb)) = (
-            final_path_name_wide(ha.as_raw_handle(), VOLUME_NAME_GUID),
-            final_path_name_wide(hb.as_raw_handle(), VOLUME_NAME_GUID),
-        ) {
-            return ga == gb;
-        }
-    }
-    match (to_user_path_wide(a), to_user_path_wide(b)) {
-        (Ok(ua), Ok(ub)) => ua == ub,
-        _ => a == b,
+    if unsafe { GetFileAttributesW(user_path.as_ptr()) } == INVALID_FILE_ATTRIBUTES {
+        None
+    } else {
+        Some(user_path)
     }
 }
 
@@ -665,19 +645,19 @@ pub(super) fn plan_bare_executable_pin(
     if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
         system_dirs.push(win);
     }
-    let Some((sys_dir, sys_match)) = system_dirs.into_iter().find_map(|dir| {
+    let Some((sys_match, sys_wide)) = system_dirs.into_iter().find_map(|dir| {
         let file = dir.join(&candidate);
-        program_exists(&file).then_some((dir, file))
+        program_exists(&file).map(|wide_hit| (file, wide_hit))
     }) else {
         return Ok(BareExePin::KeepBare);
     };
-    let Some(first_path_dir) = path_entries
+    let Some(first_path_wide) = path_entries
         .iter()
-        .find(|dir| program_exists(&dir.join(&candidate)))
+        .find_map(|dir| program_exists(&dir.join(&candidate)))
     else {
         return Ok(BareExePin::KeepBare);
     };
-    if same_directory(first_path_dir, &sys_dir) {
+    if first_path_wide == sys_wide {
         return Ok(BareExePin::KeepBare);
     }
     if has_exe_suffix(&sys_match) {
@@ -685,7 +665,7 @@ pub(super) fn plan_bare_executable_pin(
     }
     let mut with_exe = sys_match.as_os_str().to_os_string();
     with_exe.push(".exe");
-    if program_exists(Path::new(&with_exe)) {
+    if program_exists(Path::new(&with_exe)).is_some() {
         anyhow::bail!(
             "explicit bare launcher '{}' resolves to '{}', which is shadowed by both '{}' and PATH; pass the full executable path",
             name.display(),
