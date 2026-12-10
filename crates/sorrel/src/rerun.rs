@@ -18,7 +18,9 @@ use sorrel_data::rerun::{
     evaluate_rerun_output, plan_bounded_rerun, RerunEvidenceReport, RerunOutputPayload, RerunPlan,
     RerunPlanConfig,
 };
-use sorrel_data::sorters::{ComputeDevice, PreprocessingOwner, SorterId, SorterProbeReport};
+use sorrel_data::sorters::{
+    ComputeDevice, PreprocessingOwner, SorterAvailability, SorterId, SorterProbeReport,
+};
 use sorrel_data::{Actor, Method, Session, SessionHost};
 use sorrel_io::kilosort::PhyLabel;
 use sorrel_io::{ClusterId, DataProvider, HasGeometry};
@@ -66,7 +68,14 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
     let uv_args: &[&str] = match sorter {
         SorterId::Lupin => &["--with", "spikeinterface[sorters_internal,lupin]>=0.105,<0.107"],
         SorterId::Kilosort4 => &["--with", SI_PREPROCESSING, "--with", "kilosort>=4.1.1"],
-        SorterId::Dartsort => &["--python", "3.12", "--with", SI_PREPROCESSING, "dartsort"],
+        SorterId::Dartsort => &[
+            "--python",
+            "3.12",
+            "--with",
+            SI_PREPROCESSING,
+            "--with",
+            "dartsort",
+        ],
         SorterId::VanillaSort => &[
             "--with",
             "spikeinterface[preprocessing]>=0.106,<0.107",
@@ -315,14 +324,63 @@ pub fn probe_all_sorters(
             groups.push((command, vec![sorter]));
         }
     }
-    let mut groups = groups.into_iter();
-    let (command, sorters) = groups.next().expect("nonempty sorter registry");
-    // Keep the first runtime's metadata; availability is specific to each group.
-    let mut report = probe(command, &sorters, exec, cancel)?;
+    let mut report: Option<SorterProbeReport> = None;
+    let mut first_error = None;
+    let mut failed = Vec::new();
     for (command, sorters) in groups {
-        report
-            .sorters
-            .extend(probe(command, &sorters, exec, cancel)?.sorters);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("rerun cancelled".into());
+        }
+        let result = probe(command, &sorters, exec, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("rerun cancelled".into());
+        }
+        match result {
+            Ok(mut runtime) => {
+                if let Some(report) = &mut report {
+                    if report.python_executable != runtime.python_executable {
+                        report.python_executable = None;
+                    }
+                    if report.python_version != runtime.python_version {
+                        report.python_version = None;
+                    }
+                    if report.spikeinterface_version != runtime.spikeinterface_version {
+                        report.spikeinterface_version = None;
+                    }
+                    if report.gpu != runtime.gpu {
+                        report.gpu = None;
+                    }
+                    report.sorters.append(&mut runtime.sorters);
+                } else {
+                    report = Some(runtime);
+                }
+            }
+            Err(error) => {
+                failed.extend(sorters.into_iter().map(|sorter| SorterAvailability {
+                    sorter,
+                    available: false,
+                    version: None,
+                    supported_devices: Vec::new(),
+                    resolved_auto_device: None,
+                    error: Some(error.clone()),
+                    python_executable: None,
+                    python_version: None,
+                    spikeinterface_version: None,
+                    gpu: None,
+                }));
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    let Some(mut report) = report else {
+        return Err(first_error.expect("nonempty sorter registry"));
+    };
+    if !failed.is_empty() {
+        report.python_executable = None;
+        report.python_version = None;
+        report.spikeinterface_version = None;
+        report.gpu = None;
+        report.sorters.extend(failed);
     }
     report.sorters.sort_unstable_by_key(|entry| {
         SorterId::ALL
@@ -374,7 +432,7 @@ fn probe(
         );
         let output = File::open(output)
             .with_context(|| format!("open sorter probe JSON: {}", exit.diagnostic()))?;
-        let report: SorterProbeReport =
+        let mut report: SorterProbeReport =
             serde_json::from_reader(BufReader::new(output)).context("decode sorter probe JSON")?;
         anyhow::ensure!(
             report
@@ -384,6 +442,16 @@ fn probe(
                 .eq(sorters.iter().copied()),
             "sorter probe response disagrees with invocation"
         );
+        for entry in &mut report.sorters {
+            entry
+                .python_executable
+                .clone_from(&report.python_executable);
+            entry.python_version.clone_from(&report.python_version);
+            entry
+                .spikeinterface_version
+                .clone_from(&report.spikeinterface_version);
+            entry.gpu.clone_from(&report.gpu);
+        }
         Ok(report)
     })()
     .map_err(|err| format!("{err:#}"))
@@ -679,32 +747,52 @@ fn json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
 }
 
 fn write_probe(out: &mut impl Write, report: &SorterProbeReport) -> io::Result<()> {
-    writeln!(
-        out,
-        "SpikeInterface {}; GPU: {} ({} devices)",
-        report
-            .spikeinterface_version
-            .as_deref()
-            .unwrap_or("unavailable"),
-        report.gpu.backend,
-        report.gpu.device_count
-    )?;
+    let uniform_si = report.spikeinterface_version.is_some()
+        || report
+            .sorters
+            .iter()
+            .all(|entry| entry.spikeinterface_version.is_none());
+    let uniform = report.gpu.is_some() && uniform_si;
+    if uniform {
+        let gpu = report.gpu.as_ref().expect("uniform runtime has GPU info");
+        writeln!(
+            out,
+            "SpikeInterface {}; GPU: {} ({} devices)",
+            report
+                .spikeinterface_version
+                .as_deref()
+                .unwrap_or("unavailable"),
+            gpu.backend,
+            gpu.device_count
+        )?;
+    } else {
+        writeln!(out, "Multiple sorter runtimes probed:")?;
+    }
     for entry in &report.sorters {
         if let Some(device) = entry.resolved_auto_device.filter(|_| entry.available) {
-            writeln!(
+            write!(
                 out,
-                "{} {}: available (auto: {device})",
+                "{} {}: available (auto: {device}",
                 entry.sorter,
                 entry.version.as_deref().unwrap_or("unknown")
             )?;
         } else {
-            writeln!(
+            write!(
                 out,
-                "{}: unavailable ({})",
+                "{}: unavailable ({}",
                 entry.sorter,
                 entry.error.as_deref().unwrap_or("no diagnostic")
             )?;
         }
+        if !uniform {
+            if let Some(gpu) = &entry.gpu {
+                write!(out, "; GPU: {} ({} devices)", gpu.backend, gpu.device_count)?;
+            }
+            if let Some(si) = &entry.spikeinterface_version {
+                write!(out, "; SI {si}")?;
+            }
+        }
+        writeln!(out, ")")?;
     }
     Ok(())
 }

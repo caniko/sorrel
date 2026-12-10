@@ -387,6 +387,14 @@ pub struct SorterAvailability {
     pub supported_devices: Vec<ComputeDevice>,
     pub resolved_auto_device: Option<ComputeDevice>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spikeinterface_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuRuntimeInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,7 +402,8 @@ pub struct SorterProbeReport {
     pub python_executable: Option<String>,
     pub python_version: Option<String>,
     pub spikeinterface_version: Option<String>,
-    pub gpu: GpuRuntimeInfo,
+    #[serde(default)]
+    pub gpu: Option<GpuRuntimeInfo>,
     pub sorters: Vec<SorterAvailability>,
 }
 

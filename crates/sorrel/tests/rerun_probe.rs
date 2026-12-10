@@ -2,14 +2,12 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
-use sorrel_data::sorters::{SorterId, SorterProbeReport};
+use sorrel_data::sorters::{SorterAvailability, SorterId, SorterProbeReport};
 
-#[test]
-fn list_sorters_uses_per_sorter_python_and_probes_the_default_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = r#"#!/usr/bin/env python3
+const INTERPRETER: &str = r#"#!/usr/bin/env python3
 import os, runpy, sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -17,40 +15,67 @@ runtime = Path(sys.argv[0]).name
 with open(os.environ['PROBE_LOG'], 'a') as log:
     print(runtime, file=log)
 name = 'lupin' if runtime == 'lupin-python' else 'spykingcircus2'
-sys.modules['torch'] = None
+if runtime == 'lupin-python' and os.environ.get('LUPIN_CUDA'):
+    sys.modules['torch'] = NS(__version__='test-torch', version=NS(cuda='12.8', hip=None),
+        backends=NS(), cuda=NS(is_available=lambda: True, device_count=lambda: 1,
+                             get_device_name=lambda i: 'Test GPU'))
+else:
+    sys.modules['torch'] = None
 sys.modules['spikeinterface'] = NS(__version__=runtime, sorters=NS(
     sorter_dict={name: NS(is_installed=lambda: True, get_sorter_version=lambda: runtime)},
     get_default_sorter_params=lambda name: {}))
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 "#;
-    let default = dir.path().join("default-python");
-    let lupin = dir.path().join("lupin-python");
-    for launcher in [&default, &lupin] {
-        fs::write(launcher, script).unwrap();
-        fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let log = dir.path().join("probe-log");
+
+fn write_launcher(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn list_sorters(dir: &Path, lupin: &str) -> Command {
+    let default = dir.join("default-python");
+    let lupin_python = dir.join("lupin-python");
+    write_launcher(&default, INTERPRETER);
+    write_launcher(&lupin_python, lupin);
     let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
+    command
+        .args(["rerun", "--list-sorters"])
+        .env_remove("SORREL_PYTHON")
+        .env_remove("LUPIN_CUDA")
+        .env("SORREL_SORTER_PYTHON", default)
+        .env("PROBE_LOG", dir.join("probe-log"));
     for id in SorterId::ALL {
         command.env_remove(format!(
             "SORREL_SORTER_PYTHON_{}",
             id.as_str().to_ascii_uppercase()
         ));
     }
-    let output = command
-        .args(["rerun", "--list-sorters", "--json"])
-        .env_remove("SORREL_PYTHON")
-        .env("SORREL_SORTER_PYTHON", default)
-        .env("SORREL_SORTER_PYTHON_LUPIN", lupin)
-        .env("PROBE_LOG", &log)
-        .output()
-        .unwrap();
+    command.env("SORREL_SORTER_PYTHON_LUPIN", lupin_python);
+    command
+}
+
+fn successful_stdout(output: Output) -> String {
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: SorterProbeReport = serde_json::from_slice(&output.stdout).unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn json_report(command: &mut Command) -> SorterProbeReport {
+    let stdout = successful_stdout(command.arg("--json").output().unwrap());
+    serde_json::from_str(&stdout).unwrap()
+}
+
+fn entry(report: &SorterProbeReport, sorter: SorterId) -> &SorterAvailability {
+    report.sorters.iter().find(|e| e.sorter == sorter).unwrap()
+}
+
+#[test]
+fn list_sorters_uses_per_sorter_python_and_probes_the_default_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = json_report(&mut list_sorters(dir.path(), INTERPRETER));
     assert!(report
         .sorters
         .iter()
@@ -70,7 +95,95 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         ]
     );
     assert_eq!(
-        fs::read_to_string(log).unwrap(),
+        fs::read_to_string(dir.path().join("probe-log")).unwrap(),
         "lupin-python\ndefault-python\n"
+    );
+}
+
+const FAILING_INTERPRETER: &str = "#!/bin/sh\necho 'Lupin interpreter failed' >&2\nexit 3\n";
+
+#[test]
+fn list_sorters_keeps_healthy_results_when_the_first_runtime_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = list_sorters(dir.path(), FAILING_INTERPRETER);
+    let report = json_report(&mut command);
+    assert!(report.sorters.iter().map(|e| e.sorter).eq(SorterId::ALL));
+    let failed = entry(&report, SorterId::Lupin);
+    assert!(!failed.available);
+    assert!(failed
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Lupin interpreter failed"));
+    assert!(failed.gpu.is_none());
+    assert!(failed.python_executable.is_none());
+    assert!(failed.python_version.is_none());
+    assert!(failed.spikeinterface_version.is_none());
+    let healthy = entry(&report, SorterId::SpykingCircus2);
+    assert!(healthy.available);
+    assert_eq!(healthy.gpu.as_ref().unwrap().backend, "none");
+    assert!(healthy.python_executable.is_some());
+    assert!(healthy.python_version.is_some());
+    assert_eq!(
+        healthy.spikeinterface_version.as_deref(),
+        Some("default-python")
+    );
+    assert!(report.gpu.is_none());
+    assert!(report.python_executable.is_none());
+    assert!(report.python_version.is_none());
+    assert!(report.spikeinterface_version.is_none());
+}
+
+#[test]
+fn list_sorters_keeps_distinct_gpus_in_json_and_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = list_sorters(dir.path(), INTERPRETER);
+    command.env("LUPIN_CUDA", "1");
+    let text = successful_stdout(command.output().unwrap());
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("Multiple sorter runtimes probed:"));
+    assert!(lines.any(|line| {
+        line == "lupin lupin-python: available (auto: cuda; GPU: cuda (1 devices); SI lupin-python)"
+    }));
+    assert!(text.contains(
+        "spykingcircus2 default-python: available (auto: cpu; GPU: none (0 devices); SI default-python)"
+    ));
+
+    let report = json_report(&mut command);
+    let lupin = entry(&report, SorterId::Lupin);
+    let circus = entry(&report, SorterId::SpykingCircus2);
+    assert_eq!(lupin.gpu.as_ref().unwrap().backend, "cuda");
+    assert_eq!(circus.gpu.as_ref().unwrap().backend, "none");
+    assert_eq!(
+        lupin.spikeinterface_version.as_deref(),
+        Some("lupin-python")
+    );
+    assert_eq!(
+        circus.spikeinterface_version.as_deref(),
+        Some("default-python")
+    );
+    assert!(report.gpu.is_none());
+    assert!(report.spikeinterface_version.is_none());
+    assert!(report.python_executable.is_some());
+    assert_eq!(report.python_executable, lupin.python_executable);
+    assert!(report.python_version.is_some());
+    assert_eq!(report.python_version, circus.python_version);
+}
+
+#[test]
+fn list_sorters_returns_the_first_error_when_every_runtime_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = list_sorters(dir.path(), FAILING_INTERPRETER);
+    write_launcher(
+        &dir.path().join("default-python"),
+        "#!/bin/sh\necho default >> \"$PROBE_LOG\"\nexit 4\n",
+    );
+    let output = command.arg("--json").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Lupin interpreter failed"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("probe-log")).unwrap(),
+        "default\n"
     );
 }

@@ -303,7 +303,7 @@ impl RerunUiState {
             self.invalidate();
             self.needs_preflight = true;
         }
-        self.probe.show(ui, &theme);
+        self.probe.show(ui, &theme, settings.sorter);
         if refresh || self.needs_preflight {
             self.preflight(session, donor);
         }
@@ -425,7 +425,7 @@ impl SorterProbe {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, theme: &Theme) {
+    fn show(&mut self, ui: &mut Ui, theme: &Theme, selected_sorter: SorterId) {
         ui.horizontal_wrapped(|ui| {
             let button = ui.add_enabled(
                 self.executor.is_some() && self.job.is_none(),
@@ -457,7 +457,26 @@ impl SorterProbe {
         });
         match self.result.as_ref() {
             Some(Ok(report)) => {
-                ui.weak(gpu_summary(&report.gpu));
+                let selected = report
+                    .sorters
+                    .iter()
+                    .find(|entry| entry.sorter == selected_sorter);
+                let gpu = selected
+                    .and_then(|entry| entry.gpu.as_ref())
+                    .or(report.gpu.as_ref());
+                if let Some(gpu) = gpu {
+                    let summary = gpu_summary(gpu);
+                    ui.weak(if report.gpu.is_some() {
+                        summary
+                    } else {
+                        format!("{} runtime · {summary}", selected_sorter.display_name())
+                    });
+                } else {
+                    ui.colored_label(
+                        theme.warn,
+                        format!("{} runtime probe failed", selected_sorter.display_name()),
+                    );
+                }
             }
             Some(Err(error)) => {
                 ui.colored_label(theme.danger, format!("Sorter probe: {error}"));

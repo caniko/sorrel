@@ -15,7 +15,7 @@ We do not have native access to every OS and GPU combination Sorrel targets. Rep
 ### Checklist
 
 - [ ] **macOS Apple Silicon (`aarch64-darwin`, Metal/MPS) — [#98](https://github.com/caniko/sorrel/issues/98)**
-  - Build `nix build .#lupin-mps` in Sorrel. In the pinned [`caniko/spikeinterface`](https://github.com/caniko/spikeinterface/tree/feat/nix-flake-harbor-py-lupin/nix/smoke.py) checkout, enter `nix develop .#mps` and run `python nix/smoke.py --device mps`.
+  - Build `nix build .#lupin-mps` in Sorrel. In the pinned [`caniko/spikeinterface`](https://github.com/caniko/spikeinterface/blob/de45fd3d74912ecec624cd75a3ac8c220bc996df/nix/smoke.py) checkout, enter `nix develop .#mps` and run `python nix/smoke.py --device mps`.
   - Run `sorrel rerun --list-sorters --json` inside `nix develop .#lupin-mps` and confirm `gpu.backend == "mps"`.
   - Run `sorrel rerun <dataset> --cluster <id> --sorter lupin --device mps` and verify `resolved_device == "mps"` and GUI cancel behavior.
 - [ ] **macOS Intel (`x86_64-darwin`, CPU) — [#98](https://github.com/caniko/sorrel/issues/98)**

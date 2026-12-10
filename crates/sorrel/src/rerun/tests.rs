@@ -149,6 +149,89 @@ fn rejects_incomplete_apply_and_core_options_and_conflicting_modes() {
     assert!(parse(&["--timeout-sec", "0"]).is_err());
 }
 
+#[test]
+fn uv_fallback_supplies_only_paired_options_before_the_script() {
+    // Isolate PATH and interpreter overrides from the parallel test harness.
+    const CHILD: &str = "SORREL_TEST_UV_FALLBACK";
+    if let Some(uv) = std::env::var_os(CHILD) {
+        for sorter in SorterId::ALL {
+            let mut command = resolve_sorter_command(sorter, &RerunExecConfig::default());
+            assert_eq!(command.get_program(), uv.as_os_str());
+            command.arg("sorter-probe.py");
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            let (script, args) = args.split_last().unwrap();
+            assert_eq!(*script, "sorter-probe.py");
+            assert_eq!(&args[..2], ["run", "--script"]);
+            let (options, remainder) = args[2..].as_chunks::<2>();
+            assert!(remainder.is_empty(), "{sorter}: {args:?}");
+            for [flag, value] in options {
+                assert!(
+                    matches!(*flag, "--with" | "--python"),
+                    "{sorter}: [{flag:?}, {value:?}]"
+                );
+                assert!(
+                    !value.is_empty() && !value.starts_with('-'),
+                    "{sorter}: [{flag:?}, {value:?}]"
+                );
+            }
+            if sorter == SorterId::Dartsort {
+                assert_eq!(
+                    &args[2..],
+                    [
+                        "--python",
+                        "3.12",
+                        "--with",
+                        "spikeinterface[preprocessing]>=0.105,<0.107",
+                        "--with",
+                        "dartsort",
+                    ]
+                );
+            }
+        }
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uv = dir.path().join(if cfg!(windows) { "uv.exe" } else { "uv" });
+    File::create(&uv).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "rerun::tests::uv_fallback_supplies_only_paired_options_before_the_script",
+        ])
+        .env(CHILD, &uv)
+        .env("PATH", dir.path())
+        .env_remove("SORREL_PYTHON")
+        .env_remove("SORREL_SORTER_PYTHON");
+    for sorter in SorterId::ALL {
+        command.env_remove(format!(
+            "SORREL_SORTER_PYTHON_{}",
+            sorter.as_str().to_ascii_uppercase()
+        ));
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn cancelled_probe_all_returns_cancellation_not_a_runtime_report() {
+    let result = probe_all_sorters(&RerunExecConfig::default(), &AtomicBool::new(true));
+    assert_eq!(result.unwrap_err(), "rerun cancelled");
+}
+
 #[cfg(unix)]
 mod subprocess {
     use std::net::{SocketAddr, TcpStream};
@@ -357,6 +440,26 @@ time.sleep(30)
     }
 
     #[test]
+    fn cancellation_during_probe_all_is_not_a_runtime_failure() {
+        let fixture = Fixture::new();
+        let ready = fixture.dir.path().join("probe-ready");
+        let exec = fixture.stub(
+            "from pathlib import Path\nimport time\nPath(__file__).with_name('probe-ready').touch()\ntime.sleep(10)",
+        );
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| probe_all_sorters(&exec, &cancel));
+            let started = Instant::now();
+            while !ready.exists() && started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            assert!(ready.exists(), "sorter probe did not start");
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(job.join().unwrap().unwrap_err(), "rerun cancelled");
+        });
+    }
+
+    #[test]
     fn timeout_kills_the_process_group_and_reaps_the_leader() {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
@@ -479,19 +582,20 @@ runpy.run_path(script, run_name='__main__')
         ] {
             let exec = fixture.stub(&stub.replace("TEST_BACKEND", backend));
             let report = probe_all_sorters(&exec, &AtomicBool::new(false)).unwrap();
-            assert_eq!(report.gpu.backend, backend);
-            assert_eq!(report.gpu.available, count > 0);
-            assert_eq!(report.gpu.device_count, count);
-            assert_eq!(report.gpu.devices.len(), count);
+            let gpu = report.gpu.as_ref().unwrap();
+            assert_eq!(gpu.backend, backend);
+            assert_eq!(gpu.available, count > 0);
+            assert_eq!(gpu.device_count, count);
+            assert_eq!(gpu.devices.len(), count);
             assert_eq!(
-                report.gpu.hip_version.as_deref(),
+                gpu.hip_version.as_deref(),
                 (backend == "rocm").then_some("7.0")
             );
             assert_eq!(
-                report.gpu.cuda_version.as_deref(),
+                gpu.cuda_version.as_deref(),
                 (backend == "cuda").then_some("12.8")
             );
-            assert_eq!(report.gpu.mps_available, backend == "mps");
+            assert_eq!(gpu.mps_available, backend == "mps");
             let lookup = |id| {
                 report
                     .sorters
@@ -500,6 +604,7 @@ runpy.run_path(script, run_name='__main__')
                     .unwrap()
             };
             assert_eq!(lookup(SorterId::Lupin).resolved_auto_device, Some(device));
+            assert_eq!(lookup(SorterId::Lupin).gpu.as_ref(), Some(gpu));
             assert_eq!(lookup(SorterId::RtSort).available, backend == "cuda");
             assert_eq!(
                 lookup(SorterId::SpykingCircus2).resolved_auto_device,

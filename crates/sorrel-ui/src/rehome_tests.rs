@@ -502,7 +502,7 @@ fn probe_report() -> SorterProbeReport {
         python_executable: None,
         python_version: None,
         spikeinterface_version: None,
-        gpu: GpuRuntimeInfo {
+        gpu: Some(GpuRuntimeInfo {
             backend: "rocm".into(),
             available: true,
             device_count: 1,
@@ -511,7 +511,7 @@ fn probe_report() -> SorterProbeReport {
             cuda_version: None,
             hip_version: Some("test".into()),
             mps_available: false,
-        },
+        }),
         sorters: vec![
             SorterAvailability {
                 sorter: SorterId::Lupin,
@@ -520,6 +520,10 @@ fn probe_report() -> SorterProbeReport {
                 supported_devices: vec![ComputeDevice::Cpu, ComputeDevice::Rocm(None)],
                 resolved_auto_device: Some(ComputeDevice::Rocm(None)),
                 error: None,
+                python_executable: None,
+                python_version: None,
+                spikeinterface_version: None,
+                gpu: None,
             },
             SorterAvailability {
                 sorter: SorterId::SpykingCircus2,
@@ -528,6 +532,10 @@ fn probe_report() -> SorterProbeReport {
                 supported_devices: vec![ComputeDevice::Cpu],
                 resolved_auto_device: Some(ComputeDevice::Cpu),
                 error: None,
+                python_executable: None,
+                python_version: None,
+                spikeinterface_version: None,
+                gpu: None,
             },
             SorterAvailability {
                 sorter: SorterId::Kilosort4,
@@ -536,6 +544,10 @@ fn probe_report() -> SorterProbeReport {
                 supported_devices: vec![],
                 resolved_auto_device: None,
                 error: Some("Kilosort4 is not installed".into()),
+                python_executable: None,
+                python_version: None,
+                spikeinterface_version: None,
+                gpu: None,
             },
         ],
     }
@@ -583,6 +595,54 @@ fn rerun_probe_reports_runtime_and_sorter_availability_off_lock() {
     h.get_by_label("CPU only");
     pick(&mut h, "Spyking Circus 2", "Kilosort4");
     h.get_by_label("Unavailable");
+}
+
+#[test]
+fn rerun_probe_shows_only_the_selected_runtime_gpu() {
+    let mut report = probe_report();
+    let rocm = report.gpu.take().unwrap();
+    for entry in &mut report.sorters {
+        match entry.sorter {
+            SorterId::Lupin => entry.gpu = Some(rocm.clone()),
+            SorterId::SpykingCircus2 => {
+                entry.gpu = Some(GpuRuntimeInfo {
+                    backend: "none".into(),
+                    available: false,
+                    device_count: 0,
+                    devices: Vec::new(),
+                    hip_version: None,
+                    ..rocm.clone()
+                });
+            }
+            SorterId::Kilosort4 => entry.error = Some("interpreter exited".into()),
+            _ => unreachable!(),
+        }
+    }
+    let mut app = rerun_fixture((1000, 1300))
+        .with_sorter_probe_executor(Arc::new(move |_| Ok(report.clone())));
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label("Probe sorters").click();
+    h.step();
+    settle.set(true);
+    h.run_ok();
+
+    let rocm = "Lupin runtime · GPU: ROCm (AMD Radeon Test)";
+    let cpu = "Spyking Circus 2 runtime · GPU: none (CPU only)";
+    h.get_by_label(rocm);
+    pick(&mut h, "Lupin", "Spyking Circus 2");
+    h.get_by_label(cpu);
+    assert!(h.query_by_label(rocm).is_none());
+    pick(&mut h, "Spyking Circus 2", "Kilosort4");
+    h.get_by_label("Kilosort4 runtime probe failed");
+    assert!(h.query_by_label(cpu).is_none());
+    assert!(h.query_by_label(rocm).is_none());
 }
 
 #[test]
