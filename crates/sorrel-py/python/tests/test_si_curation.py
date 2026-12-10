@@ -4,6 +4,7 @@ reproduces the units. Expected trains come from the original sorting."""
 import json
 import warnings
 from pathlib import Path
+from struct import pack
 
 import numpy as np
 import pytest
@@ -16,11 +17,13 @@ import sorrel
 MOVED = [0, 1, 2, 5]
 
 
-def make_analyzer(tmp_path: Path, unit_ids=None):
+def make_analyzer(tmp_path: Path, unit_ids=None, *, sorting=None):
     warnings.simplefilter("ignore")
     # SI 0.105's generator names units "0".."4" (strings), as many extractors do.
     rec, sort = si.generate_ground_truth_recording(durations=[3.0], num_units=5, seed=0)
-    if unit_ids is not None:
+    if sorting is not None:
+        sort = sorting(rec.sampling_frequency)
+    elif unit_ids is not None:
         sort = sort.rename_units(unit_ids)
     # Sorrel maps the trace from a raw binary named in recording.json.
     si.write_binary_recording(rec, file_paths=[tmp_path / "rec.raw"], dtype="int16")
@@ -156,6 +159,93 @@ def test_apply_curation_reproduces_split_labels_and_repeated_edits(tmp_path: Pat
     quality = dict(zip(curated.unit_ids, curated.get_property("quality")))
     assert quality["5"] == "good"
     assert [q for u, q in quality.items() if u != "5"] == [""] * (len(want) - 1)
+
+
+@pytest.mark.parametrize("tie_order", [(0, 1), (1, 0)])
+def test_apply_curation_merge_split_equal_frame_row_order(tmp_path: Path, tie_order) -> None:
+    def sorting(sample_rate):
+        spikes = np.array(
+            [(100, slot, 0, slot) for slot in tie_order] + [(200, 1, 0, 2)],
+            dtype=[("sample_index", "i8"), ("unit_index", "i8"),
+                   ("segment_index", "i8"), ("source_row", "i8")],
+        )
+        return si.NumpySorting(spikes, sample_rate, ["0", "1"])
+
+    _, original = make_analyzer(tmp_path, sorting=sorting)
+    sa = tmp_path / "sa"
+    s = sorrel.Session.open(sa)
+    s.merge([0], 1)
+    child = s.split(1, [0])
+    s.save()
+
+    # Sorrel's saved global rows break frame ties by original cluster slot.
+    # Read SI's original row marker, not a train whose equal frames compare equal.
+    sorrel_slots = np.load(sa / "spike_clusters.npy")[:2]
+    assert sorrel_slots.tolist() == [child, 1]
+    si_id = {child: str(child), 1: str(child + 1)}
+    sorrel_units = {row: si_id[slot] for row, slot in enumerate(sorrel_slots)}
+    with pytest.raises(ValueError, match="equal-frame spikes from different original units"):
+        sorrel.read_curation(sa)
+
+    # Bypass the guard to see which source rows SI would assign.
+    doc = json.loads((sa / "curation.json").read_text())
+    curated = sc.apply_curation(original, doc, censor_ms=None)
+    tied = curated.to_spike_vector()[:2]
+    actual = dict(zip(tied["source_row"], curated.unit_ids[tied["unit_index"]]))
+    if tie_order == (0, 1):
+        assert actual == sorrel_units
+    else:
+        assert actual == {0: sorrel_units[1], 1: sorrel_units[0]}
+
+
+def test_apply_curation_after_rehome_batch_edits_donor_remainder(tmp_path: Path) -> None:
+    def sorting(sample_rate):
+        trains = {"0": [100, 300, 500, 700], "1": [200, 600], "2": [400]}
+        return si.NumpySorting.from_unit_dict(
+            {uid: np.array(spikes) for uid, spikes in trains.items()}, sample_rate,
+        )
+
+    analyzer, _ = make_analyzer(tmp_path, sorting=sorting)
+    sa = tmp_path / "sa"
+    journal = tmp_path / "rehome.journal"
+    # The Python API has no batch method. Seed one v3 journal Node using
+    # its native header and the MessagePack form of Batch([Split, Merge]).
+    sorrel.Session.open(sa, journal=journal)
+    batch = (
+        b"\x81\xa4Node\x95\x00\xc0\xa5Human\x00"
+        b"\x81\xa5Batch\x91\x92"
+        b"\x81\xa5Split\x94\x00\x92\x00\x02\x03\xa6Manual"
+        b"\x81\xa5Merge\x92\x91\x03\x01"
+    )
+    with journal.open("ab") as f:
+        f.write(pack("<I", len(batch)) + batch)
+
+    s = sorrel.Session.open(sa, journal=journal)
+    assert s.spike_times(1) == [100, 200, 500, 600]
+    s.undo()
+    assert s.spike_times(0) == [100, 300, 500, 700]
+    assert s.spike_times(1) == [200, 600]
+    s.redo()
+    child = s.split(0, [0])
+    s.set_label(0, "noise")
+    s.set_label(1, "good")
+    s.set_label(child, "mua")
+    s.save()
+
+    # SI allocates "5" for the first remainder and "6" for its remainder;
+    # Sorrel kept slot 0 for both. The second split has to address SI's "5".
+    curated = sc.apply_curation(analyzer, sorrel.read_curation(sa)).sorting
+    expected = {"1": (1, [100, 200, 500, 600], "good"),
+                "2": (2, [400], "unsorted"),
+                "4": (child, [300], "mua"),
+                "6": (0, [700], "noise")}
+    assert set(curated.unit_ids) == expected.keys()
+    quality = dict(zip(curated.unit_ids, curated.get_property("quality")))
+    for uid, (slot, spikes, label) in expected.items():
+        assert s.spike_times(slot) == spikes
+        assert s.labels()[slot] == label
+        np.testing.assert_array_equal(curated.get_unit_spike_train(uid), spikes)
+        assert quality[uid] == ("" if label == "unsorted" else label)
 
 
 def test_reopen_undo_relabel_restores_presession_label(tmp_path: Path) -> None:
