@@ -152,28 +152,24 @@ fn pin_explicit_path(mut command: Command) -> Result<Command> {
         return Ok(command);
     }
     // On Windows, setting child `PATH` shifts bare-name lookup from application/
-    // system-first to PATH-first. Resolve a bare explicit launcher using Rust's
-    // inherited-PATH lookup order before rewriting child `PATH`.
+    // system-first to PATH-first. Preserve Rust's inherited-PATH selection before
+    // rewriting child `PATH`.
     #[cfg(windows)]
     {
         let program = Path::new(command.get_program());
-        if program.is_relative()
-            && program
-                .parent()
-                .is_none_or(|parent| parent.as_os_str().is_empty())
+        if let windows_job::BareExePin::Pin(resolved) =
+            windows_job::plan_bare_executable_pin(program, &entries)?
         {
-            if let Some(resolved) = windows_job::resolve_bare_executable(program) {
-                let mut rebuilt = Command::new(resolved);
-                rebuilt.args(command.get_args());
-                for (key, value) in command.get_envs() {
-                    if let Some(value) = value {
-                        rebuilt.env(key, value);
-                    } else {
-                        rebuilt.env_remove(key);
-                    }
+            let mut rebuilt = Command::new(resolved);
+            rebuilt.args(command.get_args());
+            for (key, value) in command.get_envs() {
+                if let Some(value) = value {
+                    rebuilt.env(key, value);
+                } else {
+                    rebuilt.env_remove(key);
                 }
-                command = rebuilt;
             }
+            command = rebuilt;
         }
     }
     if entries.is_empty() {

@@ -67,6 +67,13 @@ extern "system" {
     fn GetCurrentProcess() -> RawHandle;
     fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
     fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
+    fn GetFileAttributesW(file_name: *const u16) -> u32;
+    fn GetFullPathNameW(
+        file_name: *const u16,
+        buffer_length: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn LocalFree(ptr: *mut c_void) -> *mut c_void;
@@ -141,6 +148,7 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 const VOLUME_NAME_DOS: u32 = 0x0;
 const VOLUME_NAME_GUID: u32 = 0x1;
 const TOKEN_QUERY: u32 = 0x0008;
@@ -462,30 +470,54 @@ fn query_windows_dir(fetch: unsafe extern "system" fn(*mut u16, u32) -> u32) -> 
     }
 }
 
-/// Resolve an explicit bare command matching Rust's Windows inherited-PATH
-/// lookup order (application dir, System32, Windows, then non-empty parent PATH
-/// entries — never implicit CWD) before rewriting child PATH.
-pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.to_path_buf());
-        }
+fn program_exists(path: &Path) -> bool {
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide_path.contains(&0) {
+        return false;
     }
-    if let Some(sys) = query_windows_dir(GetSystemDirectoryW) {
-        dirs.push(sys);
-    }
-    if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
-        dirs.push(win);
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if !dir.as_os_str().is_empty() {
-                if let Ok(abs) = std::path::absolute(dir) {
-                    dirs.push(abs);
-                }
-            }
-        }
+    wide_path.push(0);
+    // SAFETY: `wide_path` is NUL-terminated. Matches Rust std's `program_exists`
+    // (`GetFileAttributesW` probes existence without opening or following links).
+    unsafe { GetFileAttributesW(wide_path.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn has_exe_suffix(path: &Path) -> bool {
+    const EXE: [u8; 4] = *b".exe";
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    units.len() >= EXE.len()
+        && units[units.len() - EXE.len()..]
+            .iter()
+            .zip(EXE)
+            .all(|(&unit, expected)| {
+                u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(&expected))
+            })
+}
+
+pub(super) enum BareExePin {
+    /// Leave the bare program name intact: Rust's `child_paths`-first search
+    /// with the rewritten `PATH` selects the exact same executable (preserving
+    /// dotted non-`.exe` names such as `python3.12` even beside `python3.12.exe`).
+    KeepBare,
+    /// Pin the program to this exact application/system-dir executable so the
+    /// rewritten child `PATH` cannot shadow it.
+    Pin(PathBuf),
+}
+
+/// Decide how to preserve Rust's inherited-PATH bare-executable selection
+/// (application dir, System32, Windows, then parent `PATH`) when rewriting
+/// child `PATH` to `path_entries`.
+pub(super) fn plan_bare_executable_pin(
+    name: &Path,
+    path_entries: &[PathBuf],
+) -> Result<BareExePin> {
+    if path_entries.is_empty()
+        || name.as_os_str().is_empty()
+        || name
+            .as_os_str()
+            .encode_wide()
+            .any(|u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'))
+    {
+        return Ok(BareExePin::KeepBare);
     }
     let has_dot = name.as_os_str().encode_wide().any(|u| u == u16::from(b'.'));
     let candidate = if !has_dot {
@@ -495,13 +527,45 @@ pub(super) fn resolve_bare_executable(name: &Path) -> Option<PathBuf> {
     } else {
         name.as_os_str().to_os_string()
     };
-    for dir in dirs {
-        let file = dir.join(&candidate);
-        if std::fs::symlink_metadata(&file).is_ok() {
-            return Some(file);
+    let mut system_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            system_dirs.push(parent.to_path_buf());
         }
     }
-    None
+    if let Some(sys) = query_windows_dir(GetSystemDirectoryW) {
+        system_dirs.push(sys);
+    }
+    if let Some(win) = query_windows_dir(GetWindowsDirectoryW) {
+        system_dirs.push(win);
+    }
+    let Some(sys_match) = system_dirs
+        .into_iter()
+        .map(|dir| dir.join(&candidate))
+        .find(|file| program_exists(file))
+    else {
+        return Ok(BareExePin::KeepBare);
+    };
+    let shadowed_by_path = path_entries
+        .iter()
+        .any(|dir| program_exists(&dir.join(&candidate)));
+    if !shadowed_by_path {
+        return Ok(BareExePin::KeepBare);
+    }
+    if has_exe_suffix(&sys_match) {
+        return Ok(BareExePin::Pin(sys_match));
+    }
+    let mut with_exe = sys_match.as_os_str().to_os_string();
+    with_exe.push(".exe");
+    if program_exists(Path::new(&with_exe)) {
+        anyhow::bail!(
+            "explicit bare launcher '{}' resolves to '{}', which is shadowed by both '{}' and PATH; pass the full executable path",
+            name.display(),
+            sys_match.display(),
+            Path::new(&with_exe).display()
+        );
+    }
+    Ok(BareExePin::Pin(sys_match))
 }
 
 fn verify_dir_security(
@@ -728,18 +792,73 @@ fn is_reserved_dos_device_name(units: &[u16]) -> bool {
     if stem.len() < 3 || stem.len() > 4 {
         return false;
     }
-    let mut ascii = [0u8; 4];
-    for (dst, &unit) in ascii.iter_mut().zip(stem) {
+    let mut head = [0u8; 3];
+    for (dst, &unit) in head.iter_mut().zip(&stem[..3]) {
         let Ok(byte) = u8::try_from(unit) else {
             return false;
         };
         *dst = byte.to_ascii_uppercase();
     }
     match stem.len() {
-        3 => matches!(&ascii[..3], b"CON" | b"PRN" | b"AUX" | b"NUL"),
-        4 => matches!(&ascii[..3], b"COM" | b"LPT") && ascii[3].is_ascii_digit(),
+        3 => matches!(&head, b"CON" | b"PRN" | b"AUX" | b"NUL"),
+        4 => {
+            matches!(&head, b"COM" | b"LPT")
+                && (u8::try_from(stem[3]).is_ok_and(|b| b.is_ascii_digit())
+                    || matches!(stem[3], 0x00B2 | 0x00B3 | 0x00B9))
+        }
         _ => false,
     }
+}
+
+fn full_path_name_wide(path_w: &[u16]) -> io::Result<Vec<u16>> {
+    let mut buf = vec![0u16; path_w.len().max(260)];
+    loop {
+        // SAFETY: `path_w` is NUL-terminated and `buf` has capacity `buf.len()`.
+        let len = unsafe {
+            GetFullPathNameW(
+                path_w.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Verify via Win32 `GetFullPathNameW` that stripping `\\?\` leaves both the
+/// full path and every ancestor prefix unchanged (matching Rust std's
+/// `from_wide_to_user_path` normalization check).
+fn verify_non_verbatim_roundtrip(stripped: &[u16], display_root: &Path) -> io::Result<()> {
+    let check_prefix = |prefix: &[u16]| -> io::Result<()> {
+        let mut with_nul = Vec::with_capacity(prefix.len() + 1);
+        with_nul.extend_from_slice(prefix);
+        with_nul.push(0);
+        let full = full_path_name_wide(&with_nul)?;
+        if full != prefix {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "rerun job path {} changes under Win32 normalization",
+                    display_root.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for (idx, &unit) in stripped.iter().enumerate() {
+        if idx > 2 && unit == u16::from(b'\\') {
+            check_prefix(&stripped[..idx])?;
+        }
+    }
+    check_prefix(stripped)
 }
 
 /// Reject components whose verbatim (`\\?\`) and Win32-normalized forms can
@@ -939,9 +1058,12 @@ pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
         ));
     }
     let extended_prefix = wide_units(r"\\?\");
+    let stripped = &final_wide[extended_prefix.len()..];
     // Strip `\\?\` only for the returned normal path (CreateProcessW / uv / Python
-    // compatibility), after checking every final component is Win32-safe.
-    let returned = PathBuf::from(OsString::from_wide(&final_wide[extended_prefix.len()..]));
+    // compatibility), after verifying via Win32 GetFullPathNameW that stripping
+    // the verbatim prefix preserves every prefix and the full path unchanged.
+    verify_non_verbatim_roundtrip(stripped, &root)?;
+    let returned = PathBuf::from(OsString::from_wide(stripped));
     for component in returned.components() {
         if let Component::Normal(part) = component {
             validate_safe_win32_component(part, &returned)?;
