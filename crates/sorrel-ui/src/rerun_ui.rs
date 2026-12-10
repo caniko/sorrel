@@ -156,8 +156,16 @@ impl RerunUiState {
         }
     }
 
+    pub(crate) fn cancel_probe(&mut self) {
+        if let Some(job) = &self.probe.job {
+            job.cancel();
+            self.probe.cancelled = true;
+        }
+    }
+
     pub(crate) fn shutdown(&mut self) {
         self.cancel_preflight();
+        self.cancel_probe();
         self.cancel();
         if let Some(mut job) = self.probe.job.take() {
             job.cancel_and_join();
@@ -296,6 +304,9 @@ impl RerunUiState {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        if self.preflight_refresh_pending() {
+            return;
+        }
         let (Some(plan), Some(executor), None) = (self.plan(), &self.executor, &self.run) else {
             return;
         };
@@ -469,7 +480,9 @@ impl RerunUiState {
             }
         } else if ui
             .add_enabled(
-                self.plan().is_some() && self.executor.is_some(),
+                self.plan().is_some()
+                    && !self.preflight_refresh_pending()
+                    && self.executor.is_some(),
                 egui::Button::new("Run local sorter (advisory)"),
             )
             .clicked()

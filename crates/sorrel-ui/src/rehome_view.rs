@@ -43,6 +43,12 @@ pub struct RehomeState {
     retry_donor: Option<(ClusterId, Option<ClusterId>)>,
 }
 
+impl Drop for RehomeState {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl RehomeState {
     fn key(&self, donor: ClusterId, metrics_version: u64) -> RehomeKey {
         RehomeKey {
@@ -60,11 +66,15 @@ impl RehomeState {
             job.cancel();
         }
         self.rerun.cancel_preflight();
+        self.rerun.cancel_probe();
         self.rerun.cancel();
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.cancel();
+        if let Some(mut job) = self.job.take() {
+            job.cancel_and_join();
+        }
         self.rerun.shutdown();
     }
 

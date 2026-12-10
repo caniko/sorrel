@@ -1441,3 +1441,103 @@ fn rerun_inspects_and_commits_only_matched_core_rows_and_follows_destination() {
     assert!(moved.iter().all(|t| session.spike_times(DEST).contains(t)));
     assert_eq!(session.spike_times(DEST).len(), 34);
 }
+
+#[test]
+fn rehome_shutdown_waits_for_blocked_capture_to_release_session() {
+    let mut app = fixture(true);
+    let host = Arc::clone(&app.host);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *host.read().provider.trace_gate.lock().unwrap() = Some((started_tx, release_rx));
+    {
+        let mut h = Harness::new_ui(|ui| {
+            let session = app.host.read();
+            rehome_view(
+                ui,
+                &session,
+                app.selection.anchor(),
+                &mut app.rehome,
+                &app.host,
+                &mut app.brushes,
+            );
+        });
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(
+        host.session().try_write().is_err(),
+        "blocked capture should hold the session read guard"
+    );
+    let mut rehome = std::mem::take(&mut app.rehome);
+    let (done_tx, done_rx) = channel();
+    let closer = std::thread::spawn(move || {
+        rehome.shutdown();
+        done_tx.send(()).unwrap();
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "shutdown returned before the blocked capture worker released the session"
+    );
+    release_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    closer.join().unwrap();
+    assert!(
+        host.session().try_write().is_ok(),
+        "session read guard was not released before shutdown returned"
+    );
+    assert_eq!(
+        Arc::strong_count(&host),
+        2,
+        "capture worker should have dropped its Arc<SessionHost>"
+    );
+}
+
+#[test]
+fn rerun_refresh_blocks_new_sorter_launch_until_refresh_finishes() {
+    let executor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new({
+        let executor_calls = Arc::clone(&executor_calls);
+        move |plan, _| {
+            executor_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(output(plan))
+        }
+    }));
+    let host = Arc::clone(&app.host);
+    let metrics_version = host.read().metrics_version();
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let refreshing = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if !refreshing.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        app.rehome.rerun.show(ui, &host, DONOR, metrics_version);
+    });
+    h.set_size(egui::vec2(960.0, 960.0));
+    h.run_ok();
+    h.get_by_label(RUN_SORTER);
+
+    {
+        let mut session = host.session().write().unwrap();
+        session.provider.has_shanks = false;
+        *session.provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+    }
+    refreshing.set(true);
+    h.get_by_label("Refresh Preflight").click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.step();
+    h.get_by_label(RUN_SORTER).click();
+    h.step();
+    assert_eq!(
+        executor_calls.load(Ordering::Relaxed),
+        0,
+        "must not launch a fresh sorter on the old crop while refresh is pending"
+    );
+
+    release_tx.send(()).unwrap();
+    refreshing.set(false);
+    h.run_ok();
+    h.get_by_label("Preflight: rerun requires verified shank metadata or explicit raw columns");
+    assert_eq!(executor_calls.load(Ordering::Relaxed), 0);
+}
