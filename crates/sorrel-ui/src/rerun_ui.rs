@@ -212,6 +212,29 @@ impl RerunUiState {
         self.preflight.as_ref()?.as_ref().ok()
     }
 
+    fn poll_preflight(&mut self) {
+        let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) else {
+            return;
+        };
+        let key = *job.key();
+        if self.preflight_key != Some(key) || key.refresh_generation != self.refresh_generation {
+            return;
+        }
+        let result = if job.is_cancelled() {
+            self.preflight_key = None;
+            None
+        } else {
+            job.try_take().flatten()
+        };
+        let same_plan = self
+            .plan()
+            .is_some_and(|old| matches!(&result, Some(Ok(new)) if old.plan_id() == new.plan_id()));
+        if !same_plan {
+            self.discard_evidence();
+        }
+        self.preflight = result;
+    }
+
     fn preflight<P>(
         &mut self,
         ctx: &egui::Context,
@@ -241,22 +264,7 @@ impl RerunUiState {
                 self.cancel_preflight();
             }
         }
-        if let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) {
-            if *job.key() == key {
-                if job.is_cancelled() {
-                    self.preflight_key = None;
-                } else {
-                    let result = job.try_take().flatten();
-                    let same_plan = self.plan().is_some_and(
-                        |old| matches!(&result, Some(Ok(new)) if old.plan_id() == new.plan_id()),
-                    );
-                    if !same_plan {
-                        self.discard_evidence();
-                    }
-                    self.preflight = result;
-                }
-            }
-        }
+        self.poll_preflight();
         if self.preflight_key != Some(key) && self.preflight_job.is_none() {
             self.preflight_key = Some(key);
             let host = Arc::clone(host);
@@ -332,6 +340,12 @@ impl RerunUiState {
         rerun_unit: u32,
         apply_digest: &str,
     ) -> Result<RehomeCommitPlan, String> {
+        self.poll_preflight();
+        if self.preflight_job.is_some() {
+            return Err(
+                "Preflight refresh is in progress; wait for it to finish before applying".into(),
+            );
+        }
         let Some((plan, evidence)) = self.plan().zip(
             self.evidence
                 .as_ref()
@@ -462,7 +476,7 @@ impl RerunUiState {
         match &self.evidence {
             Some(Ok(evidence)) => self
                 .plan()
-                .and_then(|plan| show_evidence(ui, plan, evidence)),
+                .and_then(|plan| show_evidence(ui, plan, evidence, self.preflight_job.is_some())),
             Some(Err(error)) => {
                 ui.colored_label(theme.danger, error);
                 None
@@ -815,7 +829,12 @@ fn show_preflight(ui: &mut Ui, plan: &RerunPlan) -> Option<(u64, u64)> {
     window
 }
 
-fn show_evidence(ui: &mut Ui, plan: &RerunPlan, evidence: &Evidence) -> Option<RehomeAction> {
+fn show_evidence(
+    ui: &mut Ui,
+    plan: &RerunPlan,
+    evidence: &Evidence,
+    refreshing: bool,
+) -> Option<RehomeAction> {
     let matrix = &evidence.report.matrix;
     ui.separator();
     ui.strong("Advisory second opinion only — unmatched detections are not added as spikes; selections apply strictly to core-window rows.");
@@ -854,6 +873,9 @@ fn show_evidence(ui: &mut Ui, plan: &RerunPlan, evidence: &Evidence) -> Option<R
         show_matrix(ui, matrix);
     }
 
+    if refreshing {
+        ui.weak("Refreshing preflight…");
+    }
     let mut action = None;
     for candidate in &evidence.report.candidates {
         let id = candidate.cluster;
@@ -872,6 +894,9 @@ fn show_evidence(ui: &mut Ui, plan: &RerunPlan, evidence: &Evidence) -> Option<R
                         });
                     }
                     if evidence.report.exceeds_chance(unit) {
+                        if refreshing {
+                            return;
+                        }
                         let label = format!("Apply core move ({k} spikes → #{id})");
                         if ui.button(&label).clicked() {
                             action = Some(RehomeAction::ConfirmCoreMove {

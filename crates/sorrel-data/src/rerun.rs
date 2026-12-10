@@ -592,7 +592,11 @@ fn auto_core(
     domain: Range<u64>,
     n_frames: u64,
     limits: &WindowLimits,
-) -> Result<Range<u64>, RerunPreflightError> {
+    cancel: &AtomicBool,
+) -> Result<Option<Range<u64>>, RerunPreflightError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let times = &times[anchor_range(times, &domain)];
     let Some((first, rest)) = times.split_first() else {
         return Err(RerunPreflightError::NoDonorSpikesInCore { donor });
@@ -600,23 +604,29 @@ fn auto_core(
     let domain_width = domain.end - domain.start;
     if domain_width < limits.min_core {
         // Let preflight report the undersized core with its actual bounds.
-        return Ok(domain);
+        return Ok(Some(domain));
     }
     let fit = |lo, hi, width| fit_valid_core(lo, hi, width, &domain, n_frames, limits);
     let min_width = |lo: u64, hi: u64| (hi - lo).max(limits.min_core);
     let (lo, hi) = (first.0, rest.last().unwrap_or(first).0 + 1);
     if let Some(window) = fit(lo, hi, min_width(lo, hi)) {
-        return Ok(window);
+        return Ok(Some(window));
     }
 
     let mut end = 0;
     let mut best = 0..0;
     for (start, t) in times.iter().enumerate() {
+        if start & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         end = end.max(start);
         while times.get(end).is_some_and(|last| {
             let hi = last.0 + 1;
             fit(t.0, hi, min_width(t.0, hi)).is_some()
         }) {
+            if end & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             end += 1;
         }
         if end - start > best.len() {
@@ -642,7 +652,7 @@ fn auto_core(
             max = width - 1;
         }
     }
-    Ok(fit(lo, hi, min).expect("winning donor epoch fits"))
+    Ok(Some(fit(lo, hi, min).expect("winning donor epoch fits")))
 }
 
 fn alternative_core(
@@ -651,16 +661,26 @@ fn alternative_core(
     safe: Range<u64>,
     n_frames: u64,
     limits: &WindowLimits,
-) -> Option<(u64, u64)> {
-    if safe.end.saturating_sub(safe.start) < limits.min_core {
+    cancel: &AtomicBool,
+) -> Option<Option<(u64, u64)>> {
+    if cancel.load(Ordering::Relaxed) {
         return None;
+    }
+    if safe.end.saturating_sub(safe.start) < limits.min_core {
+        return Some(None);
     }
     let donor = &donor[anchor_range(donor, &safe)];
     let candidate = &candidate[anchor_range(candidate, &safe)];
     let mut best = None;
     let mut i = 0;
-    for &SampleIndex(frame) in candidate {
+    for (j, &SampleIndex(frame)) in candidate.iter().enumerate() {
+        if j & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         while donor.get(i).is_some_and(|t| t.0 < frame) {
+            if i & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             i += 1;
         }
         for t in donor
@@ -676,7 +696,7 @@ fn alternative_core(
             }
         }
     }
-    best.map(|(_, _, _, window)| window)
+    Some(best.map(|(_, _, _, window)| window))
 }
 
 fn extend_core_events<P: DataProvider>(
@@ -741,7 +761,20 @@ where
     let donor_times = session.spike_times(donor);
     let requested = match config.window_core {
         Some((start, end)) => start..end,
-        None => auto_core(donor_times, donor, safe.clone(), trace.n_frames, &limits)?,
+        None => {
+            let Some(window) = auto_core(
+                donor_times,
+                donor,
+                safe.clone(),
+                trace.n_frames,
+                &limits,
+                cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            window
+        }
     };
     let invalid = |window: &Range<u64>| RerunPreflightError::InvalidCore {
         start: window.start,
@@ -831,10 +864,17 @@ where
         let range = anchor_range(times, &core);
         let core_anchor_count = range.len();
         let (status, suggested_anchor_window) = if range.is_empty() {
-            (
-                AnchorStatus::UnassessableNoAnchors,
-                alternative_core(donor_times, times, safe.clone(), trace.n_frames, &limits),
-            )
+            let Some(window) = alternative_core(
+                donor_times,
+                times,
+                safe.clone(),
+                trace.n_frames,
+                &limits,
+                cancel,
+            ) else {
+                return Ok(None);
+            };
+            (AnchorStatus::UnassessableNoAnchors, window)
         } else {
             extend_core_events(&mut curated, session, cluster, range);
             (AnchorStatus::Assessable, None)
@@ -994,10 +1034,10 @@ impl RerunOutputProvenance {
             && p.sorter_params_json
                 .get("template_matching_engine")
                 .is_none_or(|engine| engine == "wobble")
-            && expected
-                .get("job_kwargs")
-                .and_then(|job| job.get("n_jobs"))
-                .is_none_or(|n| n == 1)
+            && expected.get("job_kwargs").is_none_or(|job| {
+                job.as_object()
+                    .is_some_and(|map| map.get("n_jobs").is_none_or(|n| n == 1))
+            })
             && self.effective_params_json["template_matching_engine"] == "sorrel-wobble"
         {
             expected["template_matching_engine"] = Value::from("sorrel-wobble");
@@ -2186,14 +2226,17 @@ mod tests {
     #[test]
     fn lupin_wobble_adapter_requires_one_worker() {
         let session = Session::in_memory(Fixture::new());
-        for n_jobs in [1, 2] {
+        for n_jobs in [None, Some(1), Some(2)] {
+            let mut overrides = serde_json::json!({
+                "template_matching_kwargs": {"torch_batch_size": 16},
+            });
+            if let Some(n_jobs) = n_jobs {
+                overrides["job_kwargs"] = serde_json::json!({"n_jobs": n_jobs});
+            }
             let cfg = RerunPlanConfig {
                 sorter: SorterId::Lupin,
                 device: ComputeDevice::Cpu,
-                sorter_params_json: serde_json::json!({
-                    "template_matching_kwargs": {"torch_batch_size": 16},
-                    "job_kwargs": {"n_jobs": n_jobs},
-                }),
+                sorter_params_json: overrides,
                 ..config()
             };
             let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
@@ -2201,7 +2244,7 @@ mod tests {
             output.provenance.effective_params_json["template_matching_engine"] =
                 Value::from("sorrel-wobble");
             let evidence = evaluate_rerun_output(&plan, &output, &match_config());
-            if n_jobs == 1 {
+            if n_jobs != Some(2) {
                 assert!(evidence.is_ok());
             } else {
                 assert_eq!(

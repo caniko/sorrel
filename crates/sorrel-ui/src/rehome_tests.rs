@@ -10,7 +10,7 @@ use sorrel_data::sorters::{
     SorterProbeReport,
 };
 use sorrel_io::{RawFile, SampleIndex, TraceDtype, TraceSamples, TraceSlice};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -1085,6 +1085,80 @@ fn rerun_refresh_discards_evidence_for_changed_or_failed_plan() {
         h.get_by_label(expected);
         assert!(h.query_by_label(MATRIX_TITLE).is_none());
     }
+}
+
+#[test]
+fn rerun_confirmation_rejects_pending_and_unpolled_failed_refresh() {
+    let mut app =
+        rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+    let host = Arc::clone(&app.host);
+    let metrics_version = host.read().metrics_version();
+    let confirmation = RefCell::new(None);
+    let commit = |rerun: &mut crate::rerun_ui::RerunUiState| {
+        let action = confirmation.borrow();
+        let Some(RehomeAction::ConfirmCoreMove {
+            plan_id,
+            candidate,
+            rerun_unit,
+            apply_digest,
+            ..
+        }) = action.as_ref()
+        else {
+            panic!("expected a reviewed core move");
+        };
+        rerun.commit_plan(&host.read(), plan_id, *candidate, *rerun_unit, apply_digest)
+    };
+
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let refreshing = Cell::new(false);
+    let check_commit = Cell::new(false);
+    {
+        let mut h = Harness::new_ui(|ui| {
+            let rerun = &mut app.rehome.rerun;
+            if !refreshing.get() {
+                rerun.settle_test_job();
+            }
+            if let Some(action) = rerun.show(ui, &host, DONOR, metrics_version) {
+                *confirmation.borrow_mut() = Some(action);
+            }
+            if check_commit.replace(false) {
+                assert_eq!(
+                    commit(rerun).err().as_deref(),
+                    Some("Preflight refresh is in progress; wait for it to finish before applying"),
+                );
+            }
+        });
+        h.set_size(egui::vec2(960.0, 960.0));
+        h.run_ok();
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+        assert!(confirmation.borrow().is_some());
+
+        {
+            let mut session = host.session().write().unwrap();
+            session.provider.has_shanks = false;
+            *session.provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+        }
+        refreshing.set(true);
+        h.get_by_label("Refresh Preflight").click();
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        check_commit.set(true);
+        h.step();
+        assert!(h.query_by_label(CORE_MOVE).is_none());
+        h.get_by_label("Refreshing preflight…");
+        h.get_by_label(MATRIX_TITLE);
+        h.get_by_label("Inspect core rows");
+    }
+    release_tx.send(()).unwrap();
+    app.rehome.rerun.settle_test_preflight();
+    assert_eq!(
+        commit(&mut app.rehome.rerun).err().as_deref(),
+        Some("Stale rerun evidence; run the local sorter again"),
+    );
 }
 
 #[test]

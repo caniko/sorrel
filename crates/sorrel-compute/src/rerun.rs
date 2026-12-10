@@ -169,12 +169,17 @@ fn near_ties<'a>(points: &'a [Point], frame: i128, config: &RerunMatchConfig) ->
 fn assign(
     rerun: &[Point],
     curated: &[Point],
-    n_rerun: usize,
     core: RerunCoreWindow,
     config: &RerunMatchConfig,
     lag: i64,
     report_competitions: bool,
-) -> Assignment {
+    cancel: &AtomicBool,
+) -> Option<Assignment> {
+    let cancelled = |i: usize| i & 1023 == 0 && cancel.load(Ordering::Relaxed);
+    if cancelled(0) {
+        return None;
+    }
+    let n_rerun = rerun.len();
     let lag = i128::from(lag);
     let lo = rerun.partition_point(|p| p.frame + lag < i128::from(core.core_start));
     let hi = rerun.partition_point(|p| p.frame + lag < i128::from(core.core_end));
@@ -191,18 +196,30 @@ fn assign(
             out.competitions.push((r, c));
         }
     };
-    for r in rerun {
+    for (i, r) in rerun.iter().enumerate() {
+        if cancelled(i) {
+            return None;
+        }
         let ties = near_ties(curated, r.frame + lag, config);
         if ties.len() > 1 {
-            for c in ties {
+            for (j, c) in ties.iter().enumerate() {
+                if cancelled(j) {
+                    return None;
+                }
                 contest(r.index, c.index);
             }
         }
     }
-    for c in curated {
+    for (i, c) in curated.iter().enumerate() {
+        if cancelled(i) {
+            return None;
+        }
         let ties = near_ties(rerun, c.frame - lag, config);
         if ties.len() > 1 {
-            for r in ties {
+            for (j, r) in ties.iter().enumerate() {
+                if cancelled(j) {
+                    return None;
+                }
                 contest(r.index, c.index);
             }
         }
@@ -210,31 +227,51 @@ fn assign(
 
     // One edge queue across all units. Earliest canonical indices break ties
     // between disjoint edges; a near tie sharing an endpoint already abstained.
-    let clean_curated: Vec<_> = curated
-        .iter()
-        .copied()
-        .filter(|c| !out.contested_curated[c.index])
-        .collect();
+    let mut clean_curated = Vec::new();
+    for (i, c) in curated.iter().enumerate() {
+        if cancelled(i) {
+            return None;
+        }
+        if !out.contested_curated[c.index] {
+            clean_curated.push(*c);
+        }
+    }
     let mut edges = Vec::new();
-    for r in rerun.iter().filter(|r| !out.contested_rerun[r.index]) {
+    for (i, r) in rerun.iter().enumerate() {
+        if cancelled(i) {
+            return None;
+        }
+        if out.contested_rerun[r.index] {
+            continue;
+        }
         let frame = r.frame + lag;
-        edges.extend(
-            near(&clean_curated, frame, config.tolerance_samples)
-                .iter()
-                .map(|c| (c.frame.abs_diff(frame) as u64, r.index, c.index)),
-        );
+        for (j, c) in near(&clean_curated, frame, config.tolerance_samples)
+            .iter()
+            .enumerate()
+        {
+            if cancelled(j) {
+                return None;
+            }
+            edges.push((c.frame.abs_diff(frame) as u64, r.index, c.index));
+        }
     }
     edges.sort_unstable();
+    if cancelled(0) {
+        return None;
+    }
     let mut used_rerun = vec![false; n_rerun];
     let mut used_curated = vec![false; curated.len()];
-    for (distance, r, c) in edges {
+    for (i, (distance, r, c)) in edges.into_iter().enumerate() {
+        if cancelled(i) {
+            return None;
+        }
         if !used_rerun[r] && !used_curated[c] {
             used_rerun[r] = true;
             used_curated[c] = true;
             out.pairs.push((r, c, distance));
         }
     }
-    out
+    Some(out)
 }
 
 /// Score exclusive matches using a single global ascending-distance greedy pass
@@ -253,7 +290,7 @@ pub fn match_rerun_to_curated(
         .expect("cancellation is disabled")
 }
 
-/// Compute correspondence, returning `None` if cancelled between matching passes.
+/// Compute correspondence, returning `None` if cancelled.
 pub fn match_rerun_to_curated_cancellable(
     detections: &[RerunDetection],
     curated: &[CuratedSpikeEvent],
@@ -293,19 +330,8 @@ pub fn match_rerun_to_curated_cancellable(
         })
         .collect();
     let run = |shifted: &[Point], lag, details| {
-        assign(
-            shifted,
-            &curated_points,
-            detections.len(),
-            core,
-            config,
-            lag,
-            details,
-        )
+        assign(shifted, &curated_points, core, config, lag, details, cancel)
     };
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
     let mut lag = 0;
     if config.estimate_constant_lag && !rerun_points.is_empty() && !curated_points.is_empty() {
         let quality = |result: &Assignment| {
@@ -314,14 +340,11 @@ pub fn match_rerun_to_curated_cancellable(
                 std::cmp::Reverse(result.pairs.iter().map(|p| u128::from(p.2)).sum::<u128>()),
             )
         };
-        let mut best = quality(&run(&rerun_points, 0, false));
+        let mut best = quality(&run(&rerun_points, 0, false)?);
         let bound = i64::from(config.max_global_lag_samples.min(128));
         let mut tied = false;
         for trial in (-bound..=bound).filter(|&n| n != 0) {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let score = quality(&run(&rerun_points, trial, false));
+            let score = quality(&run(&rerun_points, trial, false)?);
             if score > best {
                 best = score;
                 lag = trial;
@@ -334,10 +357,7 @@ pub fn match_rerun_to_curated_cancellable(
             lag = 0;
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    let mut assignment = run(&rerun_points, lag, true);
+    let mut assignment = run(&rerun_points, lag, true)?;
 
     let mut rerun_units = BTreeMap::<_, RerunUnitSummary>::new();
     for (d, &contested) in detections.iter().zip(&assignment.contested_rerun) {
@@ -437,7 +457,7 @@ pub fn match_rerun_to_curated_cancellable(
             counts.clear();
             // Shift the original in-core trains, not the lag-clipped trains.
             // A constant offset is absorbed by the circular null offsets.
-            for (r, c, _) in run(&shifted, 0, false).pairs {
+            for (r, c, _) in run(&shifted, 0, false)?.pairs {
                 *counts.entry(key(r, c)).or_insert(0) += 1;
             }
             for (pair, samples) in &mut chance {

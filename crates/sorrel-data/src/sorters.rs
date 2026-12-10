@@ -295,6 +295,11 @@ impl SorterSpec {
         let mut params = Map::new();
         match self.id {
             SorterId::Lupin => {
+                let matching_engine = overrides.get("template_matching_engine");
+                if matching_engine.is_some_and(|engine| engine == "sorrel-wobble") {
+                    return Err("Lupin template_matching_engine sorrel-wobble is reserved".into());
+                }
+                let job_overrides = object_override(overrides, "job_kwargs")?;
                 check("apply_preprocessing", &json!(preprocess))?;
                 params.insert("apply_preprocessing".into(), json!(preprocess));
                 if short {
@@ -310,10 +315,7 @@ impl SorterSpec {
                     )?;
                     let mut matching = json!({"torch_device": torch});
                     if device != ComputeDevice::Cpu {
-                        if overrides
-                            .get("template_matching_engine")
-                            .is_some_and(|engine| engine != "wobble")
-                        {
+                        if matching_engine.is_some_and(|engine| engine != "wobble") {
                             return Err(
                                 "Lupin GPU execution requires the Wobble matching engine".into()
                             );
@@ -324,7 +326,7 @@ impl SorterSpec {
                             &json!("torch"),
                         )?;
                         check_owned_param(
-                            object_override(overrides, "job_kwargs")?.and_then(|j| j.get("n_jobs")),
+                            job_overrides.and_then(|j| j.get("n_jobs")),
                             "n_jobs",
                             &json!(1),
                         )?;
@@ -638,6 +640,38 @@ mod tests {
                 &json!([])
             )
             .is_err());
+    }
+
+    #[test]
+    fn lupin_rejects_reserved_adapter_and_non_object_job_overrides() {
+        let spec = SorterId::Lupin.spec();
+        for device in [
+            ComputeDevice::Auto,
+            ComputeDevice::Cpu,
+            ComputeDevice::Cuda(None),
+        ] {
+            let params = |overrides| {
+                spec.build_effective_params(
+                    device,
+                    PreprocessingOwner::Sorter,
+                    false,
+                    16,
+                    30.0,
+                    &overrides,
+                )
+            };
+            let error = params(json!({"template_matching_engine": "sorrel-wobble"})).unwrap_err();
+            assert!(error.contains("sorrel-wobble is reserved"));
+            assert_eq!(
+                params(json!({"job_kwargs": null})).unwrap_err(),
+                "job_kwargs must be an object"
+            );
+            assert!(params(json!({})).is_ok());
+            assert_eq!(
+                params(json!({"job_kwargs": {"n_jobs": 1}})).unwrap()["job_kwargs"],
+                json!({"n_jobs": 1})
+            );
+        }
     }
 
     #[test]

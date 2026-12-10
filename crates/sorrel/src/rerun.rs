@@ -14,9 +14,11 @@ use clap::{builder::TypedValueParser, Args};
 use serde::Serialize;
 use sorrel_compute::rerun::RerunMatchConfig;
 use sorrel_data::rehome::{apply_rehome, RehomeCommitOutcome};
+#[cfg(all(test, unix))]
+use sorrel_data::rerun::{evaluate_rerun_output, plan_bounded_rerun};
 use sorrel_data::rerun::{
-    evaluate_rerun_output, plan_bounded_rerun, RerunEvidenceReport, RerunOutputPayload, RerunPlan,
-    RerunPlanConfig,
+    evaluate_rerun_output_cancellable, plan_bounded_rerun_cancellable, RerunEvidenceReport,
+    RerunOutputPayload, RerunPlan, RerunPlanConfig,
 };
 use sorrel_data::sorters::{
     ComputeDevice, PreprocessingOwner, SorterAvailability, SorterId, SorterProbeReport,
@@ -652,7 +654,15 @@ impl RerunArgs {
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
         let cluster = self.cluster.context("rerun requires --cluster")?;
-        let plan = plan_bounded_rerun(&SessionHost::read(host), cluster, &self.plan_config())?;
+        let Some(plan) = plan_bounded_rerun_cancellable(
+            &SessionHost::read(host),
+            cluster,
+            &self.plan_config(),
+            &CLI_CANCEL,
+        )?
+        else {
+            anyhow::bail!("rerun cancelled");
+        };
         if self.preflight_only {
             if self.json {
                 return json_line(&mut out, &plan);
@@ -669,7 +679,11 @@ impl RerunArgs {
                 .map_err(anyhow::Error::msg)?
         };
         let config = RerunMatchConfig::for_sample_rate(plan.provenance.sample_rate_hz);
-        let report = evaluate_rerun_output(&plan, &payload, &config).map_err(anyhow::Error::msg)?;
+        let Some(report) = evaluate_rerun_output_cancellable(&plan, &payload, &config, &CLI_CANCEL)
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("rerun cancelled");
+        };
         let mut output = Output::new(&plan, &report);
         let result = (|| -> Result<()> {
             let selection = self.apply_candidate.zip(self.rerun_unit);

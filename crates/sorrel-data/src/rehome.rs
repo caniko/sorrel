@@ -855,23 +855,6 @@ pub(crate) struct RehomeShortlist {
     pub(crate) pending: bool,
 }
 
-#[allow(
-    dead_code,
-    reason = "non-cancellable counterpart to rehome_shortlist_cancellable"
-)]
-pub(crate) fn rehome_shortlist<P: DataProvider + ApplyPhyLabel>(
-    session: &Session<P>,
-    donor: ClusterId,
-    config: &RehomeConfig,
-    geometry: &[Contact],
-) -> Result<RehomeShortlist, String>
-where
-    P::Label: PartialEq,
-{
-    rehome_shortlist_cancellable(session, donor, config, geometry, &AtomicBool::new(false))
-        .map(|shortlist| shortlist.expect("cancellation is disabled"))
-}
-
 pub(crate) fn rehome_shortlist_cancellable<P: DataProvider + ApplyPhyLabel>(
     session: &Session<P>,
     donor: ClusterId,
@@ -1152,12 +1135,20 @@ pub fn capture_with_labels_cancellable<P: DataProvider + HasGeometry>(
         let train = Train::capture(session, id);
         let references = if comparable && info.comparable_shank && !anchors_pending {
             // Spend the reference budget on distinct frames, not coincident spikes.
-            let unique: Vec<_> = (0..train.times.len())
-                .filter(|&i| i == 0 || train.times[i] != train.times[i - 1])
-                .collect();
+            let mut unique =
+                (0..train.times.len()).filter(|&i| i == 0 || train.times[i] != train.times[i - 1]);
+            let unique_count = unique.clone().count();
+            let mut next = 0;
+            let indices = strata(unique_count, config.max_reference_spikes).map(|rank| {
+                let index = unique
+                    .nth(rank - next)
+                    .expect("stratum is within the distinct frames");
+                next = rank + 1;
+                index
+            });
             let Some(references) = capture_snippets(
                 p,
-                strata(unique.len(), config.max_reference_spikes).map(|i| unique[i]),
+                indices,
                 &train.times,
                 &waveforms,
                 high_pass,
