@@ -895,6 +895,8 @@ fn windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails() 
 #[cfg(windows)]
 #[test]
 fn windows_relative_path_entry_preserves_trailing_space_and_long_job_dir_allocation() {
+    use std::os::windows::ffi::OsStrExt;
+
     let resolved_space = windows_job::resolve_relative_path_entry(Path::new(r".\trail ")).unwrap();
     assert_eq!(
         resolved_space.file_name(),
@@ -909,15 +911,15 @@ fn windows_relative_path_entry_preserves_trailing_space_and_long_job_dir_allocat
     let trusted_parent = JobDir::root().unwrap();
     let base = tempfile::tempdir_in(&trusted_parent).unwrap();
     let mut deep_root = base.path().to_path_buf();
-    while deep_root.as_os_str().len() < 230 {
+    while deep_root.as_os_str().encode_wide().count() < 230 {
         deep_root.push("long_segment_0123456789");
     }
     let prepared = JobDir::prepare_trusted_root(&deep_root).unwrap();
     let job = JobDir::allocate_in(&prepared, 99, false).unwrap();
+    let utf16_len = job.path.as_os_str().encode_wide().count();
     assert!(
-        job.path.as_os_str().len() > 248,
-        "expected >248-char job path, got {} ({})",
-        job.path.as_os_str().len(),
+        utf16_len > 248,
+        "expected >248 UTF-16 code units, got {utf16_len} ({})",
         job.path.display()
     );
     assert!(job.path.is_dir());

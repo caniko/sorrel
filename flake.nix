@@ -156,7 +156,7 @@
               runner = "macos-15";
               # Exercise macOS-only extended ACL checks, XDG fallback, and
               # POSIX sidecar subprocess handling without needing Nix/SDK closures.
-              args = "-p sorrel --bin sorrel --no-default-features --locked rerun::tests::";
+              args = "-p sorrel --bin sorrel --no-default-features --locked 'rerun::tests::'";
               timeout_minutes = 30;
             }
           ];

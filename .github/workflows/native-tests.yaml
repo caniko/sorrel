@@ -68,7 +68,7 @@ jobs:
       - name: Native tests macos
         shell: bash
         timeout-minutes: 30
-        run: cargo test -p sorrel --bin sorrel --no-default-features --locked rerun::tests::
+        run: cargo test -p sorrel --bin sorrel --no-default-features --locked 'rerun::tests::'
 
   changes:
     name: Classify changed paths
