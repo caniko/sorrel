@@ -223,6 +223,7 @@ pub enum RehomeAction {
         plan_id: String,
         candidate: ClusterId,
         rerun_unit: u32,
+        apply_digest: String,
     },
 }
 

@@ -819,6 +819,36 @@ fn rerun_shutdown_waits_for_sorter_and_probe_cleanup() {
 }
 
 #[test]
+fn rerun_shutdown_waits_for_preflight_to_release_session() {
+    let mut app = rerun_fixture(CHANCE_WINDOW);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let metrics_version = app.host.read().metrics_version();
+    *app.host.read().provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+    {
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.show(ui, &app.host, DONOR, metrics_version);
+        });
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let (returned_tx, returned_rx) = channel();
+    let release = std::thread::spawn(move || {
+        let early = returned_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+        release_tx.send(()).unwrap();
+        assert!(
+            !early,
+            "shutdown returned while preflight held the session lock"
+        );
+    });
+    app.rehome.shutdown();
+    let _ = returned_tx.send(());
+    release.join().unwrap();
+    assert!(app.host.session().try_write().is_ok());
+}
+
+#[test]
 fn rerun_preflight_discards_superseded_window() {
     let mut app = rerun_fixture((1000, 1300));
     let (started_tx, started_rx) = channel();
@@ -977,6 +1007,87 @@ fn rerun_executes_off_lock_and_membership_change_invalidates_evidence_and_confir
 }
 
 #[test]
+fn rerun_refresh_preserves_active_sort_and_evidence_for_same_plan() {
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut app = rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(move |plan, _| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(output(plan))
+    }));
+    let host = Arc::clone(&app.host);
+    let refresh_gate = || {
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        release_tx.send(()).unwrap();
+        *host.read().provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+        started_rx
+    };
+    let settle = Cell::new(false);
+    let mut h = Harness::new_ui(|ui| {
+        if settle.get() {
+            app.rehome.rerun.settle_test_job();
+        }
+        draw_view(&mut app, ui);
+    });
+    open_rerun(&mut h);
+    h.get_by_label(RUN_SORTER).click();
+    h.step();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let refreshed = refresh_gate();
+    h.get_by_label("Refresh Preflight").click();
+    h.step();
+    refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+    release_tx.send(()).unwrap();
+    settle.set(true);
+    h.run_ok();
+    h.get_by_label(CORE_MOVE);
+
+    let refreshed = refresh_gate();
+    h.get_by_label("Refresh Preflight").click();
+    h.run_ok();
+    h.get_by_label(CORE_MOVE);
+    refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn rerun_refresh_discards_evidence_for_changed_or_failed_plan() {
+    for changed_plan in [true, false] {
+        let app = rerun_fixture(CHANCE_WINDOW);
+        let host = Arc::clone(&app.host);
+        let mut app = app.with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE);
+
+        let expected = {
+            let mut session = host.session().write().unwrap();
+            if changed_plan {
+                session.provider.sample_rate = 12_500.0;
+                "Core: [0.024, 0.104) s · [300, 1300) frames"
+            } else {
+                session.provider.has_shanks = false;
+                "Preflight: rerun requires verified shank metadata or explicit raw columns"
+            }
+        };
+        h.get_by_label("Refresh Preflight").click();
+        h.run_ok();
+        h.get_by_label(expected);
+        assert!(h.query_by_label(MATRIX_TITLE).is_none());
+    }
+}
+
+#[test]
 fn rerun_replanned_window_discards_evidence_without_a_membership_change() {
     let mut app =
         rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
@@ -1078,6 +1189,85 @@ fn rerun_core_move_requires_an_above_chance_pair() {
             h.get_by_label(CORE_MOVE);
         }
     }
+}
+
+#[test]
+fn rerun_confirmation_rejects_replaced_rows_for_same_plan_and_unit() {
+    let replace_rows = Arc::new(AtomicBool::new(false));
+    let mut app = rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new({
+        let replace_rows = Arc::clone(&replace_rows);
+        move |plan, _| {
+            let mut payload = output(plan);
+            if replace_rows.load(Ordering::Relaxed) {
+                payload.units[0].crop_frames = [1065, 1081, 1215, 1231, 1331]
+                    .map(|frame| frame - plan.provenance.pad_start)
+                    .into();
+            }
+            Ok(payload)
+        }
+    }));
+    {
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            draw_view(&mut app, ui);
+        });
+        open_rerun(&mut h);
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label("Inspect core rows").click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+    }
+    assert_eq!(app.brushes.spikes.as_ref().unwrap().of(DONOR), &[0, 2]);
+    let before = app.host.read().version();
+    replace_rows.store(true, Ordering::Relaxed);
+    let replacement = Cell::new(None);
+    {
+        let metrics_version = app.host.read().metrics_version();
+        let mut h = Harness::new_ui(|ui| {
+            app.rehome.rerun.settle_test_job();
+            if let Some(action) = app.rehome.rerun.show(ui, &app.host, DONOR, metrics_version) {
+                replacement.set(Some(action));
+            }
+        });
+        h.set_size(egui::vec2(960.0, 960.0));
+        h.run_ok();
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+    }
+    let Some(RehomeAction::ConfirmCoreMove {
+        plan_id,
+        candidate,
+        rerun_unit,
+        apply_digest,
+        ..
+    }) = replacement.into_inner()
+    else {
+        panic!("replacement evidence must be eligible for a core move");
+    };
+    let ConfirmAction::Rerun {
+        plan_id: reviewed_plan,
+        candidate: reviewed_candidate,
+        rerun_unit: reviewed_unit,
+        apply_digest: reviewed_digest,
+    } = &app.pending_confirm.as_ref().unwrap().action
+    else {
+        panic!("expected the original rerun confirmation");
+    };
+    assert_eq!(
+        (&plan_id, candidate, rerun_unit),
+        (reviewed_plan, *reviewed_candidate, *reviewed_unit)
+    );
+    assert_ne!(&apply_digest, reviewed_digest);
+    confirm(&mut app);
+    assert_eq!(app.host.read().version(), before);
+    assert_eq!(
+        app.status.as_ref().map(|(message, _)| message.as_str()),
+        Some("Core move not applied: Stale rerun selection; inspect or run the local sorter again")
+    );
 }
 
 #[test]

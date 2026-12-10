@@ -7,8 +7,8 @@ use sorrel_compute::rerun::RerunMatchConfig;
 use sorrel_data::command::Method;
 use sorrel_data::rehome::{RehomeCommitPlan, RehomeConfig};
 use sorrel_data::rerun::{
-    evaluate_rerun_output, plan_bounded_rerun, AnchorStatus, RerunEvidenceReport,
-    RerunOutputPayload, RerunPlan, RerunPlanConfig, RerunPreflightError,
+    evaluate_rerun_output_cancellable, plan_bounded_rerun_cancellable, AnchorStatus,
+    RerunEvidenceReport, RerunOutputPayload, RerunPlan, RerunPlanConfig, RerunPreflightError,
 };
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::sorters::{
@@ -57,17 +57,22 @@ impl SorterSettings {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PreflightKey {
+struct PreflightInputs {
     donor: ClusterId,
     metrics_version: u64,
     settings: SorterSettings,
     window_core: Option<(u64, u64)>,
     include_noise: bool,
     allow_notmerge_override: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreflightKey {
+    inputs: PreflightInputs,
     refresh_generation: u64,
 }
 
-type PreflightResult = Option<Result<Arc<RerunPlan>, RerunPreflightError>>;
+type PreflightResult = Result<Arc<RerunPlan>, RerunPreflightError>;
 
 #[derive(PartialEq, Eq)]
 struct RerunKey {
@@ -105,7 +110,7 @@ pub(crate) struct RerunUiState {
     config: RerunPlanConfig,
     refresh_generation: u64,
     preflight_key: Option<PreflightKey>,
-    preflight_job: Option<Job<PreflightKey, PreflightResult>>,
+    preflight_job: Option<Job<PreflightKey, Option<PreflightResult>>>,
     preflight: Option<PreflightResult>,
     run: Option<Run>,
     evidence: Option<RunResult>,
@@ -160,6 +165,9 @@ impl RerunUiState {
         if let Some(mut run) = self.run.take() {
             run.job.cancel_and_join();
         }
+        if let Some(mut job) = self.preflight_job.take() {
+            job.cancel_and_join();
+        }
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -201,7 +209,7 @@ impl RerunUiState {
     }
 
     fn plan(&self) -> Option<&Arc<RerunPlan>> {
-        self.preflight.as_ref()?.as_ref()?.as_ref().ok()
+        self.preflight.as_ref()?.as_ref().ok()
     }
 
     fn preflight<P>(
@@ -214,25 +222,43 @@ impl RerunUiState {
         P: DataProvider + HasGeometry + ApplyPhyLabel,
         P::Label: PartialEq,
     {
-        let key = PreflightKey {
+        let inputs = PreflightInputs {
             donor,
             metrics_version,
             settings: SorterSettings::from_config(&self.config),
             window_core: self.config.window_core,
             include_noise: self.config.rehome_config.include_noise,
             allow_notmerge_override: self.config.rehome_config.allow_notmerge_override,
+        };
+        let key = PreflightKey {
+            inputs,
             refresh_generation: self.refresh_generation,
         };
-        if self.preflight_key != Some(key) {
-            self.invalidate();
-            self.preflight_key = Some(key);
-        }
-        if let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) {
-            if *job.key() == key && !job.is_cancelled() {
-                self.preflight = Some(job.try_take().flatten());
+        if let Some(previous) = self.preflight_key {
+            if previous.inputs != inputs {
+                self.invalidate();
+            } else if previous != key {
+                self.cancel_preflight();
             }
         }
-        if self.preflight.is_none() && self.preflight_job.is_none() {
+        if let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) {
+            if *job.key() == key {
+                if job.is_cancelled() {
+                    self.preflight_key = None;
+                } else {
+                    let result = job.try_take().flatten();
+                    let same_plan = self.plan().is_some_and(
+                        |old| matches!(&result, Some(Ok(new)) if old.plan_id() == new.plan_id()),
+                    );
+                    if !same_plan {
+                        self.discard_evidence();
+                    }
+                    self.preflight = result;
+                }
+            }
+        }
+        if self.preflight_key != Some(key) && self.preflight_job.is_none() {
+            self.preflight_key = Some(key);
             let host = Arc::clone(host);
             let config = self.config.clone();
             self.preflight_job = Some(Job::spawn_owned(
@@ -241,11 +267,14 @@ impl RerunUiState {
                 move |cancel| {
                     let session = host.read();
                     if cancel.load(Ordering::Relaxed)
-                        || session.metrics_version() != key.metrics_version
+                        || session.metrics_version() != metrics_version
                     {
                         return None;
                     }
-                    Some(plan_bounded_rerun(&session, key.donor, &config).map(Arc::new))
+                    match plan_bounded_rerun_cancellable(&session, donor, &config, cancel) {
+                        Ok(plan) => plan.map(|plan| Ok(Arc::new(plan))),
+                        Err(error) => Some(Err(error)),
+                    }
                 },
             ));
         }
@@ -265,13 +294,11 @@ impl RerunUiState {
         let repaint = repaint_on_finish(ctx);
         let job = Job::spawn_owned(key, repaint, move |cancel| {
             let payload = executor(&plan, cancel)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Local sorter cancelled".into());
-            }
             let config = RerunMatchConfig::for_sample_rate(plan.provenance.sample_rate_hz);
             Ok(Evidence {
                 total_units: payload.units.len(),
-                report: evaluate_rerun_output(&plan, &payload, &config)?,
+                report: evaluate_rerun_output_cancellable(&plan, &payload, &config, cancel)?
+                    .ok_or("Local sorter cancelled")?,
             })
         });
         self.discard_evidence();
@@ -303,6 +330,7 @@ impl RerunUiState {
         plan_id: &str,
         candidate: ClusterId,
         rerun_unit: u32,
+        apply_digest: &str,
     ) -> Result<RehomeCommitPlan, String> {
         let Some((plan, evidence)) = self.plan().zip(
             self.evidence
@@ -313,6 +341,11 @@ impl RerunUiState {
         };
         if plan.plan_id() != plan_id {
             return Err("Stale rerun plan; run the local sorter again".into());
+        }
+        if evidence.report.apply_digest_for(candidate, rerun_unit) != Some(apply_digest) {
+            let error = "Stale rerun selection; inspect or run the local sorter again";
+            self.handoff_error = Some(error.into());
+            return Err(error.into());
         }
         let result = evidence.report.commit_plan_for_candidate(
             plan,
@@ -359,7 +392,7 @@ impl RerunUiState {
         }
         self.preflight(ui.ctx(), host, donor, metrics_version);
         self.poll();
-        let window = match self.preflight.as_ref().and_then(Option::as_ref) {
+        let window = match self.preflight.as_ref() {
             Some(Ok(plan)) => show_preflight(ui, plan),
             Some(Err(error)) => {
                 ui.colored_label(theme.danger, format!("Preflight: {error}"));
@@ -850,6 +883,7 @@ fn show_evidence(ui: &mut Ui, plan: &RerunPlan, evidence: &Evidence) -> Option<R
                                 plan_id: plan.plan_id().into(),
                                 candidate: id,
                                 rerun_unit: unit.rerun_unit,
+                                apply_digest: unit.apply_digest.clone(),
                             });
                         }
                     } else {

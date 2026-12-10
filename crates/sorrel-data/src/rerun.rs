@@ -4,21 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use sorrel_compute::rerun::RerunMatchConfig;
 use sorrel_compute::rerun::{
-    match_rerun_to_curated, CellCorrespondence, CuratedSpikeEvent, RerunCoreWindow,
+    match_rerun_to_curated_cancellable, CellCorrespondence, CuratedSpikeEvent, RerunCoreWindow,
     RerunCorrespondenceMatrix, RerunDetection,
 };
 use sorrel_io::{ClusterId, DataProvider, HasGeometry, RawFile, SampleIndex};
 
 use crate::command::Method;
 use crate::rehome::{
-    contacts, rehome_shortlist, validate_rehome_basis, Contact, RehomeBasisSet, RehomeCommitPlan,
-    RehomeConfig,
+    contacts, rehome_shortlist_cancellable, validate_rehome_basis, Contact, RehomeBasisSet,
+    RehomeCommitPlan, RehomeConfig,
 };
 use crate::session::{ApplyPhyLabel, Session};
 use crate::sorters::{ComputeDevice, PreprocessingOwner, SorterId, SorterSpec};
@@ -343,21 +344,32 @@ fn probe_trace(p: &impl DataProvider, start: u64, frames: u32) -> Result<(), Rer
     Ok(())
 }
 
-fn verify_crop(p: &impl DataProvider, crop: Range<u64>) -> Result<(), RerunPreflightError> {
+fn verify_crop(
+    p: &impl DataProvider,
+    crop: Range<u64>,
+    cancel: &AtomicBool,
+) -> Result<bool, RerunPreflightError> {
     // Raw mirrors can be sparse even when their logical file length is right.
     // Check both crop boundaries and every interior block before exposing the
     // raw path; examining only the boundary samples would miss interior holes.
-    probe_trace(p, crop.start, 1)?;
-    probe_trace(p, crop.end - 1, 1)?;
+    let end = crop.end - 1;
+    for boundary in [crop.start, end] {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        probe_trace(p, boundary, 1)?;
+    }
     let block = u64::from((1024 * 1024 / p.n_channels()).max(1));
     let mut start = crop.start + 1;
-    let end = crop.end - 1;
     while start < end {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let len = (end - start).min(block);
         probe_trace(p, start, len as u32)?;
         start += len;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn geometry<P: DataProvider + HasGeometry>(
@@ -695,6 +707,24 @@ where
     P: DataProvider + HasGeometry + ApplyPhyLabel,
     P::Label: PartialEq,
 {
+    plan_bounded_rerun_cancellable(session, donor, config, &AtomicBool::new(false))
+        .map(|plan| plan.expect("cancellation is disabled"))
+}
+
+/// Plan a rerun, returning `Ok(None)` when cancelled.
+pub fn plan_bounded_rerun_cancellable<P>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RerunPlanConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<RerunPlan>, RerunPreflightError>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let spec = config.sorter.spec();
     spec.validate_device(config.device)
         .map_err(RerunPreflightError::UnsupportedSorterConfig)?;
@@ -754,9 +784,15 @@ where
     } else {
         require_channels(contacts.len(), config.min_channels)?;
     }
-    verify_crop(p, pad_start..pad_end)?;
-    let shortlist = rehome_shortlist(session, donor, &config.rehome_config, &contacts)
-        .map_err(RerunPreflightError::Shortlist)?;
+    if !verify_crop(p, pad_start..pad_end, cancel)? {
+        return Ok(None);
+    }
+    let Some(shortlist) =
+        rehome_shortlist_cancellable(session, donor, &config.rehome_config, &contacts, cancel)
+            .map_err(RerunPreflightError::Shortlist)?
+    else {
+        return Ok(None);
+    };
     if shortlist.pending || p.pending_fetches() != 0 {
         return Err(RerunPreflightError::ShortlistPending);
     }
@@ -779,34 +815,37 @@ where
             &config.sorter_params_json,
         )
         .map_err(RerunPreflightError::UnsupportedSorterConfig)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let mut curated = Vec::with_capacity(donor_range.len());
     let donor_core_anchor_count = donor_range.len();
     extend_core_events(&mut curated, session, donor, donor_range);
-    let candidate_anchors = shortlist
-        .candidates
-        .iter()
-        .map(|(info, _)| {
-            let cluster = info.cluster;
-            let times = session.spike_times(cluster);
-            let range = anchor_range(times, &core);
-            let core_anchor_count = range.len();
-            let (status, suggested_anchor_window) = if range.is_empty() {
-                (
-                    AnchorStatus::UnassessableNoAnchors,
-                    alternative_core(donor_times, times, safe.clone(), trace.n_frames, &limits),
-                )
-            } else {
-                extend_core_events(&mut curated, session, cluster, range);
-                (AnchorStatus::Assessable, None)
-            };
-            CandidateAnchorReport {
-                cluster,
-                core_anchor_count,
-                status,
-                suggested_anchor_window,
-            }
-        })
-        .collect();
+    let mut candidate_anchors = Vec::with_capacity(shortlist.candidates.len());
+    for (info, _) in &shortlist.candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let cluster = info.cluster;
+        let times = session.spike_times(cluster);
+        let range = anchor_range(times, &core);
+        let core_anchor_count = range.len();
+        let (status, suggested_anchor_window) = if range.is_empty() {
+            (
+                AnchorStatus::UnassessableNoAnchors,
+                alternative_core(donor_times, times, safe.clone(), trace.n_frames, &limits),
+            )
+        } else {
+            extend_core_events(&mut curated, session, cluster, range);
+            (AnchorStatus::Assessable, None)
+        };
+        candidate_anchors.push(CandidateAnchorReport {
+            cluster,
+            core_anchor_count,
+            status,
+            suggested_anchor_window,
+        });
+    }
     let basis_set = RehomeBasisSet::capture(
         session,
         donor,
@@ -850,7 +889,7 @@ where
         file_stamp: trace.stamp,
     };
     plan.plan_id = plan.hash()?;
-    Ok(plan)
+    Ok((!cancel.load(Ordering::Relaxed)).then_some(plan))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -949,27 +988,19 @@ impl RerunOutputProvenance {
                 &p.sorter_params_json,
             )
             .map_err(|_| PARAMS_MISMATCH)?;
-        // Account for the exact adapter translations in sorrel_rerun.py.
-        match self.sorter {
-            SorterId::Kilosort4
-                if p.preprocessing_owner == PreprocessingOwner::Sorter
-                    && !p.already_highpassed
-                    && self.effective_params_json["skip_kilosort_preprocessing"] == false =>
-            {
-                expected["skip_kilosort_preprocessing"] = Value::Bool(false);
-            }
-            SorterId::Lupin
-                if expected["template_matching_kwargs"]
-                    != serde_json::json!({"torch_device": "cpu"})
-                    && p.sorter_params_json
-                        .get("template_matching_engine")
-                        .is_none_or(|engine| engine == "wobble")
-                    && self.effective_params_json["template_matching_engine"]
-                        == "sorrel-wobble" =>
-            {
-                expected["template_matching_engine"] = Value::from("sorrel-wobble");
-            }
-            _ => {}
+        // Account for Lupin's legacy adapter translation in sorrel_rerun.py.
+        if self.sorter == SorterId::Lupin
+            && expected["template_matching_kwargs"] != serde_json::json!({"torch_device": "cpu"})
+            && p.sorter_params_json
+                .get("template_matching_engine")
+                .is_none_or(|engine| engine == "wobble")
+            && expected
+                .get("job_kwargs")
+                .and_then(|job| job.get("n_jobs"))
+                .is_none_or(|n| n == 1)
+            && self.effective_params_json["template_matching_engine"] == "sorrel-wobble"
+        {
+            expected["template_matching_engine"] = Value::from("sorrel-wobble");
         }
         if self.effective_params_json != expected {
             return Err(PARAMS_MISMATCH.into());
@@ -1046,6 +1077,20 @@ pub fn evaluate_rerun_output(
     payload: &RerunOutputPayload,
     match_config: &RerunMatchConfig,
 ) -> Result<RerunEvidenceReport, String> {
+    evaluate_rerun_output_cancellable(plan, payload, match_config, &AtomicBool::new(false))
+        .map(|report| report.expect("cancellation is disabled"))
+}
+
+/// Evaluate rerun evidence, returning `Ok(None)` when cancelled.
+pub fn evaluate_rerun_output_cancellable(
+    plan: &RerunPlan,
+    payload: &RerunOutputPayload,
+    config: &RerunMatchConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<RerunEvidenceReport>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     plan.validate_id()?;
     payload.provenance.validate(plan)?;
     if FileStamp::read(&plan.provenance.raw_path).map_err(|e| e.to_string())? != plan.file_stamp {
@@ -1057,6 +1102,9 @@ pub fn evaluate_rerun_output(
     let mut units = BTreeSet::new();
     let mut detections = Vec::new();
     for unit in &payload.units {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         if !units.insert(unit.unit_id) {
             return Err(format!("rerun output repeats unit {}", unit.unit_id));
         }
@@ -1084,7 +1132,11 @@ pub fn evaluate_rerun_output(
             }
         }
     }
-    let matrix = match_rerun_to_curated(&detections, &plan.curated, core, match_config);
+    let Some(matrix) =
+        match_rerun_to_curated_cancellable(&detections, &plan.curated, core, config, cancel)
+    else {
+        return Ok(None);
+    };
     let mut candidates: BTreeMap<_, Vec<_>> = matrix
         .curated_units
         .iter()
@@ -1093,6 +1145,9 @@ pub fn evaluate_rerun_output(
         .map(|id| (id, Vec::new()))
         .collect();
     for cells in matrix.cells.chunk_by(|a, b| a.rerun_unit == b.rerun_unit) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Some(donor) = cells.iter().find(|c| c.curated_cluster == plan.donor.0) else {
             continue;
         };
@@ -1120,18 +1175,20 @@ pub fn evaluate_rerun_output(
             }
         }
     }
-    Ok(RerunEvidenceReport {
-        provenance: payload.provenance.clone(),
-        matrix,
-        candidates: candidates
-            .into_iter()
-            .map(|(cluster, rerun_units)| RerunCandidateSuggestion {
-                cluster,
-                rerun_units,
-            })
-            .collect(),
-        plan_id: plan.plan_id.clone(),
-    })
+    Ok(
+        (!cancel.load(Ordering::Relaxed)).then(|| RerunEvidenceReport {
+            provenance: payload.provenance.clone(),
+            matrix,
+            candidates: candidates
+                .into_iter()
+                .map(|(cluster, rerun_units)| RerunCandidateSuggestion {
+                    cluster,
+                    rerun_units,
+                })
+                .collect(),
+            plan_id: plan.plan_id.clone(),
+        }),
+    )
 }
 
 impl RerunEvidenceReport {
@@ -1237,6 +1294,7 @@ mod tests {
     use super::*;
     use crate::{rehome::apply_rehome, Actor, CurationCommand, PhyLabelOp, SessionHost};
     use sorrel_io::{ChannelId, SessionSpan, SpanSource, TraceDtype, TraceSamples, TraceSlice};
+    use std::sync::Arc;
 
     const DONOR: ClusterId = ClusterId(0);
     const DEST: ClusterId = ClusterId(1);
@@ -1258,6 +1316,7 @@ mod tests {
         gapped: bool,
         missing_frame: Option<u64>,
         highpassed: bool,
+        cancel_after_read_at: Option<(u64, Arc<AtomicBool>)>,
     }
 
     impl Fixture {
@@ -1299,6 +1358,7 @@ mod tests {
                 gapped: false,
                 missing_frame: None,
                 highpassed: true,
+                cancel_after_read_at: None,
             }
         }
 
@@ -1351,6 +1411,11 @@ mod tests {
             } else {
                 &self.trace[start.0 as usize * CHANNELS..end as usize * CHANNELS]
             };
+            if let Some((frame, cancel)) = &self.cancel_after_read_at {
+                if *frame == start.0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
             TraceSlice {
                 start,
                 n_channels: self.n_channels(),
@@ -1683,6 +1748,22 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_crop_skips_remaining_probes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut fixture = Fixture::new();
+        fixture.cancel_after_read_at = Some((6999, Arc::clone(&cancel)));
+        // This interior hole must not be probed after the boundary read cancels.
+        fixture.missing_frame = Some(3600);
+        let session = Session::in_memory(fixture);
+        assert!(
+            plan_bounded_rerun_cancellable(&session, DONOR, &config(), &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn location_required_sorters_reject_unverified_explicit_contacts() {
         let mut fixture = Fixture::new();
         fixture.has_positions = false;
@@ -1993,6 +2074,30 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_evaluation_returns_no_evidence() {
+        let session = Session::in_memory(Fixture::new());
+        let plan = plan_bounded_rerun(&session, DONOR, &config()).unwrap();
+        let mut output = payload(&plan);
+        assert!(
+            evaluate_rerun_output(&plan, &output, &match_config())
+                .unwrap()
+                .matrix
+                .chance_shift_trials
+                > 0
+        );
+        // A pre-cancelled evaluation must not reach crop frame validation.
+        output.units[0].crop_frames.push(6000);
+        assert!(evaluate_rerun_output_cancellable(
+            &plan,
+            &output,
+            &match_config(),
+            &AtomicBool::new(true),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
     fn sidecar_rejects_tampered_effective_params_before_correspondence() {
         use serde_json::json;
 
@@ -2050,38 +2155,60 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_accepts_only_the_expected_adapter_translations() {
+    fn unfiltered_kilosort4_requires_explicit_preprocessing_flag() {
         let mut fixture = Fixture::new();
         fixture.highpassed = false;
         let session = Session::in_memory(fixture);
-        for (sorter, key, translated, wrong) in [
-            (
-                SorterId::Kilosort4,
-                "skip_kilosort_preprocessing",
-                Value::Bool(false),
-                Value::Bool(true),
-            ),
-            (
-                SorterId::Lupin,
-                "template_matching_engine",
-                Value::from("sorrel-wobble"),
-                Value::from("wobble"),
-            ),
-        ] {
+        let cfg = RerunPlanConfig {
+            sorter: SorterId::Kilosort4,
+            device: ComputeDevice::Cuda(Some(0)),
+            ..config()
+        };
+        let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
+        let mut output = payload(&plan);
+        assert_eq!(
+            output.provenance.effective_params_json["skip_kilosort_preprocessing"],
+            false
+        );
+        assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
+        output
+            .provenance
+            .effective_params_json
+            .as_object_mut()
+            .unwrap()
+            .remove("skip_kilosort_preprocessing");
+        assert_eq!(
+            evaluate_rerun_output(&plan, &output, &match_config()).unwrap_err(),
+            "rerun output provenance mismatch: effective_params_json"
+        );
+    }
+
+    #[test]
+    fn lupin_wobble_adapter_requires_one_worker() {
+        let session = Session::in_memory(Fixture::new());
+        for n_jobs in [1, 2] {
             let cfg = RerunPlanConfig {
-                sorter,
-                device: ComputeDevice::Cuda(Some(0)),
+                sorter: SorterId::Lupin,
+                device: ComputeDevice::Cpu,
+                sorter_params_json: serde_json::json!({
+                    "template_matching_kwargs": {"torch_batch_size": 16},
+                    "job_kwargs": {"n_jobs": n_jobs},
+                }),
                 ..config()
             };
             let plan = plan_bounded_rerun(&session, DONOR, &cfg).unwrap();
             let mut output = payload(&plan);
-            output.provenance.effective_params_json[key] = translated;
-            assert!(evaluate_rerun_output(&plan, &output, &match_config()).is_ok());
-            output.provenance.effective_params_json[key] = wrong;
-            assert_eq!(
-                evaluate_rerun_output(&plan, &output, &match_config()).unwrap_err(),
-                "rerun output provenance mismatch: effective_params_json"
-            );
+            output.provenance.effective_params_json["template_matching_engine"] =
+                Value::from("sorrel-wobble");
+            let evidence = evaluate_rerun_output(&plan, &output, &match_config());
+            if n_jobs == 1 {
+                assert!(evidence.is_ok());
+            } else {
+                assert_eq!(
+                    evidence.unwrap_err(),
+                    "rerun output provenance mismatch: effective_params_json"
+                );
+            }
         }
     }
 

@@ -356,6 +356,7 @@ enum ConfirmAction {
         plan_id: String,
         candidate: ClusterId,
         rerun_unit: u32,
+        apply_digest: String,
     },
     /// Close this tab; the dialog offers "Save & quit" as well.
     Quit,
@@ -1761,15 +1762,20 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     plan_id,
                     candidate,
                     rerun_unit,
+                    apply_digest,
                 },
             ) => {
                 let plan = {
                     let session = self.host.read();
                     let focus = self.rehome_focus(&session);
                     self.rehome.sync_rerun_basis(&session, focus);
-                    self.rehome
-                        .rerun
-                        .commit_plan(&session, &plan_id, candidate, rerun_unit)
+                    self.rehome.rerun.commit_plan(
+                        &session,
+                        &plan_id,
+                        candidate,
+                        rerun_unit,
+                        &apply_digest,
+                    )
                 };
                 match plan {
                     Ok(plan) => self.commit_rehome(&plan),
@@ -2657,6 +2663,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 plan_id,
                 candidate,
                 rerun_unit,
+                apply_digest,
             } => {
                 self.pending_confirm = Some(PendingConfirm {
                     title,
@@ -2665,6 +2672,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                         plan_id,
                         candidate,
                         rerun_unit,
+                        apply_digest,
                     },
                     on_success: String::new(),
                 });

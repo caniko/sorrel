@@ -1,6 +1,7 @@
 //! Global spike-event correspondence for a half-open local rerun core.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -248,6 +249,21 @@ pub fn match_rerun_to_curated(
     core: RerunCoreWindow,
     config: &RerunMatchConfig,
 ) -> RerunCorrespondenceMatrix {
+    match_rerun_to_curated_cancellable(detections, curated, core, config, &AtomicBool::new(false))
+        .expect("cancellation is disabled")
+}
+
+/// Compute correspondence, returning `None` if cancelled between matching passes.
+pub fn match_rerun_to_curated_cancellable(
+    detections: &[RerunDetection],
+    curated: &[CuratedSpikeEvent],
+    core: RerunCoreWindow,
+    config: &RerunMatchConfig,
+    cancel: &AtomicBool,
+) -> Option<RerunCorrespondenceMatrix> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut detections: Vec<_> = detections
         .iter()
         .filter(|d| core.contains(d.session_frame))
@@ -287,6 +303,9 @@ pub fn match_rerun_to_curated(
             details,
         )
     };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut lag = 0;
     if config.estimate_constant_lag && !rerun_points.is_empty() && !curated_points.is_empty() {
         let quality = |result: &Assignment| {
@@ -299,6 +318,9 @@ pub fn match_rerun_to_curated(
         let bound = i64::from(config.max_global_lag_samples.min(128));
         let mut tied = false;
         for trial in (-bound..=bound).filter(|&n| n != 0) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let score = quality(&run(&rerun_points, trial, false));
             if score > best {
                 best = score;
@@ -311,6 +333,9 @@ pub fn match_rerun_to_curated(
         if tied {
             lag = 0;
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
     let mut assignment = run(&rerun_points, lag, true);
 
@@ -383,6 +408,9 @@ pub fn match_rerun_to_curated(
         let mut shifted = Vec::with_capacity(rerun_points.len());
         let mut counts = BTreeMap::new();
         for _ in 0..trials {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -417,6 +445,9 @@ pub fn match_rerun_to_curated(
             }
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let cells = cells
         .into_iter()
         .map(|((r, c), mut rows)| {
@@ -446,7 +477,7 @@ pub fn match_rerun_to_curated(
             }
         })
         .collect();
-    RerunCorrespondenceMatrix {
+    Some(RerunCorrespondenceMatrix {
         cells,
         rerun_units: rerun_units.into_values().collect(),
         curated_units: curated_units.into_values().collect(),
@@ -454,7 +485,7 @@ pub fn match_rerun_to_curated(
         applied_global_lag: lag,
         core,
         chance_shift_trials: trials,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -571,6 +602,33 @@ mod tests {
         let result = matched(&[r(5, 120), r(6, 122)], &events[..1]);
         assert_eq!(result.cells.len(), 1);
         assert_eq!(result.cells[0].rerun_unit, 6);
+    }
+
+    #[test]
+    fn cancelled_correspondence_returns_no_chance_report() {
+        let detections = [r(2, 100)];
+        let events = [c(0, 1, 100)];
+        let core = RerunCoreWindow {
+            core_start: 0,
+            core_end: 1000,
+        };
+        let config = RerunMatchConfig {
+            estimate_constant_lag: true,
+            min_shift_samples: 50,
+            chance_shift_trials: 256,
+            ..RerunMatchConfig::default()
+        };
+        let cancel = AtomicBool::new(true);
+        assert!(
+            match_rerun_to_curated_cancellable(&detections, &events, core, &config, &cancel)
+                .is_none()
+        );
+        cancel.store(false, Ordering::Relaxed);
+        let report =
+            match_rerun_to_curated_cancellable(&detections, &events, core, &config, &cancel)
+                .unwrap();
+        assert_eq!(report.chance_shift_trials, 256);
+        assert_eq!(report.cells[0].matched_global_rows, [0]);
     }
 
     #[test]

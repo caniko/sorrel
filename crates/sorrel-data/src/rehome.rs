@@ -855,6 +855,10 @@ pub(crate) struct RehomeShortlist {
     pub(crate) pending: bool,
 }
 
+#[allow(
+    dead_code,
+    reason = "non-cancellable counterpart to rehome_shortlist_cancellable"
+)]
 pub(crate) fn rehome_shortlist<P: DataProvider + ApplyPhyLabel>(
     session: &Session<P>,
     donor: ClusterId,
@@ -864,22 +868,32 @@ pub(crate) fn rehome_shortlist<P: DataProvider + ApplyPhyLabel>(
 where
     P::Label: PartialEq,
 {
+    rehome_shortlist_cancellable(session, donor, config, geometry, &AtomicBool::new(false))
+        .map(|shortlist| shortlist.expect("cancellation is disabled"))
+}
+
+pub(crate) fn rehome_shortlist_cancellable<P: DataProvider + ApplyPhyLabel>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RehomeConfig,
+    geometry: &[Contact],
+    cancel: &AtomicBool,
+) -> Result<Option<RehomeShortlist>, String>
+where
+    P::Label: PartialEq,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let noise = P::label_from_op(PhyLabelOp::SetNoise);
     let p = &session.provider;
     let window = config.window(
         p.sample_rate(),
         p.raw_file().is_some_and(|raw| raw.hp_filtered),
     )?;
-    scan_shortlist(
-        session,
-        donor,
-        config,
-        geometry,
-        window,
-        &AtomicBool::new(false),
-        |label| *label == noise,
-    )
-    .map(|shortlist| shortlist.expect("cancellation is disabled"))
+    scan_shortlist(session, donor, config, geometry, window, cancel, |label| {
+        *label == noise
+    })
 }
 
 fn scan_shortlist<P: DataProvider>(
@@ -1137,9 +1151,13 @@ pub fn capture_with_labels_cancellable<P: DataProvider + HasGeometry>(
         let id = info.cluster;
         let train = Train::capture(session, id);
         let references = if comparable && info.comparable_shank && !anchors_pending {
+            // Spend the reference budget on distinct frames, not coincident spikes.
+            let unique: Vec<_> = (0..train.times.len())
+                .filter(|&i| i == 0 || train.times[i] != train.times[i - 1])
+                .collect();
             let Some(references) = capture_snippets(
                 p,
-                strata(train.times.len(), config.max_reference_spikes),
+                strata(unique.len(), config.max_reference_spikes).map(|i| unique[i]),
                 &train.times,
                 &waveforms,
                 high_pass,
@@ -2284,6 +2302,41 @@ pub(crate) mod tests {
         assert_eq!(temporal.donor_spikes_violating, 4);
         assert!((temporal.expected_coincidences - 0.016).abs() < 1e-12);
         assert_eq!(temporal.status, TemporalStatus::Contradicts);
+    }
+
+    #[test]
+    fn coincident_candidate_spikes_do_not_use_up_the_reference_budget() {
+        let mut fixture = pulse_fixture(
+            [2000, 3000, 4000],
+            300,
+            4,
+            5000,
+            true,
+            serde_json::json!([0, 0, 0, 0]),
+        );
+        fixture.times[DEST.idx()] = [1000, 1000, 1100, 1200].map(SampleIndex).to_vec();
+        let config = RehomeConfig {
+            max_reference_spikes: 3,
+            ..RehomeConfig::default()
+        };
+        let snapshot =
+            capture_rehome_snapshot(&Session::in_memory(fixture), DONOR, &config).unwrap();
+        let candidate = &snapshot.candidates[0];
+        assert_eq!(candidate.info.cluster, DEST);
+        assert_eq!(
+            candidate.train.times,
+            [1000, 1000, 1100, 1200].map(SampleIndex)
+        );
+        let captured: Vec<_> = candidate
+            .references
+            .iter()
+            .filter_map(|(i, trace)| trace.as_ref().map(|_| candidate.train.times[*i]))
+            .collect();
+        assert_eq!(captured, [1000, 1100, 1200].map(SampleIndex));
+        assert_eq!(
+            analyze_rehome(&snapshot).candidates[0].n_calibration_spikes,
+            3
+        );
     }
 
     #[test]

@@ -344,8 +344,8 @@ impl SorterSpec {
                     params.insert("do_correction".into(), json!(false));
                 }
                 check("skip_kilosort_preprocessing", &json!(!preprocess))?;
+                params.insert("skip_kilosort_preprocessing".into(), json!(!preprocess));
                 if !preprocess {
-                    params.insert("skip_kilosort_preprocessing".into(), json!(true));
                     check("do_CAR", &json!(false))?;
                     params.insert("do_CAR".into(), json!(false));
                 }
@@ -665,10 +665,7 @@ mod tests {
             );
             assert_eq!(ks4["torch_device"], "cuda:0");
             assert_eq!(ks4["do_correction"], false);
-            assert_eq!(
-                ks4.get("skip_kilosort_preprocessing"),
-                bypass.then_some(&json!(true))
-            );
+            assert_eq!(ks4["skip_kilosort_preprocessing"], bypass);
             assert_eq!(ks4.get("do_CAR"), bypass.then_some(&json!(false)));
             let dart = params(SorterId::Dartsort, Rocm(None), owner, highpassed, 16, 30.0);
             assert_eq!(dart["already_preprocessed"], "no");
@@ -687,7 +684,7 @@ mod tests {
         }
         assert_eq!(
             params(SorterId::Kilosort4, Auto, Sorter, false, 16, 60.0),
-            json!({"torch_device": "auto"})
+            json!({"torch_device": "auto", "skip_kilosort_preprocessing": false})
         );
         assert_eq!(
             params(SorterId::Kilosort4, Auto, Sorter, false, 16, 59.9)["do_correction"],
