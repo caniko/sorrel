@@ -72,7 +72,7 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
         .or_else(|| std::env::var_os("SORREL_SORTER_PYTHON"))
         .or_else(|| std::env::var_os("SORREL_PYTHON"));
     const SI_PREPROCESSING: &str = "spikeinterface[preprocessing]>=0.105,<0.107";
-    let uv_args: &[&str] = match sorter {
+    let sorter_uv_args: &[&str] = match sorter {
         SorterId::Lupin => &["--with", "spikeinterface[sorters_internal,lupin]>=0.105,<0.107"],
         SorterId::Kilosort4 => &["--with", SI_PREPROCESSING, "--with", "kilosort>=4.1.1"],
         SorterId::Dartsort => &[
@@ -107,7 +107,17 @@ fn resolve_sorter_command(sorter: SorterId, exec: &RerunExecConfig) -> Command {
         SorterId::MountainSort5 => &["--with", SI_PREPROCESSING, "--with", "mountainsort5"],
         SorterId::Simple => &["--with", "spikeinterface[sorters_internal]>=0.105,<0.107"],
     };
-    python_sidecar_command(python.as_deref().map(Path::new), uv_args)
+    let mut uv_args = Vec::with_capacity(2 + sorter_uv_args.len());
+    uv_args.extend(["--no-config", "--no-project"]);
+    uv_args.extend_from_slice(sorter_uv_args);
+    let mut command = python_sidecar_command(python.as_deref().map(Path::new), &uv_args);
+    if python.is_none() && command.get_args().next().is_some_and(|arg| arg == "run") {
+        command
+            .env_remove("UV_CONFIG_FILE")
+            .env_remove("UV_WORKING_DIR")
+            .env_remove("UV_WORKING_DIRECTORY");
+    }
+    command
 }
 
 struct JobDir {
@@ -116,13 +126,50 @@ struct JobDir {
 }
 
 impl JobDir {
-    // Use atomic directory creation so concurrent processes never share files.
+    fn root() -> io::Result<PathBuf> {
+        let var = |key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let base = if let Some(dir) = var("SORREL_USER_DIR") {
+            dir.join("rerun")
+        } else if cfg!(windows) {
+            var("LOCALAPPDATA")
+                .ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?
+                .join("sorrel")
+                .join("rerun")
+        } else if let Some(home) = var("HOME").filter(|path| path.is_absolute()) {
+            if cfg!(target_os = "macos") {
+                home.join("Library/Caches/sorrel/rerun")
+            } else {
+                home.join(".cache/sorrel/rerun")
+            }
+        } else if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|path| path.is_absolute()) {
+            runtime.join("sorrel/rerun")
+        } else {
+            return Err(io::Error::other("HOME is not set"));
+        };
+        let root = std::path::absolute(base)?;
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root)?;
+        Ok(root)
+    }
+
+    // Use atomic directory creation inside a user-private root so concurrent
+    // processes never share files and uv never searches shared temp ancestors.
     fn new(keep: bool) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::path::absolute(std::env::temp_dir())?;
+        let root = Self::root()?;
         let builder = DirBuilder::new();
         #[cfg(unix)]
         let builder = {

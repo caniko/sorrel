@@ -193,47 +193,60 @@ fn list_sorters_returns_the_first_error_when_every_runtime_fails() {
 }
 
 #[test]
-fn probe_runs_in_private_job_dir_and_accepts_relative_python_override() {
+fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
     let dir = tempfile::tempdir().unwrap();
+    let user_dir = tempfile::tempdir().unwrap();
+    let rel_dir = dir.path().join("rel");
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir(&rel_dir).unwrap();
+    fs::create_dir(&bin_dir).unwrap();
     let cwd_log = dir.path().join("cwd.txt");
-    let launcher = dir.path().join("lupin-python");
-    write_launcher(
-        &launcher,
-        &format!(
-            "#!/usr/bin/env python3\nimport os, pathlib, sys\n\
-             pathlib.Path({:?}).write_text(f'{{os.path.realpath(os.getcwd())}}\\n{{os.path.realpath(pathlib.Path(sys.argv[1]).parent)}}\\n')\n\
-             {body}",
-            cwd_log.to_str().unwrap(),
-            body = INTERPRETER.strip_prefix("#!/usr/bin/env python3\n").unwrap(),
-        ),
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, pathlib, sys\n\
+         pathlib.Path({:?}).write_text(f'{{os.path.realpath(os.getcwd())}}\\n{{os.path.realpath(pathlib.Path(sys.argv[1]).parent)}}\\n')\n\
+         {body}",
+        cwd_log.to_str().unwrap(),
+        body = INTERPRETER.strip_prefix("#!/usr/bin/env python3\n").unwrap(),
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
-    command
-        .current_dir(dir.path())
-        .args([
-            "rerun",
-            "--probe-only",
-            "--sorter",
-            "lupin",
-            "--python",
-            "./lupin-python",
-        ])
-        .env("PROBE_LOG", dir.path().join("probe-log"));
-    let report = json_report(&mut command);
-    assert!(entry(&report, SorterId::Lupin).available);
-    let lines: Vec<_> = fs::read_to_string(&cwd_log)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0], lines[1]);
-    assert_ne!(
-        Path::new(&lines[0]),
-        fs::canonicalize(dir.path()).unwrap().as_path()
-    );
-    assert!(Path::new(&lines[0])
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("sorrel-rerun-")));
+    write_launcher(&rel_dir.join("lupin-python"), &script);
+    write_launcher(&bin_dir.join("lupin-python"), &script);
+
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let relative_path = std::env::join_paths(
+        std::iter::once(std::path::PathBuf::from("./bin"))
+            .chain(std::env::split_paths(&inherited_path)),
+    )
+    .unwrap();
+    let expected_root = fs::canonicalize(user_dir.path()).unwrap().join("rerun");
+
+    for python_arg in ["./rel/lupin-python", "lupin-python"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
+        command
+            .current_dir(dir.path())
+            .args([
+                "rerun",
+                "--probe-only",
+                "--sorter",
+                "lupin",
+                "--python",
+                python_arg,
+            ])
+            .env("PATH", &relative_path)
+            .env("SORREL_USER_DIR", user_dir.path())
+            .env("PROBE_LOG", dir.path().join("probe-log"));
+        let report = json_report(&mut command);
+        assert!(entry(&report, SorterId::Lupin).available);
+        let lines: Vec<_> = fs::read_to_string(&cwd_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], lines[1]);
+        assert_eq!(Path::new(&lines[0]).parent(), Some(expected_root.as_path()));
+        assert!(Path::new(&lines[0])
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("sorrel-rerun-")));
+    }
 }

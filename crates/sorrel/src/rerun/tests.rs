@@ -188,12 +188,37 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
     // Isolate PATH and interpreter overrides from the parallel test harness.
     const CHILD: &str = "SORREL_TEST_UV_FALLBACK";
     if let Some(uv) = std::env::var_os(CHILD) {
+        let shared = python_sidecar_command(None, &[]);
+        assert_eq!(shared.get_program(), uv.as_os_str());
+        assert_eq!(
+            shared
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["run", "--script"]
+        );
+
+        let expected_root = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("sorrel/rerun")
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join("Library/Caches/sorrel/rerun")
+        } else {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/sorrel/rerun")
+        };
         let exec = RerunExecConfig::default();
         for sorter in SorterId::ALL {
             let command = resolve_sorter_command(sorter, &exec);
             assert_eq!(command.get_program(), uv.as_os_str());
+            let envs: Vec<_> = command.get_envs().collect();
+            for key in ["UV_CONFIG_FILE", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY"] {
+                assert!(
+                    envs.contains(&(std::ffi::OsStr::new(key), None)),
+                    "{sorter}: missing env_remove({key})"
+                );
+            }
             let (job, command) = JobDir::prepare(&exec, command).unwrap();
             assert_eq!(command.get_current_dir(), Some(job.path.as_path()));
+            assert_eq!(job.path.parent(), Some(expected_root.as_path()));
             let args: Vec<_> = command
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
@@ -202,7 +227,7 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
             assert_eq!(Path::new(*script), job.path.join("sorrel_rerun.py"));
             assert_eq!(
                 &args[..4],
-                ["run", "--no-config", "--no-project", "--script"]
+                ["run", "--script", "--no-config", "--no-project"]
             );
             let (options, remainder) = args[4..].as_chunks::<2>();
             assert!(remainder.is_empty(), "{sorter}: {args:?}");
@@ -234,6 +259,8 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
     }
 
     let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
     let uv = dir.path().join(if cfg!(windows) { "uv.exe" } else { "uv" });
     File::create(&uv).unwrap();
     #[cfg(unix)]
@@ -249,6 +276,9 @@ fn uv_fallback_supplies_only_paired_options_before_the_script() {
         ])
         .env(CHILD, &uv)
         .env("PATH", dir.path())
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .env_remove("SORREL_USER_DIR")
         .env_remove("SORREL_PYTHON")
         .env_remove("SORREL_SORTER_PYTHON");
     for sorter in SorterId::ALL {

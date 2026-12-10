@@ -1651,7 +1651,8 @@ fn tag_split_candidates<P: DataProvider>(
 const AUTO_SCRIPT: &str = include_str!("sorrel_auto.py");
 
 /// Find the exact executable on PATH, without a second OS-dependent lookup.
-fn path_executable(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<PathBuf> {
+    let name = name.as_ref();
     std::env::split_paths(path)
         .map(|dir| dir.join(name))
         .find_map(|file| {
@@ -1671,12 +1672,28 @@ fn path_executable(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
 }
 
 fn command_for_executable(path: &Path) -> std::process::Command {
-    let program = if path.is_relative()
-        && path
+    let program = if path.is_relative() {
+        if path
             .parent()
             .is_some_and(|parent| !parent.as_os_str().is_empty())
-    {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            let search = std::env::var_os("PATH").unwrap_or_default();
+            #[cfg(windows)]
+            let found = path_executable(&search, path).or_else(|| {
+                if path.extension().is_none() {
+                    let mut exe = path.as_os_str().to_os_string();
+                    exe.push(".exe");
+                    path_executable(&search, Path::new(&exe))
+                } else {
+                    None
+                }
+            });
+            #[cfg(not(windows))]
+            let found = path_executable(&search, path);
+            found.unwrap_or_else(|| path.to_path_buf())
+        }
     } else {
         path.to_path_buf()
     };
@@ -1697,9 +1714,7 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
     let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
     if let Some(uv) = path_executable(&path, uv_name) {
         let mut command = Command::new(uv);
-        command
-            .args(["run", "--no-config", "--no-project", "--script"])
-            .args(uv_args);
+        command.args(["run", "--script"]).args(uv_args);
         return command;
     }
     if cfg!(windows) {
@@ -1708,9 +1723,9 @@ fn python_sidecar_command(override_path: Option<&Path>, uv_args: &[&str]) -> std
             command.arg("-3");
             return command;
         }
-        Command::new("python.exe")
+        command_for_executable(Path::new("python.exe"))
     } else {
-        Command::new("python3")
+        command_for_executable(Path::new("python3"))
     }
 }
 
