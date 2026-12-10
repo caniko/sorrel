@@ -213,8 +213,11 @@ def resolve_params(p, resolved):
     torch_device = resolved.replace("rocm", "cuda", 1) if resolved.startswith("rocm") else resolved
 
     def set_param(params, overrides, key, value):
-        require(key not in overrides or overrides[key] == value,
-                f"sorter parameter {key} conflicts with the requested device or preprocessing owner")
+        require(
+            key not in overrides
+            or (type(overrides[key]) is type(value) and overrides[key] == value),
+            f"sorter parameter {key} conflicts with the requested device or preprocessing owner",
+        )
         params[key] = value
 
     def nested(key):
@@ -280,7 +283,10 @@ def sorter_arguments(name, params, defaults):
             # tensors are moved later, on the first chunk.
             self.torch_device = device
 
-    require(args.get("job_kwargs", {}).get("n_jobs", 1) == 1,
+    job_kwargs = args.get("job_kwargs")
+    require(job_kwargs is None or isinstance(job_kwargs, dict), "job_kwargs must be an object")
+    n_jobs = 1 if job_kwargs is None else job_kwargs.get("n_jobs", 1)
+    require(type(n_jobs) is int and n_jobs == 1,
             "configured Lupin Wobble matching requires one worker")
     args["template_matching_engine"] = "sorrel-wobble"
     matching_methods["sorrel-wobble"] = SorrelWobble

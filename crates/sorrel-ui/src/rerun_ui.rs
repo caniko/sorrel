@@ -212,6 +212,13 @@ impl RerunUiState {
         self.preflight.as_ref()?.as_ref().ok()
     }
 
+    fn preflight_refresh_pending(&self) -> bool {
+        self.preflight_job.is_some()
+            || self
+                .preflight_key
+                .is_none_or(|key| key.refresh_generation != self.refresh_generation)
+    }
+
     fn poll_preflight(&mut self) {
         let Some(job) = self.preflight_job.take_if(|job| !job.is_running()) else {
             return;
@@ -341,7 +348,7 @@ impl RerunUiState {
         apply_digest: &str,
     ) -> Result<RehomeCommitPlan, String> {
         self.poll_preflight();
-        if self.preflight_job.is_some() {
+        if self.preflight_refresh_pending() {
             return Err(
                 "Preflight refresh is in progress; wait for it to finish before applying".into(),
             );
@@ -474,9 +481,9 @@ impl RerunUiState {
             ui.colored_label(theme.danger, error);
         }
         match &self.evidence {
-            Some(Ok(evidence)) => self
-                .plan()
-                .and_then(|plan| show_evidence(ui, plan, evidence, self.preflight_job.is_some())),
+            Some(Ok(evidence)) => self.plan().and_then(|plan| {
+                show_evidence(ui, plan, evidence, self.preflight_refresh_pending())
+            }),
             Some(Err(error)) => {
                 ui.colored_label(theme.danger, error);
                 None

@@ -1162,6 +1162,67 @@ fn rerun_confirmation_rejects_pending_and_unpolled_failed_refresh() {
 }
 
 #[test]
+fn rerun_confirmation_rejects_superseded_refresh_before_next_poll() {
+    let mut app =
+        rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
+    let host = Arc::clone(&app.host);
+    let metrics_version = host.read().metrics_version();
+    let confirmation = RefCell::new(None);
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let refreshing = Cell::new(false);
+    {
+        let mut h = Harness::new_ui(|ui| {
+            let rerun = &mut app.rehome.rerun;
+            if !refreshing.get() {
+                rerun.settle_test_job();
+            }
+            if let Some(action) = rerun.show(ui, &host, DONOR, metrics_version) {
+                *confirmation.borrow_mut() = Some(action);
+            }
+        });
+        h.set_size(egui::vec2(960.0, 960.0));
+        h.run_ok();
+        h.get_by_label(RUN_SORTER).click();
+        h.run_ok();
+        h.get_by_label(CORE_MOVE).click();
+        h.run_ok();
+
+        *host.read().provider.raw_file_gate.lock().unwrap() = Some((started_tx, release_rx));
+        refreshing.set(true);
+        h.get_by_label("Refresh Preflight").click();
+        h.step();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Request a second refresh while the first refresh is still blocked.
+        h.get_by_label("Refresh Preflight").click();
+        h.step();
+    }
+    release_tx.send(()).unwrap();
+    app.rehome.rerun.settle_test_preflight();
+    host.session().write().unwrap().provider.has_shanks = false;
+    let action = confirmation.borrow();
+    let Some(RehomeAction::ConfirmCoreMove {
+        plan_id,
+        candidate,
+        rerun_unit,
+        apply_digest,
+        ..
+    }) = action.as_ref()
+    else {
+        panic!("expected a reviewed core move");
+    };
+    assert_eq!(
+        app.rehome
+            .rerun
+            .commit_plan(&host.read(), plan_id, *candidate, *rerun_unit, apply_digest)
+            .err()
+            .as_deref(),
+        Some("Preflight refresh is in progress; wait for it to finish before applying"),
+    );
+}
+
+#[test]
 fn rerun_replanned_window_discards_evidence_without_a_membership_change() {
     let mut app =
         rerun_fixture(CHANCE_WINDOW).with_rerun_executor(Arc::new(|plan, _| Ok(output(plan))));
