@@ -433,6 +433,134 @@ fn job_dir_falls_back_to_xdg_runtime_when_home_cache_is_read_only() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn job_dir_falls_back_to_xdg_runtime_when_home_cache_allocation_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "SORREL_TEST_ALLOC_FAIL_FALLBACK";
+    const NONCE: u128 = 42;
+    if let Some(expected_runtime) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let first_root = if cfg!(target_os = "macos") {
+            home.join("Library/Caches/sorrel/rerun")
+        } else {
+            home.join(".cache/sorrel/rerun")
+        };
+        // Prove the first root passes full trust validation before failing allocation.
+        let prepared = JobDir::prepare_trusted_root(&first_root).unwrap();
+        let pid = std::process::id();
+        for attempt in 0..128 {
+            fs::create_dir(prepared.join(format!("sorrel-rerun-{pid}-{NONCE}-{attempt}"))).unwrap();
+        }
+        let job = JobDir::new_with_nonce(NONCE, false).unwrap();
+        let expected_root = fs::canonicalize(PathBuf::from(expected_runtime))
+            .unwrap()
+            .join("sorrel")
+            .join("rerun");
+        assert_eq!(job.path.parent(), Some(expected_root.as_path()));
+        return;
+    }
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+    let home = base.path().join("home");
+    let cache_root = if cfg!(target_os = "macos") {
+        home.join("Library/Caches/sorrel/rerun")
+    } else {
+        home.join(".cache/sorrel/rerun")
+    };
+    fs::create_dir_all(&cache_root).unwrap();
+    let mut dir = Some(cache_root.as_path());
+    while let Some(current) = dir {
+        fs::set_permissions(current, fs::Permissions::from_mode(0o700)).unwrap();
+        if current == home.as_path() {
+            break;
+        }
+        dir = current.parent();
+    }
+    let runtime = base.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rerun::tests::job_dir_falls_back_to_xdg_runtime_when_home_cache_allocation_fails",
+        ])
+        .env(CHILD, &runtime)
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("SORREL_USER_DIR")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_job_root_rejects_extended_acl_grants_and_allows_deny_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+
+    // Standard macOS `~/Library` carries `group:everyone deny delete`, which
+    // restricts rather than grants access and must remain accepted.
+    let deny_root = base.path().join("deny-delete");
+    fs::create_dir(&deny_root).unwrap();
+    fs::set_permissions(&deny_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("/bin/chmod")
+        .args(["+a", "everyone deny delete"])
+        .arg(&deny_root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "chmod +a deny failed: {status}");
+    let prepared = JobDir::prepare_trusted_root(&deny_root).unwrap();
+    assert_eq!(prepared, fs::canonicalize(&deny_root).unwrap());
+    let _ = Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(&deny_root)
+        .status();
+
+    // A 0700 directory with an extended ALLOW ACL (including inheritable flags)
+    // must be rejected both as the leaf root and as an ancestor before creation.
+    let allow_root = base.path().join("allow-acl");
+    fs::create_dir(&allow_root).unwrap();
+    fs::set_permissions(&allow_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("/bin/chmod")
+        .args([
+            "+a",
+            "everyone allow list,search,read,add_file,directory_inherit,file_inherit",
+        ])
+        .arg(&allow_root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "chmod +a allow failed: {status}");
+    assert_eq!(
+        JobDir::prepare_trusted_root(&allow_root)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        JobDir::prepare_trusted_root(&allow_root.join("nested").join("rerun"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!allow_root.join("nested").exists());
+    let _ = Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(&allow_root)
+        .status();
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_job_root_accepts_private_and_rejects_everyone_writable_dacl() {
@@ -634,8 +762,136 @@ fn mixed_explicit_and_automatic_commands_do_not_share_probe_group() {
 
 #[test]
 fn cancelled_probe_all_returns_cancellation_not_a_runtime_report() {
+    const CHILD: &str = "SORREL_TEST_CANCELLED_PROBE_EMPTY_PATH";
+    if std::env::var_os(CHILD).is_some() {
+        let result = probe_all_sorters(&RerunExecConfig::default(), &AtomicBool::new(true));
+        assert_eq!(result.unwrap_err(), "rerun cancelled");
+        return;
+    }
+
     let result = probe_all_sorters(&RerunExecConfig::default(), &AtomicBool::new(true));
     assert_eq!(result.unwrap_err(), "rerun cancelled");
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "rerun::tests::cancelled_probe_all_returns_cancellation_not_a_runtime_report",
+        ])
+        .env(CHILD, "1")
+        .env("PATH", "")
+        .env_remove("SORREL_PYTHON")
+        .env_remove("SORREL_SORTER_PYTHON");
+    for id in SorterId::ALL {
+        command.env_remove(format!(
+            "SORREL_SORTER_PYTHON_{}",
+            id.as_str().to_ascii_uppercase()
+        ));
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails() {
+    use sorrel_data::sorters::GpuRuntimeInfo;
+
+    const CHILD: &str = "SORREL_TEST_WIN_LIST_SORTERS_MISSING_AUTO";
+    if std::env::var_os(CHILD).is_some() {
+        let report = probe_all_sorters(&RerunExecConfig::default(), &AtomicBool::new(false))
+            .expect("healthy per-sorter override should survive automatic discovery failure");
+        assert!(report.sorters.iter().map(|e| e.sorter).eq(SorterId::ALL));
+        let lupin = report
+            .sorters
+            .iter()
+            .find(|e| e.sorter == SorterId::Lupin)
+            .unwrap();
+        assert!(lupin.available);
+        assert_eq!(lupin.version.as_deref(), Some("win-mock"));
+        for other in report
+            .sorters
+            .iter()
+            .filter(|e| e.sorter != SorterId::Lupin)
+        {
+            assert!(!other.available);
+            assert!(other.error.is_some());
+        }
+        assert!(report.python_executable.is_none());
+        assert!(report.gpu.is_none());
+        return;
+    }
+
+    let trusted_parent = JobDir::root().unwrap();
+    let base = tempfile::tempdir_in(&trusted_parent).unwrap();
+    let response_path = base.path().join("lupin-response.json");
+    let mock_report = SorterProbeReport {
+        python_executable: Some("mock-python.exe".into()),
+        python_version: Some("3.12.0".into()),
+        spikeinterface_version: Some("0.105.0".into()),
+        gpu: Some(GpuRuntimeInfo {
+            backend: "none".into(),
+            available: false,
+            device_count: 0,
+            devices: Vec::new(),
+            torch_version: None,
+            cuda_version: None,
+            hip_version: None,
+            mps_available: false,
+        }),
+        sorters: vec![SorterAvailability {
+            sorter: SorterId::Lupin,
+            available: true,
+            version: Some("win-mock".into()),
+            supported_devices: vec![ComputeDevice::Cpu],
+            resolved_auto_device: Some(ComputeDevice::Cpu),
+            error: None,
+            python_executable: None,
+            python_version: None,
+            spikeinterface_version: None,
+            gpu: None,
+        }],
+    };
+    fs::write(&response_path, serde_json::to_string(&mock_report).unwrap()).unwrap();
+    let wrapper = base.path().join("lupin-mock.cmd");
+    fs::write(
+        &wrapper,
+        format!(
+            "@echo off\r\ncopy /y \"{}\" \"%~6\" >nul\r\n",
+            response_path.display()
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "rerun::tests::windows_list_sorters_keeps_healthy_override_when_automatic_discovery_fails",
+        ])
+        .env(CHILD, "1")
+        .env("PATH", "")
+        .env_remove("SORREL_PYTHON")
+        .env_remove("SORREL_SORTER_PYTHON");
+    for id in SorterId::ALL {
+        command.env_remove(format!(
+            "SORREL_SORTER_PYTHON_{}",
+            id.as_str().to_ascii_uppercase()
+        ));
+    }
+    command.env("SORREL_SORTER_PYTHON_LUPIN", &wrapper);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]

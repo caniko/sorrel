@@ -142,10 +142,13 @@ fn pin_explicit_path(mut command: Command) -> Result<Command> {
             entries.push(dir);
         } else {
             changed = true;
-            entries.push(
-                std::path::absolute(&dir)
-                    .with_context(|| format!("resolve relative PATH entry {}", dir.display()))?,
-            );
+            #[cfg(windows)]
+            let resolved = windows_job::resolve_relative_path_entry(&dir)
+                .with_context(|| format!("resolve relative PATH entry {}", dir.display()))?;
+            #[cfg(not(windows))]
+            let resolved = std::path::absolute(&dir)
+                .with_context(|| format!("resolve relative PATH entry {}", dir.display()))?;
+            entries.push(resolved);
         }
     }
     if !changed {
@@ -194,6 +197,104 @@ struct JobDir {
 }
 
 impl JobDir {
+    #[cfg(target_os = "macos")]
+    fn verify_macos_acl(path: &Path) -> io::Result<()> {
+        use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        use std::ptr;
+
+        const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+        const ACL_FIRST_ENTRY: c_int = 0;
+        const ACL_NEXT_ENTRY: c_int = -1;
+        const ACL_EXTENDED_DENY: c_uint = 2;
+
+        extern "C" {
+            fn acl_get_link_np(path_p: *const c_char, acl_type: c_int) -> *mut c_void;
+            fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void)
+                -> c_int;
+            fn acl_get_tag_type(entry_d: *mut c_void, tag_type_p: *mut c_uint) -> c_int;
+            fn acl_free(obj_p: *mut c_void) -> c_int;
+        }
+
+        struct AclGuard(*mut c_void);
+        impl Drop for AclGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was returned by `acl_get_link_np`.
+                    unsafe { acl_free(self.0) };
+                }
+            }
+        }
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL byte in rerun job root path",
+            )
+        })?;
+        // SAFETY: `c_path` is NUL-terminated; `acl_get_link_np` does not follow symlinks.
+        let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                let meta = fs::symlink_metadata(path)?;
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    return Ok(());
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot verify macOS extended ACL on rerun job path {}: {err}",
+                    path.display()
+                ),
+            ));
+        }
+        let _guard = AclGuard(acl);
+        let mut entry: *mut c_void = ptr::null_mut();
+        let mut entry_id = ACL_FIRST_ENTRY;
+        loop {
+            // SAFETY: `acl` is live and `entry` receives the next entry pointer.
+            let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+            if rc == -1 {
+                break;
+            }
+            if rc != 0 || entry.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "failed to inspect macOS extended ACL on rerun job path {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let mut tag: c_uint = 0;
+            // SAFETY: `entry` is a valid entry returned by `acl_get_entry`.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "failed to read macOS ACL tag on rerun job path {}",
+                        path.display()
+                    ),
+                ));
+            }
+            // Only DENY ACEs (e.g. macOS's default `group:everyone deny delete` on
+            // `~/Library`) cannot grant access to other principals or inherit grants.
+            if tag != ACL_EXTENDED_DENY {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unsafe extended ACL grant on rerun job path {}",
+                        path.display()
+                    ),
+                ));
+            }
+            entry_id = ACL_NEXT_ENTRY;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn check_private_leaf(path: &Path, meta: &fs::Metadata, euid: u32) -> io::Result<()> {
         use std::ffi::CString;
@@ -223,6 +324,8 @@ impl JobDir {
         if unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(target_os = "macos")]
+        Self::verify_macos_acl(path)?;
         Ok(())
     }
 
@@ -255,6 +358,8 @@ impl JobDir {
                     ),
                 ));
             }
+            #[cfg(target_os = "macos")]
+            Self::verify_macos_acl(ancestor)?;
         }
         Ok(())
     }
@@ -328,15 +433,19 @@ impl JobDir {
             }
             if is_leaf {
                 Self::check_private_leaf(&candidate, &meta, euid)?;
-            } else if meta.mode() & 0o022 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "overly permissive rerun job path {} (mode {:o})",
-                        candidate.display(),
-                        meta.mode() & 0o7777
-                    ),
-                ));
+            } else {
+                if meta.mode() & 0o022 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "overly permissive rerun job path {} (mode {:o})",
+                            candidate.display(),
+                            meta.mode() & 0o7777
+                        ),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                Self::verify_macos_acl(&candidate)?;
             }
             resolved = candidate;
         }
@@ -450,6 +559,11 @@ impl JobDir {
             let created = builder.create(&path);
             match created {
                 Ok(()) => {
+                    #[cfg(target_os = "macos")]
+                    if let Err(err) = Self::verify_macos_acl(&path) {
+                        let _ = fs::remove_dir(&path);
+                        return Err(err);
+                    }
                     if keep {
                         eprintln!("Rerun artifacts: {}", path.display());
                     }
@@ -472,6 +586,10 @@ impl JobDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        Self::new_with_nonce(nonce, keep)
+    }
+
+    fn new_with_nonce(nonce: u128, keep: bool) -> io::Result<Self> {
         let mut last_error = None;
         for candidate in Self::candidate_roots()? {
             match Self::prepare_trusted_root(&candidate)
@@ -652,9 +770,36 @@ pub fn probe_all_sorters(
     exec: &RerunExecConfig,
     cancel: &AtomicBool,
 ) -> Result<SorterProbeReport, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("rerun cancelled".into());
+    }
     let mut groups: Vec<(Command, Vec<SorterId>)> = Vec::new();
+    let mut first_error = None;
+    let mut failed = Vec::new();
     for sorter in SorterId::ALL {
-        let command = resolve_sorter_command(sorter, exec).map_err(|err| format!("{err:#}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("rerun cancelled".into());
+        }
+        let command = match resolve_sorter_command(sorter, exec) {
+            Ok(command) => command,
+            Err(err) => {
+                let error = format!("{err:#}");
+                failed.push(SorterAvailability {
+                    sorter,
+                    available: false,
+                    version: None,
+                    supported_devices: Vec::new(),
+                    resolved_auto_device: None,
+                    error: Some(error.clone()),
+                    python_executable: None,
+                    python_version: None,
+                    spikeinterface_version: None,
+                    gpu: None,
+                });
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
         if let Some((_, sorters)) = groups
             .iter_mut()
             .find(|(other, _)| same_command(other, &command))
@@ -665,8 +810,6 @@ pub fn probe_all_sorters(
         }
     }
     let mut report: Option<SorterProbeReport> = None;
-    let mut first_error = None;
-    let mut failed = Vec::new();
     for (command, sorters) in groups {
         if cancel.load(Ordering::Relaxed) {
             return Err("rerun cancelled".into());

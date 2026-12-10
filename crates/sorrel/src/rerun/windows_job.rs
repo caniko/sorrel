@@ -288,30 +288,56 @@ impl Drop for LocalPtr {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+fn wide_checked(path: &Path) -> io::Result<Vec<u16>> {
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide_path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL",
+        ));
+    }
+    wide_path.push(0);
+    Ok(wide_path)
 }
 
 fn wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn token_sid_buffer(token: RawHandle, class: u32) -> io::Result<Vec<u8>> {
+fn token_sid_buffer(token: RawHandle, class: u32) -> io::Result<Vec<*const c_void>> {
     let mut needed = 0u32;
     // SAFETY: Sizing query with null buffer and zero length is standard Win32 usage.
     unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed) };
     if needed == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: Buffer has the exact byte capacity reported by GetTokenInformation.
-    if unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &mut needed) }
-        == 0
+    let min_bytes = size_of::<*const c_void>();
+    let words = (needed as usize).max(min_bytes).div_ceil(min_bytes);
+    let mut buf = vec![ptr::null::<c_void>(); words];
+    let buf_bytes = u32::try_from(words * min_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "token information buffer overflow",
+        )
+    })?;
+    // SAFETY: `buf` is pointer-aligned with byte capacity `buf_bytes >= needed`.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr().cast(),
+            buf_bytes,
+            &mut needed,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
+    }
+    if (needed as usize) < min_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated TOKEN_USER buffer",
+        ));
     }
     Ok(buf)
 }
@@ -327,7 +353,7 @@ fn sid_from_string(s: &str) -> io::Result<LocalPtr> {
 }
 
 struct TrustedSids {
-    _user_buf: Vec<u8>,
+    _user_buf: Vec<*const c_void>,
     user_sid: *const c_void,
     system_sid: LocalPtr,
     admins_sid: LocalPtr,
@@ -345,8 +371,15 @@ impl TrustedSids {
         // SAFETY: OpenProcessToken succeeded and returned an owned handle.
         let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
         let user_buf = token_sid_buffer(token.as_raw_handle(), TOKEN_USER)?;
-        // SAFETY: TOKEN_USER begins with a PSID pointer inside `user_buf`.
-        let user_sid = unsafe { *user_buf.as_ptr().cast::<*const c_void>() };
+        // TOKEN_USER begins with a pointer-aligned PSID into `user_buf`.
+        let user_sid = user_buf[0];
+        // SAFETY: `user_sid` came from TOKEN_USER in `user_buf`.
+        if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid current user SID from TOKEN_USER",
+            ));
+        }
 
         let mut wide_sid: *mut u16 = ptr::null_mut();
         // SAFETY: `user_sid` points inside `user_buf`; output is freed via LocalPtr.
@@ -538,14 +571,7 @@ fn to_user_path_wide(path: &Path) -> io::Result<Vec<u16>> {
     const N: u16 = b'N' as u16;
     const C: u16 = b'C' as u16;
 
-    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide_path.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path contains interior NUL",
-        ));
-    }
-    wide_path.push(0);
+    let mut wide_path = wide_checked(path)?;
     if wide_path.len() > LEGACY_MAX_PATH {
         return Ok(wide_path);
     }
@@ -607,6 +633,29 @@ pub(super) enum BareExePin {
     /// Pin the program to this exact application/system-dir executable so the
     /// rewritten child `PATH` cannot shadow it.
     Pin(PathBuf),
+}
+
+/// Resolve a relative Windows `PATH` entry while preserving terminal spaces or
+/// dots on directory names (matching Rust's `dir.push(exe)` + `GetFullPathNameW`
+/// order, where the directory component is not terminal during normalization).
+pub(super) fn resolve_relative_path_entry(dir: &Path) -> io::Result<PathBuf> {
+    const SENTINEL: &str = "sorrel_path_probe";
+    let with_sentinel = std::path::absolute(dir.join(SENTINEL))?;
+    if with_sentinel.file_name() != Some(OsStr::new(SENTINEL)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot resolve relative PATH entry {}", dir.display()),
+        ));
+    }
+    with_sentinel
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot resolve relative PATH entry {}", dir.display()),
+            )
+        })
 }
 
 /// Decide how to preserve Rust's inherited-PATH bare-executable selection
@@ -871,7 +920,7 @@ fn create_private_dir_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
         security_descriptor: sd,
         inherit_handle: 0,
     };
-    let path_w = wide(path);
+    let path_w = get_long_path_wide(wide_checked(path)?)?;
     // SAFETY: `path_w` is NUL-terminated and `attrs` references live `sd`.
     if unsafe { CreateDirectoryW(path_w.as_ptr(), &attrs) } == 0 {
         return Err(io::Error::last_os_error());
