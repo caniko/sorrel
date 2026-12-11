@@ -61,6 +61,7 @@ pub enum Pane {
     Proposals,
     History,
     Rehome,
+    Sort,
 }
 
 pub(crate) fn pane_selection<'a>(
@@ -72,7 +73,7 @@ pub(crate) fn pane_selection<'a>(
 }
 
 impl Pane {
-    pub const ALL: [Pane; 25] = [
+    pub const ALL: [Pane; 26] = [
         Pane::Trace,
         Pane::Summary,
         Pane::Waveforms,
@@ -98,6 +99,7 @@ impl Pane {
         Pane::SpikeData,
         Pane::Proposals,
         Pane::History,
+        Pane::Sort,
     ];
 
     pub fn title(self) -> &'static str {
@@ -127,6 +129,7 @@ impl Pane {
             Pane::SpikeData => "Spike data",
             Pane::Proposals => "Proposals",
             Pane::History => "History",
+            Pane::Sort => "Re-cluster",
         }
     }
 }
@@ -135,8 +138,7 @@ const TREE_ID: &str = "sorrel-layout";
 
 /// Three tab groups side by side (shape / comparison / assessment) over the
 /// trace with a time-view group (raster / drift / contamination / PSTH)
-/// beside it. Every pane is present so nothing is lost versus the old tab
-/// strip.
+/// beside it. Opt-in workflow panes like Sort can be opened from View.
 pub fn default_tree() -> Tree<Pane> {
     let mut tiles: Tiles<Pane> = Tiles::default();
     let group = |tiles: &mut Tiles<Pane>, panes: &[Pane]| {
@@ -623,6 +625,11 @@ pub enum ViewAction {
     },
     /// History row: check out this node (`None` = the sort as loaded).
     Checkout(Option<u64>),
+    PreviewRecluster {
+        brush: crate::brush::SpikeBrush,
+        select_sources: bool,
+    },
+    ApplyRecluster,
 }
 
 /// One card per waiting proposal: who proposed what and how sure, the
@@ -741,6 +748,8 @@ pub struct ViewBehavior<'a, P: DataProvider> {
     pub template_grid: &'a mut TemplateGridCache,
     pub trace_image: &'a mut TraceImageCache,
     pub spike_attrs: &'a mut SpikeAttrState,
+    pub(crate) sort: &'a mut crate::sort_view::SortView,
+    pub(crate) recluster: Option<&'a crate::sort_view::ReclusterBackend<P>>,
     /// Colour of each unselected cluster under the colour scheme, and a
     /// generation that changes with it.
     pub colours: &'a [Option<egui::Color32>],
@@ -1272,6 +1281,18 @@ where
                     }
                 });
             }
+            Pane::Sort => self.sort.show(
+                ui,
+                crate::sort_view::SortContext {
+                    session,
+                    selected: self.selection,
+                    jobs: self.jobs,
+                    backend: self.recluster,
+                    label_str: self.label_str,
+                },
+                self.brushes,
+                &mut self.actions,
+            ),
             Pane::DriftMap => {
                 drift_map_view(ui, session, selected, self.depths, &mut *self.brushes)
             }
@@ -1342,13 +1363,14 @@ where
             let pane = *pane;
             response.context_menu(|ui| {
                 let frozen = self.frozen.contains_key(&pane);
-                if ui
-                    .button(if frozen {
-                        "Follow the selection"
-                    } else {
-                        "Freeze on this selection"
-                    })
-                    .clicked()
+                if pane != Pane::Sort
+                    && ui
+                        .button(if frozen {
+                            "Follow the selection"
+                        } else {
+                            "Freeze on this selection"
+                        })
+                        .clicked()
                 {
                     if frozen {
                         self.frozen.remove(&pane);
@@ -1481,15 +1503,15 @@ mod tests {
     }
 
     #[test]
-    fn default_tree_has_every_pane_exactly_once() {
+    fn default_tree_has_every_curation_pane_exactly_once() {
         let tree = default_tree();
         let n_panes = tree
             .tiles
             .tiles()
             .filter(|t| matches!(t, Tile::Pane(_)))
             .count();
-        assert_eq!(n_panes, Pane::ALL.len());
-        assert!(missing_panes(&tree).is_empty());
+        assert_eq!(n_panes, Pane::ALL.len() - 1);
+        assert_eq!(missing_panes(&tree), vec![Pane::Sort]);
     }
 
     #[test]
@@ -1497,9 +1519,9 @@ mod tests {
         let mut tree = default_tree();
         let id = tree.tiles.find_pane(&Pane::Ccg).unwrap();
         tree.remove_recursively(id);
-        assert_eq!(missing_panes(&tree), vec![Pane::Ccg]);
+        assert_eq!(missing_panes(&tree), vec![Pane::Ccg, Pane::Sort]);
         add_pane(&mut tree, Pane::Ccg, None);
-        assert!(missing_panes(&tree).is_empty());
+        assert_eq!(missing_panes(&tree), vec![Pane::Sort]);
         // Adding again is idempotent.
         add_pane(&mut tree, Pane::Ccg, None);
         let n_ccg = tree
@@ -1581,9 +1603,12 @@ mod tests {
 
     #[test]
     fn tree_serialises_round_trip() {
-        let tree = default_tree();
+        let mut tree = default_tree();
+        add_pane(&mut tree, Pane::Sort, None);
         let json = serde_json::to_string(&tree).unwrap();
         let back: Tree<Pane> = serde_json::from_str(&json).unwrap();
         assert!(missing_panes(&back).is_empty());
+        let sort = back.tiles.find_pane(&Pane::Sort).unwrap();
+        assert!(active_tabs(&back).contains(&sort));
     }
 }

@@ -11,6 +11,8 @@
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::clustering::next_u64;
+
 /// Fixed seed for the k-means++ draws.
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -23,15 +25,6 @@ pub struct KMeans {
     pub centroids: Vec<f32>,
     /// Sum of squared distances from each row to its centroid.
     pub inertia: f64,
-}
-
-/// splitmix64 step: tiny, good enough for seeding draws.
-fn next_u64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn dist2(a: &[f32], b: &[f32]) -> f32 {
@@ -57,7 +50,7 @@ pub fn assign(data: &[f32], d: usize, centroids: &[f32]) -> Vec<u32> {
         return Vec::new();
     }
     #[cfg(feature = "parallel")]
-    let rows = data.par_chunks_exact(d);
+    let rows = data.par_chunks_exact(d).with_min_len(256);
     #[cfg(not(feature = "parallel"))]
     let rows = data.chunks_exact(d);
     rows.map(|row| nearest(row, centroids, d).0 as u32)
@@ -67,6 +60,16 @@ pub fn assign(data: &[f32], d: usize, centroids: &[f32]) -> Vec<u32> {
 /// Cluster `data` (row-major, `d` columns) into `k` groups. `k` is clamped
 /// to the number of rows; empty input gives an empty result.
 pub fn kmeans(data: &[f32], d: usize, k: usize, max_iter: usize) -> KMeans {
+    kmeans_seeded(data, d, k, max_iter, SEED)
+}
+
+pub(crate) fn kmeans_seeded(
+    data: &[f32],
+    d: usize,
+    k: usize,
+    max_iter: usize,
+    seed: u64,
+) -> KMeans {
     let n = data.len().checked_div(d).unwrap_or(0);
     let k = k.min(n);
     if k == 0 {
@@ -77,13 +80,13 @@ pub fn kmeans(data: &[f32], d: usize, k: usize, max_iter: usize) -> KMeans {
         };
     }
     let row = |i: usize| &data[i * d..(i + 1) * d];
-    let mut rng = SEED;
+    let mut rng = seed;
 
     // k-means++: each next centre is drawn with probability ∝ squared
     // distance to the nearest centre chosen so far.
     let mut centroids: Vec<f32> = row(next_u64(&mut rng) as usize % n).to_vec();
     #[cfg(feature = "parallel")]
-    let indices = (0..n).into_par_iter();
+    let indices = (0..n).into_par_iter().with_min_len(256);
     #[cfg(not(feature = "parallel"))]
     let indices = 0..n;
     let mut near: Vec<f64> = indices.map(|i| dist2(row(i), &centroids) as f64).collect();
@@ -102,7 +105,7 @@ pub fn kmeans(data: &[f32], d: usize, k: usize, max_iter: usize) -> KMeans {
         };
         let c = row(pick).to_vec();
         #[cfg(feature = "parallel")]
-        let distances = near.par_iter_mut();
+        let distances = near.par_iter_mut().with_min_len(256);
         #[cfg(not(feature = "parallel"))]
         let distances = near.iter_mut();
         distances
