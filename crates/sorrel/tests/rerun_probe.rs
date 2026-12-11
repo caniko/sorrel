@@ -2,13 +2,12 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use sorrel_data::sorters::{SorterAvailability, SorterId, SorterProbeReport};
 
-const INTERPRETER: &str = r#"#!/usr/bin/env python3
-import os, runpy, sys
+const INTERPRETER_BODY: &str = r#"import os, runpy, sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 runtime = Path(sys.argv[0]).name
@@ -27,6 +26,17 @@ sys.modules['spikeinterface'] = NS(__version__=runtime, sorters=NS(
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 "#;
 
+fn find_python3() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|entry| entry.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH for test")
+}
+
+fn interpreter_script() -> String {
+    format!("#!{}\n{INTERPRETER_BODY}", find_python3().display())
+}
+
 fn write_launcher(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -35,7 +45,8 @@ fn write_launcher(path: &Path, script: &str) {
 fn list_sorters(dir: &Path, lupin: &str) -> Command {
     let default = dir.join("default-python");
     let lupin_python = dir.join("lupin-python");
-    write_launcher(&default, INTERPRETER);
+    let default_script = interpreter_script();
+    write_launcher(&default, &default_script);
     write_launcher(&lupin_python, lupin);
     let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
     command
@@ -76,8 +87,9 @@ fn entry(report: &SorterProbeReport, sorter: SorterId) -> &SorterAvailability {
 fn list_sorters_prefers_per_sorter_then_sorter_python_over_general_python() {
     let dir = tempfile::tempdir().unwrap();
     let general = dir.path().join("general-python");
-    write_launcher(&general, INTERPRETER);
-    let mut command = list_sorters(dir.path(), INTERPRETER);
+    let interp = interpreter_script();
+    write_launcher(&general, &interp);
+    let mut command = list_sorters(dir.path(), &interp);
     command.env("SORREL_PYTHON", general);
     let report = json_report(&mut command);
     assert!(report
@@ -141,7 +153,8 @@ fn list_sorters_keeps_healthy_results_when_the_first_runtime_fails() {
 #[test]
 fn list_sorters_keeps_distinct_gpus_in_json_and_text() {
     let dir = tempfile::tempdir().unwrap();
-    let mut command = list_sorters(dir.path(), INTERPRETER);
+    let interp = interpreter_script();
+    let mut command = list_sorters(dir.path(), &interp);
     command.env("LUPIN_CUDA", "1");
     let text = successful_stdout(command.output().unwrap());
     let mut lines = text.lines();
@@ -200,17 +213,13 @@ fn probe_runs_in_private_job_dir_and_resolves_relative_and_path_overrides() {
     fs::create_dir(&rel_dir).unwrap();
     fs::create_dir(&bin_dir).unwrap();
     let cwd_log = dir.path().join("cwd.txt");
-    let real_python3 = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|entry| entry.join("python3"))
-        .find(|path| path.is_file())
-        .expect("python3 on PATH for test");
+    let real_python3 = find_python3();
     let script = format!(
         "#!{}\nimport os, pathlib, sys\n\
          pathlib.Path({:?}).write_text(f'{{os.path.realpath(os.getcwd())}}\\n{{os.path.realpath(pathlib.Path(sys.argv[1]).parent)}}\\n')\n\
-         {body}",
+         {INTERPRETER_BODY}",
         real_python3.display(),
         cwd_log.to_str().unwrap(),
-        body = INTERPRETER.strip_prefix("#!/usr/bin/env python3\n").unwrap(),
     );
     write_launcher(&rel_dir.join("lupin-python"), &script);
     // Test a purely relative PATH (no inherited entries): the wrapper resolves

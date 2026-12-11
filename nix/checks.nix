@@ -49,6 +49,7 @@ in
       // {
         inherit cargoArtifacts;
         src = testSrc;
+        nativeCheckInputs = (commonArgs.nativeCheckInputs or []) ++ [pkgs.python3];
         # ponytail: the sandbox has no /etc/resolv.conf and libp2p's
         # with_websocket always builds its DNS transport from it, so the
         # remote round trips run only in ci.yaml's cargo lane. Hand-building
@@ -75,6 +76,7 @@ in
       // {
         inherit cargoArtifacts;
         src = testSrc;
+        nativeCheckInputs = (commonArgs.nativeCheckInputs or []) ++ [pkgs.python3];
         cargoNextestExtraArgs = "-p sorrel -p sorrel-data --features sorrel/dev --no-fail-fast";
         preCheck = ''
           export HOME=$(mktemp -d)
