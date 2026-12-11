@@ -383,28 +383,6 @@ fn job_root_rejects_symlinks_permissive_roots_and_untrusted_ancestors() {
     fs::set_permissions(&writable_ancestor, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_uid_map_distinguishes_init_nobody_from_unmapped_userns_overflow() {
-    assert_eq!(
-        JobDir::uid_is_mapped_in_uid_map(65534, "         0          0 4294967295\n"),
-        Some(true)
-    );
-    assert_eq!(
-        JobDir::uid_is_mapped_in_uid_map(65534, "      1000      30001          1\n"),
-        Some(false)
-    );
-    assert_eq!(
-        JobDir::uid_is_mapped_in_uid_map(1000, "      1000      30001          1\n"),
-        Some(true)
-    );
-    assert_eq!(JobDir::uid_is_mapped_in_uid_map(65534, ""), None);
-    assert_eq!(
-        JobDir::uid_is_mapped_in_uid_map(65534, "not a valid map\n"),
-        None
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn job_dir_falls_back_to_xdg_runtime_when_home_cache_is_read_only() {
@@ -1014,12 +992,8 @@ mod subprocess {
         }
 
         fn stub(&self, script: &str) -> RerunExecConfig {
-            let python3 = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|entry| entry.join("python3"))
-                .find(|path| path.is_file())
-                .expect("python3 on PATH for test");
             let path = self.dir.path().join("mock interpreter");
-            fs::write(&path, format!("#!{}\n{script}", python3.display())).unwrap();
+            fs::write(&path, format!("#!/usr/bin/env python3\n{script}")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             RerunExecConfig {
                 timeout_secs: 5,

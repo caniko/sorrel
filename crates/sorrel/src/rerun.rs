@@ -329,60 +329,6 @@ impl JobDir {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn uid_is_mapped_in_uid_map(uid: u32, uid_map: &str) -> Option<bool> {
-        let mut saw_entry = false;
-        for line in uid_map.lines() {
-            let mut fields = line.split_whitespace();
-            let inside: u64 = fields.next()?.parse().ok()?;
-            let _outside: u64 = fields.next()?.parse().ok()?;
-            let count: u64 = fields.next()?.parse().ok()?;
-            if fields.next().is_some() {
-                return None;
-            }
-            saw_entry = true;
-            let end = inside.checked_add(count)?;
-            if (inside..end).contains(&u64::from(uid)) {
-                return Some(true);
-            }
-        }
-        saw_entry.then_some(false)
-    }
-
-    /// Inside a Linux unprivileged user namespace (such as Nix sandboxes or
-    /// rootless containers), host-root ancestors like `/` project to
-    /// `overflowuid` (typically `65534`), which is unmapped in `/proc/self/uid_map`
-    /// and cannot be assumed by any process inside the namespace.
-    #[cfg(target_os = "linux")]
-    fn is_unmapped_userns_overflow_uid(uid: u32) -> bool {
-        let overflow_uid = fs::read_to_string("/proc/sys/kernel/overflowuid")
-            .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
-            .unwrap_or(65534);
-        if uid != overflow_uid {
-            return false;
-        }
-        let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
-            return false;
-        };
-        matches!(Self::uid_is_mapped_in_uid_map(uid, &uid_map), Some(false))
-    }
-
-    #[cfg(unix)]
-    fn is_trusted_ancestor_owner(uid: u32, euid: u32) -> bool {
-        if uid == 0 || uid == euid {
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self::is_unmapped_userns_overflow_uid(uid)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
-
     #[cfg(unix)]
     fn verify_trusted_canonical(
         canonical: &Path,
@@ -391,6 +337,7 @@ impl JobDir {
     ) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
+        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
         for ancestor in canonical.ancestors() {
             let meta = fs::symlink_metadata(ancestor)?;
             if require_private_leaf && ancestor == canonical {
@@ -399,7 +346,7 @@ impl JobDir {
             }
             if meta.file_type().is_symlink()
                 || !meta.file_type().is_dir()
-                || !Self::is_trusted_ancestor_owner(meta.uid(), euid)
+                || !trusted_owner(meta.uid())
                 || meta.mode() & 0o022 != 0
             {
                 return Err(io::Error::new(
@@ -434,6 +381,7 @@ impl JobDir {
         use std::path::Component;
 
         let root = std::path::absolute(root)?;
+        let trusted_owner = |uid: u32| uid == 0 || uid == euid;
         let components: Vec<Component<'_>> = root.components().collect();
         let mut resolved = PathBuf::new();
         let mut missing_from = None;
@@ -459,7 +407,7 @@ impl JobDir {
                 }
                 Err(err) => return Err(err),
             };
-            if !Self::is_trusted_ancestor_owner(meta.uid(), euid) {
+            if !trusted_owner(meta.uid()) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("untrusted owner on rerun job path {}", candidate.display()),

@@ -635,9 +635,10 @@ pub(super) enum BareExePin {
     Pin(PathBuf),
 }
 
-/// Resolve a relative Windows `PATH` entry while preserving terminal spaces or
-/// dots on directory names (matching Rust's `dir.push(exe)` + `GetFullPathNameW`
-/// order, where the directory component is not terminal during normalization).
+/// Resolve a relative Windows `PATH` entry with the same normalization as
+/// Rust's `dir.push(exe)` + `GetFullPathNameW` (preserving terminal spaces on
+/// the directory component rather than stripping them as bare `absolute(dir)`
+/// would).
 pub(super) fn resolve_relative_path_entry(dir: &Path) -> io::Result<PathBuf> {
     const SENTINEL: &str = "sorrel_path_probe";
     let with_sentinel = std::path::absolute(dir.join(SENTINEL))?;
