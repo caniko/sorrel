@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 mod dev;
 #[cfg(feature = "hdf5")]
 mod export_nwb;
+mod rehome;
+mod rerun;
 mod rescue;
 #[cfg(feature = "web-review")]
 mod review;
@@ -148,6 +150,25 @@ enum Cmd {
         /// Emit JSON (`{"merges": [...], "splits": [...]}`) instead of a table
         #[arg(long)]
         json: bool,
+    },
+    /// Headless: find a destination for a donor cluster's spikes (dry run unless --apply)
+    Rehome {
+        #[command(flatten)]
+        open: OpenArgs,
+        #[command(flatten)]
+        args: rehome::RehomeArgs,
+    },
+    /// Headless: run a bounded local sorter and compare its core detections to curation
+    #[command(
+        mut_arg("root", |a| a.required(false).required_unless_present_any(["list_sorters", "probe_only"])),
+        mut_arg("n_channels", |a| a.long("raw-channels")),
+        mut_arg("sorter", |a| a.long("source-sorter"))
+    )]
+    Rerun {
+        #[command(flatten)]
+        open: OpenArgs,
+        #[command(flatten)]
+        args: rerun::RerunArgs,
     },
     /// Headless: label clusters from QC-metric threshold rules (journaled, undoable)
     Apply {
@@ -858,7 +879,7 @@ fn with_session_refractory<V: SessionVisitor>(
     let read_only = v.read_only();
     anyhow::ensure!(
         !read_only || !open.discard_journal,
-        "review does not support --discard-journal"
+        "--discard-journal is not supported in read-only mode"
     );
     let refractory = open.refractory.resolve(base)?;
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
@@ -1629,10 +1650,136 @@ fn tag_split_candidates<P: DataProvider>(
 /// The SpikeInterface pipeline, embedded so an installed binary carries it.
 const AUTO_SCRIPT: &str = include_str!("sorrel_auto.py");
 
-/// Whether `uv` (`uv.exe` on Windows) is in a directory of the PATH value.
-fn uv_on_path(path: &std::ffi::OsStr) -> bool {
-    let uv = format!("uv{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(path).any(|d| d.join(&uv).is_file())
+/// Find the exact executable in absolute PATH directories, without a second
+/// OS-dependent lookup. Empty and relative PATH entries are skipped so
+/// automatic discovery never executes tools from the dataset working directory.
+fn path_executable(path: &std::ffi::OsStr, name: impl AsRef<Path>) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    let name = name.as_ref();
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find_map(|file| {
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+                let c_path = CString::new(file.as_os_str().as_bytes()).ok()?;
+                // SAFETY: `c_path` is a valid NUL-terminated path for this call.
+                if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+                    return None;
+                }
+            }
+            std::path::absolute(file).ok()
+        })
+}
+
+fn filter_path_entries(command: &mut std::process::Command, allow_relative: bool) {
+    let Some(search) = std::env::var_os("PATH") else {
+        return;
+    };
+    let mut changed = search.is_empty();
+    let mut clean = Vec::new();
+    for dir in std::env::split_paths(&search) {
+        if dir.as_os_str().is_empty() || (!allow_relative && !dir.is_absolute()) {
+            changed = true;
+        } else {
+            clean.push(dir);
+        }
+    }
+    if !changed {
+        return;
+    }
+    if clean.is_empty() {
+        // glibc's execvpe searches CWD when PATH is empty; clearing it
+        // restricts fallback lookup to _CS_PATH.
+        command.env_remove("PATH");
+    } else if let Ok(joined) = std::env::join_paths(clean) {
+        command.env("PATH", joined);
+    }
+}
+
+fn command_for_executable(path: &Path) -> std::process::Command {
+    if path.is_relative() {
+        if path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+        {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            return std::process::Command::new(absolute);
+        }
+        // Leave bare names to native OS lookup (preserving glibc execvpe ENOENT
+        // fallback across broken shebangs and Windows native search order), while
+        // stripping empty Unix PATH entries so glibc never searches CWD.
+        #[cfg(unix)]
+        {
+            let mut command = std::process::Command::new(path);
+            filter_path_entries(&mut command, true);
+            return command;
+        }
+        #[cfg(not(unix))]
+        return std::process::Command::new(path);
+    }
+    std::process::Command::new(path)
+}
+
+/// Prefer an explicit interpreter, then uv's script environment, then Python on PATH.
+fn python_sidecar_command(
+    override_path: Option<&Path>,
+    uv_args: &[&str],
+) -> std::io::Result<std::process::Command> {
+    use std::process::Command;
+
+    if let Some(path) = override_path {
+        return Ok(command_for_executable(path));
+    }
+    if let Some(python) = std::env::var_os("SORREL_PYTHON") {
+        return Ok(command_for_executable(Path::new(&python)));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
+    if let Some(uv) = path_executable(&path, uv_name) {
+        let mut command = Command::new(uv);
+        command.args(["run", "--script"]).args(uv_args);
+        filter_path_entries(&mut command, false);
+        return Ok(command);
+    }
+    if cfg!(windows) {
+        if let Some(launcher) = path_executable(&path, "py.exe") {
+            let mut command = Command::new(launcher);
+            command.arg("-3");
+            filter_path_entries(&mut command, false);
+            return Ok(command);
+        }
+        // On Windows, bare `python.exe` lets Rust fall back to the parent PATH
+        // (including relative entries). Resolve strictly from absolute PATH
+        // entries or fail with NotFound without spawning.
+        let Some(program) = path_executable(&path, "python.exe") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no uv.exe, py.exe, or python.exe found in absolute PATH directories (install uv or set SORREL_PYTHON)",
+            ));
+        };
+        let mut command = Command::new(program);
+        filter_path_entries(&mut command, false);
+        Ok(command)
+    } else {
+        // Automatic discovery searches only absolute PATH entries (or _CS_PATH
+        // when none exist) and preserves native execvpe continuation on ENOENT.
+        let mut command = Command::new("python3");
+        filter_path_entries(&mut command, false);
+        Ok(command)
+    }
 }
 
 /// `--discard-journal` would set the journal aside again on every `sorrel call`
@@ -1644,10 +1791,9 @@ fn auto_llm_journal_ok(llm: bool, discard_journal: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run the embedded `sorrel_auto.py` into `out`: with `uv run --script` when uv is
-/// on PATH (its PEP 723 header pins the dependencies), else with
-/// `$SORREL_PYTHON` / `python` (Windows) or `python3`, which must already have
-/// them installed.
+/// Run the embedded `sorrel_auto.py` into `out` using the shared Python launcher.
+/// `uv run --script` reads the sidecar's PEP 723 dependencies; an explicit or
+/// platform interpreter must already have them installed.
 fn run_auto_sidecar(open: &OpenArgs, out: &Path, flags: &[String]) -> Result<()> {
     if !matches!(open.backend, None | Some(Backend::Kilosort)) || !open.root().is_dir() {
         bail!("sorrel auto supports Kilosort/phy directories");
@@ -1694,17 +1840,8 @@ fn run_auto_sidecar(open: &OpenArgs, out: &Path, flags: &[String]) -> Result<()>
 
     // One prompt source with the MCP `review` prompt; a path override is resolved to text.
     let (rubric, _) = serve::effective_prompts()?;
-    let uv = std::env::var_os("PATH").is_some_and(|path| uv_on_path(&path));
-    let mut cmd = if uv && std::env::var_os("SORREL_PYTHON").is_none() {
-        let mut c = std::process::Command::new("uv");
-        c.args(["run", "--script"]);
-        c
-    } else {
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        std::process::Command::new(
-            std::env::var_os("SORREL_PYTHON").unwrap_or_else(|| python.into()),
-        )
-    };
+    let mut cmd = python_sidecar_command(None, &[])
+        .context("locate the sorrel_auto.py sidecar (install uv, or set SORREL_PYTHON)")?;
     log::info!("running the SpikeInterface pipeline (first run computes the analyzer; slow)");
     let status = cmd
         .args(&args)
@@ -2417,7 +2554,13 @@ where
     P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
 {
     // Seeding and replay run on a worker behind the loading screen.
-    let mut app = SorrelApp::with_loader(session, phy_label_str, seed);
+    let mut app = SorrelApp::with_loader(session, phy_label_str, seed)
+        .with_rerun_executor(std::sync::Arc::new(|plan, cancel| {
+            rerun::execute_bounded_rerun(plan, &rerun::RerunExecConfig::default(), cancel)
+        }))
+        .with_sorter_probe_executor(std::sync::Arc::new(|cancel| {
+            rerun::probe_all_sorters(&rerun::RerunExecConfig::default(), cancel)
+        }));
     if let Some(key) = session_key {
         app.set_session_key(key);
     }
@@ -3209,6 +3352,8 @@ fn main() -> Result<()> {
         Some(Cmd::InstallShortcut { remove }) => install_shortcut(remove),
         Some(Cmd::Qc { open, out }) => with_session(&open, Qc(out)),
         Some(Cmd::Suggest { open, json }) => with_session(&open, Suggest { json }),
+        Some(Cmd::Rehome { open, args }) => with_session(&open, args),
+        Some(Cmd::Rerun { open, args }) => args.dispatch(&open),
         Some(Cmd::Apply {
             open,
             rules,
@@ -3524,14 +3669,19 @@ mod tests {
     #[test]
     fn uv_is_found_by_its_platform_file_name() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path()
-                .join(format!("uv{}", std::env::consts::EXE_SUFFIX)),
-            b"",
-        )
-        .unwrap();
-        assert!(uv_on_path(dir.path().as_os_str()));
-        assert!(!uv_on_path(std::ffi::OsStr::new("")));
+        let name = format!("uv{}", std::env::consts::EXE_SUFFIX);
+        let executable = dir.path().join(&name);
+        std::fs::write(&executable, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            path_executable(dir.path().as_os_str(), &name),
+            Some(executable)
+        );
+        assert_eq!(path_executable(dir.path().as_os_str(), "missing"), None);
     }
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {

@@ -14,9 +14,9 @@
 //!   them); `sorrel mcp <dir>` bridges stdio to it ([`attach`]).
 //!
 //! Edit tools apply as `Actor::Agent` (tagged `src:agent`, journaled and
-//! undoable) under [`AgentPolicy::Direct`], and only queue a proposal under
-//! [`AgentPolicy::ProposeOnly`]. `propose` always queues. `select` and
-//! `selection` need a GUI ([`Ui`]). Every host event caused by someone else
+//! undoable) under [`AgentPolicy::Direct`]. Under [`AgentPolicy::ProposeOnly`],
+//! supported edits queue proposals and the others are refused. `propose`
+//! always queues. `select` and `selection` need a GUI ([`Ui`]).
 //! reaches the client as a `notifications/message` after its next reply.
 //!
 //! Plots come back as SVG resources (see `report`); PNG needs a GPU
@@ -27,6 +27,9 @@ use crate::command::{Actor, CurationCommand, Method};
 use crate::host::{AgentPolicy, HostEvent, SessionHost};
 use crate::proposals::{self, Action, Proposal, Source};
 use crate::qc_export::{collect_qc_rows_with, QcRow};
+use crate::rehome::{
+    analyze_rehome, apply_rehome_with_event, capture_with_labels, RehomeCommitPlan, RehomeConfig,
+};
 use crate::rules::{apply_rules, eval_report, op_name, RuleSet};
 use crate::save::save_session;
 use crate::session::{ApplyPhyLabel, Session};
@@ -272,6 +275,8 @@ fn read_tools() -> Vec<Value> {
          "inputSchema": cluster}),
         json!({"name": "merge_candidates", "description": "Merge candidates involving a cluster with their evidence (CCG dip, amplitude KS); brief level 3 shows all of them as components (m<k>)",
          "inputSchema": cluster}),
+        json!({"name": "rehome_candidates", "description": "Analyze which current unit, if any, fits a donor's live spikes. Read-only; returns a checked basis and global rows only for a supported whole or partial move",
+         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"donor": {"type": "integer", "minimum": 0}, "config": {"type": "object"}}, "required": ["donor"]}}),
         json!({"name": "probe", "description": "Closed-grammar computations for hypotheses the brief did not anticipate, one compact answer per query. q = one string or a list. acg C [win=50] [bin=1] (refractory estimate, contamination, burst, SAX of log lags, first bin rates); ccg A B [win=50] [bin=1] (dip_z, sync_z, +/- lag asymmetry, SAX); compare A B (template cosine on shared channels, peak-channel distance um, trough-to-peak/half-width deltas, amplitude ratio); waveform C (up to 128 current-membership raw snippets on up to 8 channels, SNR, early/late waveform cosine and landmarks; unlike template metrics it changes after splits; DC subtraction only, so do not apply filtered-template shape cutoffs to hp_input=false/unknown raw); window C T0 T1 (seconds: n, rate, rpc, amplitude, presence of the slice vs the whole unit); epochs C (one line per fitted epoch: start/end seconds, spike count, rate in Hz, mean stored amplitude, fit=rate|rate+amp; boundaries are change points of a piecewise-constant fit, so a ramp or slow modulation gives a staircase whose edges are not transition times, and epoch ratios compare segment means; fit=rate+amp units need a larger rate change to split than fit=rate units; a rate-only change is not evidence of dropout by itself; use a boundary in split C by=time at=T to propose a split); split C by=amp|time|pc|kmeans|core|robust|axis [at=X] (core = small clean refractory core of a contaminated unit, minor part, or cleanup = the contaminated minority whose removal leaves a clean majority, minor part; robust = covariance-aware majority cleanup whose refractory checks only veto the offer; axis lists up to 30 alternative PC/amplitude mixture handles, no at=; the handle line says which part is the minor one; creates a NEW split handle s<C>.<k> with its counterfactual line: minor part = spikes above/at or after X, default the GMM boundary / the biggest amplitude jump / PC1 sign; act on it with split {candidate}, decide or eval); eval merge A B .. | eval s12.1 | eval m3. Read-only except that split registers a handle",
          "inputSchema": {"type": "object", "properties": {"q": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}, "required": ["q"]}}),
         json!({"name": "eval", "description": "Counterfactual of a merge or split without applying it: per-part and merged contamination, presence and cutoff, plus per-pair CCG dip/synchrony z and amplitude KS. {merge:[ids]} tests any merge; {candidate:\"s12.1\"|\"m3\"} a handle from brief level 3 or suggest",
@@ -291,6 +296,8 @@ pub fn tool_list() -> Value {
          "inputSchema": {"type": "object", "properties": {"candidate": {"type": "string"}, "cluster": {"type": "integer"}, "spike_idx": {"type": "array", "items": {"type": "integer"}}}}}),
         json!({"name": "remove_duplicates", "description": "Split duplicate spikes into a noise cluster tagged duplicate in one undoable edit. Unavailable in propose-only mode",
          "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "tol_ms": {"type": "number", "minimum": 0, "default": 0.2}}, "required": ["cluster"]}}),
+        json!({"name": "apply_rehome", "description": "Apply the basis and selected_global_rows returned by rehome_candidates as one checked, undoable edit. Refuses stale data and propose-only mode",
+         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"basis": {"type": "object"}, "selected_global_rows": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}}, "required": ["basis", "selected_global_rows"]}}),
         json!({"name": "tag", "description": "Replace a cluster's tag set (provenance/review markers, e.g. drop review:* once decided); journaled and undoable",
          "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["cluster", "tags"]}}),
         json!({"name": "rules_apply", "description": "Apply a rule set (TOML, as in rules_eval; default: the last evaluated or <save_dir>/.sorrel/review_rules.toml) as relabels in ONE undoable edit, and remember it in <save_dir>/.sorrel/review_rules.toml. Evaluate with rules_eval first. Queued as one proposal per relabel (reason rule:<name>) instead when the human chose propose-only",
@@ -549,6 +556,11 @@ where
                 let p = parse_proposal(&host.read(), &args)?;
                 return queue(host, env, p);
             }
+            "apply_rehome" => {
+                return fail(
+                    "the human set agents to propose-only: re-home requires a direct or human edit",
+                )
+            }
             "remove_duplicates" | "tag" | "undo" | "save" | "export_phy" => {
                 return fail("the human set agents to propose-only: use propose")
             }
@@ -641,6 +653,71 @@ where
             let ev = env.mine(apply_split(host, agent, cluster, spike_idx, &basis)?);
             let new_cluster = ev.clusters.last().map(|c| c.0);
             text(json!({"ok": true, "new_cluster": new_cluster, "version": ev.version}))
+        }
+        "rehome_candidates" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                donor: ClusterId,
+                #[serde(default)]
+                config: RehomeConfig,
+            }
+            let Args { donor, config } = serde_json::from_value(args.clone())
+                .map_err(|e| ToolError::Failed(format!("invalid re-home arguments: {e}")))?;
+            let snapshot = {
+                let session = host.read();
+                capture_with_labels(&session, donor, &config, |label| {
+                    (env.label_str)(label) == "noise"
+                })
+                .map_err(ToolError::Failed)?
+            };
+            let report = analyze_rehome(&snapshot);
+            if let Some(basis) = &report.basis {
+                host.record_issued_rehome(basis.clone(), report.selected_global_rows.clone());
+            }
+            text(json!({
+                "donor": report.donor,
+                "donor_spikes": report.donor_spikes,
+                "provenance": report.provenance,
+                "shortlist": report.shortlist,
+                "waveform_status": report.waveform_status,
+                "available_waveforms": report.available_waveforms,
+                "comparison_raw_channels": report.comparison_raw_channels,
+                "reference_raw_channels": report.reference_raw_channels,
+                "verdict": report.verdict,
+                "best": report.best,
+                "runner_up": report.runner_up,
+                "candidates": report.candidates,
+                "warnings": report.warnings,
+                "basis": report.basis,
+                "selected_global_rows": report.selected_global_rows,
+            }))
+        }
+        "apply_rehome" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                basis: crate::rehome::RehomeBasis,
+                selected_global_rows: Vec<u32>,
+            }
+            let Args {
+                basis,
+                selected_global_rows,
+            } = serde_json::from_value(args.clone())
+                .map_err(|e| ToolError::Failed(format!("invalid re-home plan: {e}")))?;
+            if !host.is_issued_rehome(&basis, &selected_global_rows) {
+                return fail(
+                    "re-home plan does not match a recommendation issued by rehome_candidates for this session",
+                );
+            }
+            let plan = RehomeCommitPlan {
+                basis,
+                selected_global_rows,
+                method: Method::Algo("rehome".into()),
+            };
+            let (outcome, event) = apply_rehome_with_event(host, agent, &plan)
+                .map_err(|e| ToolError::Failed(e.to_string()))?;
+            text(json!({"ok": true, "version": env.mine(event).version, "outcome": outcome}))
         }
         "remove_duplicates" => {
             let c = arg_u32(args, "cluster")?;
@@ -2407,10 +2484,14 @@ mod tests {
             .collect();
         assert_eq!(replies.len(), 10, "notification gets no reply");
         assert_eq!(replies[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(
-            replies[1]["result"]["tools"].as_array().unwrap().len(),
-            24 + usize::from(cfg!(feature = "phy-export"))
-        );
+        let tools = replies[1]["result"]["tools"].as_array().unwrap();
+        for (name, required) in [
+            ("rehome_candidates", json!(["donor"])),
+            ("apply_rehome", json!(["basis", "selected_global_rows"])),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["required"], required);
+        }
         let refractory = replies[1]["result"]["tools"]
             .as_array()
             .unwrap()
@@ -2552,6 +2633,155 @@ mod tests {
 
     fn payload(reply: &Value) -> Value {
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn rehome_rpc_reports_evidence_and_applies_only_in_direct_mode() {
+        use crate::rehome::tests::{mixed_fixture, sparse_fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let donor = ClusterId(0);
+        let destination = ClusterId(1);
+        for (whole, session) in [
+            (true, Session::in_memory(sparse_fixture())),
+            (false, mixed_fixture()),
+        ] {
+            let rows = session.cluster_index().global_indices(donor);
+            let all_rows = rows.to_vec();
+            let expected_rows: Vec<_> = rows
+                .iter()
+                .copied()
+                .zip(session.spike_times(donor))
+                .filter_map(|(row, t)| (whole || (t.0 - 1031).is_multiple_of(150)).then_some(row))
+                .collect();
+            let remainder = rows.len() - expected_rows.len();
+            let child = session.n_clusters();
+            let before = session.spike_clusters_global().to_vec();
+            let version = session.version();
+            let host = SessionHost::new(session);
+            let mut env = Env::new(dir.path(), false, label);
+            host.set_policy(AgentPolicy::ProposeOnly);
+            let reply = handle_line(
+                &host,
+                &mut env,
+                &call(
+                    1,
+                    "rehome_candidates",
+                    json!({
+                        "donor": donor,
+                        "config": {"temporal": {"min_expected_coincidences": 2.0}},
+                    }),
+                ),
+            )
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let report = payload(&reply);
+            assert_eq!(
+                report["verdict"],
+                if whole {
+                    "whole_match"
+                } else {
+                    "partial_match"
+                }
+            );
+            assert_eq!(report["provenance"]["reference"], "shank_median");
+            assert_eq!(report["provenance"]["sample_rate_hz"], 10_000.0);
+            assert_eq!(report["provenance"]["input_highpassed"], true);
+            assert_eq!(report["shortlist"][0]["cluster"], destination.0);
+            assert_eq!(report["shortlist"][0]["comparable_shank"], true);
+            assert_eq!(
+                report["candidates"][0]["temporal"]["status"],
+                "uninformative"
+            );
+            assert_eq!(
+                report["candidates"][0]["temporal"]["new_cross_refractory_pairs"],
+                0
+            );
+            assert_eq!(
+                report["candidates"][0]["temporal"]["donor_spikes_in_exposure"],
+                12
+            );
+            assert_eq!(
+                report["warnings"],
+                json!(["uninformative_temporal_overlap"])
+            );
+            assert_eq!(report["basis"]["donor"], donor.0);
+            assert_eq!(report["basis"]["destination"], destination.0);
+            assert_eq!(report["selected_global_rows"], json!(expected_rows));
+            assert_eq!(
+                report["basis"]["selection_basis"],
+                proposals::basis_of(&expected_rows)
+            );
+
+            let args = json!({
+                "basis": report["basis"], "selected_global_rows": report["selected_global_rows"],
+            });
+            let reply =
+                handle_line(&host, &mut env, &call(2, "apply_rehome", args.clone())).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert!(texts(&reply).contains("propose-only"), "{reply}");
+            {
+                let session = host.read();
+                assert_eq!(session.version(), version);
+                assert_eq!(session.spike_clusters_global(), before);
+                assert_eq!(session.n_clusters(), child);
+                assert_eq!(session.history_commands().count(), 0);
+            }
+            assert!(host.proposals().is_empty());
+
+            host.set_policy(AgentPolicy::Direct);
+            if !whole {
+                assert_eq!((expected_rows.len(), all_rows.len()), (12, 24));
+                let mut forged = report["basis"].clone();
+                forged["selection_basis"] = json!(proposals::basis_of(&all_rows));
+                for basis in [report["basis"].clone(), forged] {
+                    let reply = handle_line(
+                        &host,
+                        &mut env,
+                        &call(
+                            3,
+                            "apply_rehome",
+                            json!({"basis": basis, "selected_global_rows": all_rows}),
+                        ),
+                    )
+                    .unwrap();
+                    assert_eq!(reply["result"]["isError"], true, "{reply}");
+                    assert!(
+                        texts(&reply).contains("does not match a recommendation"),
+                        "{reply}"
+                    );
+                    let session = host.read();
+                    assert_eq!(session.version(), version);
+                    assert_eq!(session.spike_clusters_global(), before);
+                    assert_eq!(session.history_commands().count(), 0);
+                }
+            }
+            let reply = handle_line(&host, &mut env, &call(3, "apply_rehome", args)).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let applied = payload(&reply);
+            let kind = if whole {
+                json!("whole_merge")
+            } else {
+                json!({"partial_split_merge": {"temp_child": child}})
+            };
+            assert_eq!(
+                applied["outcome"],
+                json!({
+                    "kind": kind, "moved_count": expected_rows.len(), "remainder_count": remainder,
+                    "destination": destination,
+                })
+            );
+            let mut expected = before.clone();
+            for row in expected_rows {
+                expected[row as usize] = destination;
+            }
+            assert_eq!(host.read().spike_clusters_global(), expected);
+            assert_eq!(host.read().history_commands().count(), 1);
+            let reply = handle_line(&host, &mut env, &call(4, "undo", json!({}))).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(host.read().spike_clusters_global(), before);
+            assert_eq!(host.read().n_clusters(), child);
+        }
     }
 
     #[test]

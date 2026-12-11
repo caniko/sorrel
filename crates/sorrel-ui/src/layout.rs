@@ -7,6 +7,7 @@ use crate::amplitude_view::{amplitude_view, AmpAction, AmplitudeViewState};
 use crate::cluster_scatter::{cluster_scatter_view, ClusterScatterState};
 use crate::feature_view::{feature_view, FeatureViewState};
 use crate::jobs::JobCtx;
+use crate::rehome_view::{rehome_view, RehomeAction, RehomeState};
 use crate::similarity_view::{similarity_view, SimilarityPane};
 use crate::spike_attr_view::{spike_attr_view, SpikeAttrState};
 use crate::template_feature_view::{template_feature_view, TemplateFeatureState};
@@ -27,8 +28,9 @@ use egui_tiles::{
 };
 use serde::{Deserialize, Serialize};
 use sorrel_data::proposals::Proposal;
+use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{Session, SpikeDepths};
-use sorrel_io::{ClusterId, DataProvider, Events};
+use sorrel_io::{ClusterId, DataProvider, Events, HasGeometry};
 use sorrel_render::{GpuTracePreproc, TracePreproc};
 
 /// One dockable view.
@@ -58,6 +60,7 @@ pub enum Pane {
     SpikeData,
     Proposals,
     History,
+    Rehome,
 }
 
 pub(crate) fn pane_selection<'a>(
@@ -69,7 +72,7 @@ pub(crate) fn pane_selection<'a>(
 }
 
 impl Pane {
-    pub const ALL: [Pane; 24] = [
+    pub const ALL: [Pane; 25] = [
         Pane::Trace,
         Pane::Summary,
         Pane::Waveforms,
@@ -85,6 +88,7 @@ impl Pane {
         Pane::Stats,
         Pane::Quality,
         Pane::Suggest,
+        Pane::Rehome,
         Pane::DriftMap,
         Pane::ContamTime,
         Pane::Psth,
@@ -113,6 +117,7 @@ impl Pane {
             Pane::Stats => "Stats",
             Pane::Quality => "Quality",
             Pane::Suggest => "Suggest",
+            Pane::Rehome => "Re-home",
             Pane::DriftMap => "Drift",
             Pane::ContamTime => "Contam·time",
             Pane::Psth => "PSTH",
@@ -168,6 +173,7 @@ pub fn default_tree() -> Tree<Pane> {
             Pane::SpikeData,
             Pane::Proposals,
             Pane::History,
+            Pane::Rehome,
         ],
     );
     let top = tiles.insert_horizontal_tile(vec![shape, compare, assess]);
@@ -380,11 +386,11 @@ fn icon_button(ui: &mut Ui, name: &str, popout: bool) -> egui::Response {
 /// Draw the tile tree, or only the maximized pane under a slim header
 /// ("<Pane> · maximized", Restore, pop out). A maximized tile that vanished
 /// is cleared and the tree draws as usual.
-pub fn show_tiles<P: DataProvider>(
-    tree: &mut Tree<Pane>,
-    b: &mut ViewBehavior<'_, P>,
-    ui: &mut Ui,
-) {
+pub fn show_tiles<P>(tree: &mut Tree<Pane>, b: &mut ViewBehavior<'_, P>, ui: &mut Ui)
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
     let max = b
         .detached
         .maximized
@@ -421,12 +427,15 @@ pub fn show_tiles<P: DataProvider>(
 /// the same borrows of app state) as the tree. Closing the OS window brings
 /// the pane back; the close request belongs to that viewport, so the shell's
 /// quit handling on the root viewport never sees it.
-pub fn show_popouts<P: DataProvider>(
+pub fn show_popouts<P>(
     ctx: &egui::Context,
     tree: &Tree<Pane>,
     dataset: &str,
     b: &mut ViewBehavior<'_, P>,
-) {
+) where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
     for mut pane in b.detached.popped.clone() {
         let Some(tile) = tree.tiles.find_pane(&pane) else {
             continue;
@@ -579,6 +588,7 @@ pub enum ViewAction {
     },
     CutCcgBin(crate::brush::SpikeBrushKey),
     Suggest(SuggestAction),
+    Rehome(RehomeAction),
     /// Similar-pane row click: make `cluster` the similar selection
     /// (`add == false`) or toggle it in the similar part (`add == true`).
     /// The best clusters are kept either way (phy `_similar_selected`).
@@ -699,6 +709,9 @@ pub struct ViewBehavior<'a, P: DataProvider> {
     pub amplitude_state: &'a mut AmplitudeViewState,
     pub raster_cache: &'a mut RasterCache,
     pub suggest_cache: &'a mut SuggestCache,
+    pub rehome: &'a mut RehomeState,
+    pub host: &'a std::sync::Arc<sorrel_data::SessionHost<P>>,
+    pub focused_cluster: Option<ClusterId>,
     pub ccg_cache: &'a mut CcgCache,
     /// Persisted per-view parameters (`UiPrefs.views`).
     pub view_params: &'a mut crate::prefs::ViewParams,
@@ -938,7 +951,11 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
     }
 }
 
-impl<P: DataProvider> Behavior<Pane> for ViewBehavior<'_, P> {
+impl<P> Behavior<Pane> for ViewBehavior<'_, P>
+where
+    P: DataProvider + HasGeometry + ApplyPhyLabel,
+    P::Label: PartialEq,
+{
     fn pane_ui(&mut self, ui: &mut Ui, tile_id: TileId, pane: &mut Pane) -> UiResponse {
         if !self.in_popout {
             if self.detached.popped.contains(pane) {
@@ -1224,6 +1241,21 @@ impl<P: DataProvider> Behavior<Pane> for ViewBehavior<'_, P> {
                     .inner;
                 if let Some(act) = action {
                     self.actions.push(ViewAction::Suggest(act));
+                }
+            }
+            Pane::Rehome => {
+                let donor = frozen.as_ref().map_or_else(
+                    || self.focused_cluster.or_else(|| selected.first().copied()),
+                    |ids| ids.first().copied(),
+                );
+                let action = egui::ScrollArea::vertical()
+                    .id_salt(pane.title())
+                    .show(ui, |ui| {
+                        rehome_view(ui, session, donor, self.rehome, self.host, self.brushes)
+                    })
+                    .inner;
+                if let Some(action) = action {
+                    self.actions.push(ViewAction::Rehome(action));
                 }
             }
             Pane::Proposals => {

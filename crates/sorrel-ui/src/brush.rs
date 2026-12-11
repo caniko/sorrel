@@ -34,6 +34,7 @@ pub enum BrushSource {
     IsiViolators,
     Duplicates,
     CcgBin,
+    RehomePreview,
 }
 
 impl BrushSource {
@@ -48,11 +49,15 @@ impl BrushSource {
             Self::IsiViolators => "ISI violators",
             Self::Duplicates => "duplicates",
             Self::CcgBin => "CCG bin",
+            Self::RehomePreview => "proposed re-home",
         }
     }
 
     pub fn is_diagnostic(self) -> bool {
-        matches!(self, Self::IsiViolators | Self::Duplicates | Self::CcgBin)
+        matches!(
+            self,
+            Self::IsiViolators | Self::Duplicates | Self::CcgBin | Self::RehomePreview
+        )
     }
 }
 
@@ -64,6 +69,7 @@ fn diagnostic_brush_sources() {
         BrushSource::CcgBin,
         BrushSource::IsiViolators,
         BrushSource::Duplicates,
+        BrushSource::RehomePreview,
     ] {
         assert!(source.is_diagnostic());
     }

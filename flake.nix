@@ -131,8 +131,8 @@
               };
             }
           ];
-          # sorrel's #[cfg(windows)] paths and the save tests need a real
-          # Windows run; the Nix tests above only cover Linux.
+          # sorrel's #[cfg(windows)] / #[cfg(target_os = "macos")] paths and
+          # the save tests need real OS runs; the Nix tests above only cover Linux.
           native_tests = [
             {
               id = "windows";
@@ -150,6 +150,14 @@
               '';
               env.SORREL_REQUIRE_GPU = "1";
               timeout_minutes = 90;
+            }
+            {
+              id = "macos";
+              runner = "macos-15";
+              # Exercise macOS-only extended ACL checks, XDG fallback, and
+              # POSIX sidecar subprocess handling without needing Nix/SDK closures.
+              args = "-p sorrel --bin sorrel --no-default-features --locked 'rerun::tests::'";
+              timeout_minutes = 30;
             }
           ];
           # Public caches only; the private macOS SDK cache is a release concern.
@@ -333,8 +341,9 @@
         || pkgs.lib.hasInfix "crates/sorrel/assets" path
         # BIP-39 list embedded by sorrel-remote's pairing codes.
         || pkgs.lib.hasSuffix "sorrel-remote/wordlist.txt" path
-        # SpikeInterface sidecar `sorrel auto` embeds with include_str!.
+        # SpikeInterface sidecars embedded with include_str!.
         || pkgs.lib.hasSuffix "crates/sorrel/src/sorrel_auto.py" path
+        || pkgs.lib.hasSuffix "crates/sorrel/src/sorrel_rerun.py" path
         # `sorrel agent-guide`'s primer, also embedded with include_str!.
         || pkgs.lib.hasSuffix "crates/sorrel/src/agent_guide.md" path
         # NWB export's embedded metric definitions and cached schemas.
@@ -536,7 +545,7 @@
         root = ./.;
       };
       inherit (siteOutputs) website docs site;
-      lupin = import ./nix/lupin.nix {inherit pkgs system spikeinterface;};
+      sorters = import ./nix/sorters.nix {inherit pkgs system spikeinterface;};
     in {
       packages =
         {
@@ -549,7 +558,7 @@
         }
         // crossSorrelPackages
         // crossSorrelPyPackages
-        // lupin.packages
+        // sorters.packages
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux portable
         # Compatibility alias for configs that selected the former HDF5 build.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {sorrelHdf5 = sorrel;}
@@ -623,7 +632,7 @@
           preCommitEnabledPackages = pre-commit-check.enabledPackages;
           inherit (pre-commit-check) shellHook;
         })
-        // lupin.devShells;
+        // sorters.devShells;
 
       formatter = treefmtEval.config.build.wrapper;
 

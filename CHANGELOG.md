@@ -9,10 +9,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- **Fragment re-homing (`sorrel rehome`, MCP, and **Re-home** pane).** Score split-out or suspect fragments against nearby units using live shank-referenced waveforms, cross-fitted time-local templates, and donor-specific cross-refractory / observation-opportunity checks. Commits whole moves as `Merge` and coherent subsets as one atomic, undoable `Batch([Split, Merge])` bound to dataset, donor, destination, and shortlist freshness.
+- **Advisory bounded local sorter rerun (`sorrel rerun` and **Second opinion** UI).** Runs modern non-MATLAB SpikeInterface sorters (`lupin`, `kilosort4`, `dartsort`, `vanillasort`, `rtsort`, `spykingcircus2`, `tridesclous2`, `mountainsort5`, `simple`) on a verified padded crop with explicit GPU/CPU/MPS device routing, global one-to-one core correspondence, Unix process-group and Windows Job Object cancellation, and core-only handoff back into `apply_rehome`.
+- **Multi-platform Harbor sorter environments.** `nix/sorters.nix` and `nix/hm-module.nix` expose Linux (`x86_64-linux`) and Apple Silicon (`aarch64-darwin`) sorter packages and dev shells (including `lupin-mps`, `sorters-*`, `kilosort4-*`, `vanillasort-*`, and CPU sorters) and optional Home Manager `programs.sorrel.sorterEnv` wiring.
 - **Neuralynx tetrode cutting.** Open or drop a `.ntt` file to cut units from one `unsorted` pool using stored waveforms and computed PCs. Sorrel calibrates waveforms to µV and keeps per-tetrode journals and artifacts beside the untouched source. There is no continuous trace.
 
 ### Fixed
 
+- **SpikeInterface equal-frame split export guard.** Mark splits that separate equal-timestamp spikes originating from different units as unrepresentable in `curation.json` rather than silently exporting an order-dependent split.
 - Chocolatey packaging uses a Simit revision that understands the release configuration's ARM64 Winget field.
 
 ## [0.5.1] - 2026-11-28

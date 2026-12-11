@@ -7,9 +7,11 @@
 
 use crate::command::{describe_command, Actor, CurationCommand};
 use crate::proposals::{spike_basis, Action, Outcome, Proposal};
+use crate::rehome::RehomeBasis;
 use crate::session::{ApplyPhyLabel, Session};
 use anyhow::Result;
 use sorrel_io::{ClusterId, DataProvider};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -51,6 +53,7 @@ pub struct SessionHost<P: DataProvider> {
     subscribers: Mutex<Vec<(Sender<HostEvent>, Waker)>>,
     policy: Mutex<AgentPolicy>,
     proposals: Mutex<Vec<Proposal>>,
+    issued_rehomes: Mutex<VecDeque<(RehomeBasis, Vec<u32>)>>,
     agents: Arc<Mutex<Vec<(u64, String)>>>,
     seq: AtomicU64,
 }
@@ -74,9 +77,30 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
             subscribers: Mutex::default(),
             policy: Mutex::default(),
             proposals: Mutex::default(),
+            issued_rehomes: Mutex::default(),
             agents: Arc::default(),
             seq: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn record_issued_rehome(&self, basis: RehomeBasis, selected_global_rows: Vec<u32>) {
+        const MAX_ISSUED_REHOMES: usize = 64;
+        let mut issued = lock(&self.issued_rehomes);
+        issued.retain(|(b, rows)| b != &basis || rows != &selected_global_rows);
+        issued.push_back((basis, selected_global_rows));
+        if issued.len() > MAX_ISSUED_REHOMES {
+            issued.pop_front();
+        }
+    }
+
+    pub(crate) fn is_issued_rehome(
+        &self,
+        basis: &RehomeBasis,
+        selected_global_rows: &[u32],
+    ) -> bool {
+        lock(&self.issued_rehomes)
+            .iter()
+            .any(|(b, rows)| b == basis && rows.as_slice() == selected_global_rows)
     }
 
     /// The shared session, for readers (view caches, background jobs) and

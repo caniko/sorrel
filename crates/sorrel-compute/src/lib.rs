@@ -21,6 +21,8 @@ pub mod metrics;
 pub mod metrics_iso;
 pub mod quality;
 pub mod refractory;
+pub mod rehome;
+pub mod rerun;
 pub mod rescue;
 pub mod shape;
 pub mod snippets;

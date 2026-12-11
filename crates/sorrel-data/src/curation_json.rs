@@ -28,8 +28,9 @@
 //! child gets the id sorrel allocated for it (`uid(new_cluster)`) and the
 //! spikes left behind get a fresh id, because SpikeInterface never reuses
 //! a split unit's id (`next_free`, above every id the history allocates).
-//! Sorrel's `Split.spike_idx` indexes the cluster's time-sorted train at
-//! that point, which is exactly the train `mode: "indices"` indexes.
+//! Sorrel's `Split.spike_idx` indexes its time-sorted cluster train. That is
+//! also what `mode: "indices"` indexes, except that SpikeInterface preserves
+//! input row order at equal frames while Sorrel breaks ties by original slot.
 //!
 //! A merge into a target an earlier merge emptied keeps the target's own
 //! original id. With two or more live sources the merge's `new_unit_id` is
@@ -38,10 +39,10 @@
 //! there is nothing to merge and no rename step, so no step is emitted and
 //! the target simply takes over that unit's SpikeInterface id.
 //!
-//! A command with no SpikeInterface slot (a rescue: `AddSpikes`) does not
-//! fail the save; the document names it under `sorrel_unrepresentable`
-//! and `sorrel-py`'s `read_curation` raises. SpikeInterface's pydantic
-//! models ignore unknown fields.
+//! A command the document cannot safely represent (such as `AddSpikes` or a
+//! split that separates equal-frame rows from different original units) does
+//! not fail the save. The document names it under `sorrel_unrepresentable`
+//! and `sorrel.read_curation` raises. SpikeInterface ignores unknown fields.
 
 use crate::command::{describe_command, CurationCommand, Method, UnitOrigin};
 use crate::session::Session;
@@ -51,7 +52,7 @@ use crate::session::{TAG_SPLIT, TAG_TUNED};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sorrel_io::curation_json::{QUALITY_KEY, TAGS_KEY};
-use sorrel_io::{ClusterId, DataProvider};
+use sorrel_io::{ClusterId, DataProvider, SampleIndex};
 use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "native")]
 use std::path::Path;
@@ -176,7 +177,7 @@ where
     let mut next_free = session.n_clusters();
     let mut steps: Vec<Step> = Vec::new();
     let mut cur: Option<Step> = None;
-    let mut bad: Vec<String> = Vec::new();
+    let mut bad: Vec<String> = split_tie_error(session, cmds).into_iter().collect();
 
     for &cmd in cmds {
         let op = match cmd {
@@ -336,6 +337,107 @@ where
     }
     docs.push(last);
     Value::Array(docs)
+}
+
+/// Detect the first split whose membership depends on the input vector's tie
+/// order, which the provider's per-unit trains do not retain. Replay just
+/// the touched trains, keeping each row's original slot as Sorrel's tie key.
+fn split_tie_error<P: DataProvider>(
+    session: &Session<P>,
+    cmds: &[&CurationCommand],
+) -> Option<String> {
+    let last = cmds
+        .iter()
+        .rposition(|cmd| matches!(cmd, CurationCommand::Split { .. }))?;
+    let cmds = &cmds[..=last];
+    if !cmds
+        .iter()
+        .any(|cmd| matches!(cmd, CurationCommand::Merge { .. }))
+        || cmds
+            .iter()
+            .any(|cmd| matches!(cmd, CurationCommand::AddSpikes(_)))
+        || !session
+            .cluster_index()
+            .all_spike_times()
+            .windows(2)
+            .any(|w| w[0] == w[1])
+    {
+        return None;
+    }
+
+    let initial = |c| {
+        session
+            .provider
+            .spike_times(c)
+            .iter()
+            .copied()
+            .map(|t| (t, c))
+            .collect()
+    };
+    let mut trains: HashMap<ClusterId, Vec<(SampleIndex, ClusterId)>> = HashMap::new();
+    for (pos, &cmd) in cmds.iter().enumerate() {
+        match cmd {
+            CurationCommand::Merge { sources, target } => {
+                let mut train = trains.remove(target).unwrap_or_else(|| initial(*target));
+                for &source in sources.iter().filter(|s| *s != target) {
+                    train.extend(
+                        trains
+                            .insert(source, Vec::new())
+                            .unwrap_or_else(|| initial(source)),
+                    );
+                }
+                train.sort_unstable();
+                trains.insert(*target, train);
+            }
+            CurationCommand::Split {
+                cluster,
+                spike_idx,
+                new_cluster,
+                ..
+            } => {
+                let train = trains.entry(*cluster).or_insert_with(|| initial(*cluster));
+                let mut selected = spike_idx.clone();
+                selected.sort_unstable();
+                selected.dedup();
+                let mut offset = 0;
+                let mut pending = selected.as_slice();
+                for block in train.chunk_by(|a, b| a.0 == b.0) {
+                    let end = offset + block.len();
+                    let count = pending.iter().take_while(|&&i| (i as usize) < end).count();
+                    // Same-origin rows retain their relative order in both
+                    // systems; a whole selected block is also independent
+                    // of how the original units were interleaved.
+                    if count > 0 && count < block.len() && block.first() != block.last() {
+                        let (SampleIndex(sample), _) = block[0];
+                        return Some(format!(
+                            "{}: equal-frame spikes from different original units at sample {sample} may have a different row order in SpikeInterface",
+                            describe_command(cmd),
+                        ));
+                    }
+                    offset = end;
+                    pending = &pending[count..];
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+                if pos == last {
+                    break;
+                }
+                let mut i = 0;
+                let mut selected = selected.into_iter().peekable();
+                let child = train
+                    .extract_if(.., |_| {
+                        let moved = selected.next_if_eq(&i).is_some();
+                        i += 1;
+                        moved
+                    })
+                    .collect();
+                trains.insert(*new_cluster, child);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// One packed structural step.
@@ -1060,6 +1162,33 @@ mod tests {
         assert_eq!(steps[1]["splits"][0]["unit_id"], 1);
         assert_eq!(steps[1]["splits"][0]["new_unit_ids"], json!([4, 5]));
         assert_eq!(steps[2]["unit_ids"], json!([2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn split_export_rejects_separating_equal_frame_rows_from_different_units() {
+        let provider = Mock {
+            spikes: vec![
+                vec![SampleIndex(100)],
+                vec![SampleIndex(100), SampleIndex(200), SampleIndex(200)],
+            ],
+        };
+        let mut s = Session::new(provider, Journal::in_memory(0, 2));
+        s.dispatch(merge(&[0], 1)).unwrap();
+        s.dispatch(split(1, 0)).unwrap();
+        let doc = curation_document(&s, label_str);
+        let reason = steps(&doc).last().unwrap()[UNREPRESENTABLE_KEY][0]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("different original units at sample 100"));
+
+        s.dispatch(CurationCommand::Undo).unwrap();
+        s.dispatch(split(1, 2)).unwrap();
+        let doc = curation_document(&s, label_str);
+        assert!(steps(&doc)
+            .last()
+            .unwrap()
+            .get(UNREPRESENTABLE_KEY)
+            .is_none());
     }
 
     #[test]

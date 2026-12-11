@@ -271,7 +271,7 @@ pub fn similarity_view<P: DataProvider>(
         TableAction::Select(RowClick::Toggle(c)) => Some((c, true)),
         // Shift-click has no range meaning here; treat it as a plain pick.
         TableAction::Select(RowClick::Replace(c) | RowClick::Extend(c)) => Some((c, false)),
-        TableAction::Relabel(..) => None,
+        TableAction::Relabel(..) | TableAction::Rehome(_) => None,
     }
 }
 

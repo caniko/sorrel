@@ -832,11 +832,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1795633212,
-        "narHash": "sha256-cva67Q7ekdQ5mFOKYLAQ2uh0C9at1AXZKIvMqiV0doU=",
+        "lastModified": 1796913010,
+        "narHash": "sha256-gkGRU0V1NxmmD3wQ2hc4/2lShsFFUDZhrHkH1TEys48=",
         "owner": "caniko",
         "repo": "spikeinterface",
-        "rev": "46d457ecb59b0ca6aa5342c8a877f3bc4cc05e90",
+        "rev": "de45fd3d74912ecec624cd75a3ac8c220bc996df",
         "type": "github"
       },
       "original": {
