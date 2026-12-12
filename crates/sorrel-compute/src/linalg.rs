@@ -1,4 +1,4 @@
-//! Tiny linear-algebra helpers — only what the isolation metrics need.
+//! Tiny linear-algebra helpers for feature analysis and clustering.
 //!
 //! We deliberately avoid pulling in `nalgebra` or `ndarray` here: the
 //! feature subspaces we operate on are small (typically d=3–6 PCs on the
@@ -129,19 +129,32 @@ pub fn row_mean(data: &[f64], n: usize, d: usize) -> Vec<f64> {
 /// Sample covariance (Bessel-corrected) of `n` rows of length `d`. `data`
 /// is row-major. Returns a symmetric `d × d` matrix.
 pub fn covariance(data: &[f64], n: usize, d: usize) -> Sym {
+    if n < 2 || d == 0 {
+        return Sym::zeros(d);
+    }
+    let mean = row_mean(data, n, d);
+    covariance_with_mean(data, n, &mean)
+}
+
+pub(crate) fn covariance_with_mean(data: &[f64], n: usize, mean: &[f64]) -> Sym {
+    let d = mean.len();
     let mut s = Sym::zeros(d);
     if n < 2 || d == 0 {
         return s;
     }
-    let mean = row_mean(data, n, d);
+    let mut centered = vec![0.0; d];
     let inv = 1.0 / (n - 1) as f64;
-    for i in 0..n {
+    for row in data[..n * d].chunks_exact(d) {
+        for ((delta, x), mu) in centered.iter_mut().zip(row).zip(mean) {
+            *delta = x - mu;
+        }
         for r in 0..d {
-            let dr = data[i * d + r] - mean[r];
-            for c in r..d {
-                let dc = data[i * d + c] - mean[c];
-                let v = s.get(r, c) + dr * dc;
-                s.set(r, c, v);
+            let dr = centered[r];
+            for (sum, &dc) in s.data[r * d + r..(r + 1) * d]
+                .iter_mut()
+                .zip(&centered[r..])
+            {
+                *sum += dr * dc;
             }
         }
     }
@@ -159,32 +172,73 @@ pub fn covariance(data: &[f64], n: usize, d: usize) -> Sym {
 /// Natural log of the determinant from the diagonal of a Cholesky factor.
 /// Returns `None` for non-finite entries or non-positive Cholesky pivots.
 pub fn log_det(m: &Sym) -> Option<f64> {
-    let d = m.d;
-    if d == 0 {
+    if m.d == 0 {
         return Some(0.0);
     }
-    if m.data.len() != d.checked_mul(d)? || m.data.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let mut l = Sym::zeros(d);
-    let mut sum = 0.0;
-    for i in 0..d {
-        for j in 0..=i {
-            let dot = (0..j).map(|k| l.get(i, k) * l.get(j, k)).sum::<f64>();
-            let v = m.get(i, j) - dot;
-            if i == j {
-                if v <= 0.0 || !v.is_finite() {
-                    return None;
+    Cholesky::factor(m).map(|factor| factor.log_det)
+}
+
+pub(crate) struct Cholesky {
+    lower: Sym,
+    pub(crate) log_det: f64,
+}
+
+impl Cholesky {
+    pub(crate) fn factor(m: &Sym) -> Option<Self> {
+        let d = m.d;
+        if m.data.len() != d.checked_mul(d)? || m.data.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut lower = Sym::zeros(d);
+        let mut sum = 0.0;
+        for i in 0..d {
+            for j in 0..=i {
+                let dot = (0..j)
+                    .map(|k| lower.get(i, k) * lower.get(j, k))
+                    .sum::<f64>();
+                let v = m.get(i, j) - dot;
+                if i == j {
+                    if v <= 0.0 || !v.is_finite() {
+                        return None;
+                    }
+                    let diag = v.sqrt();
+                    lower.set(i, i, diag);
+                    sum += diag.ln();
+                } else {
+                    lower.set(i, j, v / lower.get(j, j));
                 }
-                let diag = v.sqrt();
-                l.set(i, i, diag);
-                sum += diag.ln();
-            } else {
-                l.set(i, j, v / l.get(j, j));
+            }
+        }
+        Some(Self {
+            lower,
+            log_det: 2.0 * sum,
+        })
+    }
+
+    /// Solve `L x = b` in place. The squared norm of `x` is `bᵀ Σ⁻¹ b`.
+    pub(crate) fn whiten(&self, b: &mut [f64]) {
+        let d = self.lower.d;
+        for i in 0..d {
+            let correction: f64 = self.lower.data[i * d..i * d + i]
+                .iter()
+                .zip(&b[..i])
+                .map(|(l, x)| l * x)
+                .sum();
+            b[i] = (b[i] - correction) / self.lower.get(i, i);
+        }
+    }
+
+    pub(crate) fn solve(&self, b: &mut [f64]) {
+        self.whiten(b);
+        let d = self.lower.d;
+        for i in (0..d).rev() {
+            let x = b[i] / self.lower.get(i, i);
+            b[i] = x;
+            for (j, value) in b[..i].iter_mut().enumerate() {
+                *value -= self.lower.get(i, j) * x;
             }
         }
     }
-    Some(2.0 * sum)
 }
 
 /// In-place Gauss-Jordan inverse of a symmetric matrix. Returns `None` if

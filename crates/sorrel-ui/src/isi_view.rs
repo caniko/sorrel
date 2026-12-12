@@ -13,7 +13,7 @@ use sorrel_compute::{
 use sorrel_data::{preview_split, Session, SplitPreview};
 use sorrel_io::{ClusterId, DataProvider, SampleIndex};
 
-use crate::brush::{BrushSource, Brushes, SpikeBrush};
+use crate::brush::{BrushSource, Brushes, SpikeBrush, SpikeBrushKey};
 use crate::correlogram_view::{band_fill, wheel_scale};
 use crate::intent::Intent;
 use crate::layout::ViewAction;
@@ -501,6 +501,47 @@ pub fn isi_view<P: DataProvider>(
             refractory_pct(&sp.outside_times, refractory_samples),
         ));
     }
+    let candidate = brushes.spikes.as_ref().and_then(|brush| {
+        if brush.source != BrushSource::ReclusterCandidate || brush.version != session.version() {
+            return None;
+        }
+        type CandidateKey = (SpikeBrushKey, bool, u64, u64, usize);
+        type CandidateMemo = Arc<std::sync::Mutex<crate::Memo<CandidateKey, Arc<Vec<u32>>>>>;
+        let id = ui.id().with("re-cluster candidate ISI");
+        let memo = ui.data_mut(|d| d.get_temp_mut_or_default::<CandidateMemo>(id).clone());
+        let key = (brush.key(), p.log_x, lo_key, hi_key, n_bins);
+        let brush = brush.clone();
+        let log_x = p.log_x;
+        let mut memo = memo.lock().unwrap_or_else(|poison| poison.into_inner());
+        memo.ensure_optional(key, &jobs.session, jobs.repaint(), move |s, _| {
+            if s.version() != brush.version {
+                return None;
+            }
+            let mut times = Vec::with_capacity(brush.len());
+            for (cluster, locals) in &brush.spikes {
+                let bucket = s.spike_times(*cluster);
+                times.extend(
+                    locals
+                        .iter()
+                        .filter_map(|&local| bucket.get(local as usize).copied()),
+                );
+            }
+            times.sort_unstable();
+            let hist = if log_x {
+                isi_histogram_log(&times, log_lo_f64, log_hi_f64, n_bins)
+            } else {
+                isi_histogram_range(&times, lo_u64, hi_u64, n_bins)
+            };
+            Some(Arc::new(hist))
+        })
+        .cloned()
+    });
+    if candidate.is_some() {
+        ui.colored_label(
+            ui.visuals().hyperlink_color,
+            "Re-cluster candidate · dashed outline",
+        );
+    }
     let (rect, _resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(120.0), fill_height(ui).max(160.0)),
         Sense::hover(),
@@ -508,7 +549,14 @@ pub fn isi_view<P: DataProvider>(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme.plot_bg);
     let data = axes_data_rect(rect, true);
-    let max_count = hists.iter().flatten().copied().max().unwrap_or(1).max(1) as f32;
+    let max_count = hists
+        .iter()
+        .flatten()
+        .chain(candidate.iter().flat_map(|hist| hist.iter()))
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
     let y_top = max_count * 1.1;
     let yt = int_ticks(max_count, 3);
     let log_min = p.log_min_ms.log10();
@@ -668,6 +716,15 @@ pub fn isi_view<P: DataProvider>(
     // Step outlines, one per cluster, on a shared count axis.
     let bw = data.width() / n_bins as f32;
     let y_of = |count: u32| data.bottom() - count as f32 / y_top * data.height();
+    let step = |h: &[u32]| {
+        let mut pts = Vec::with_capacity(h.len() * 2);
+        for (i, &count) in h.iter().enumerate() {
+            let x0 = data.left() + bw * i as f32;
+            pts.push(egui::pos2(x0, y_of(count)));
+            pts.push(egui::pos2(x0 + bw, y_of(count)));
+        }
+        pts
+    };
     for (slot, h) in hists.iter().enumerate() {
         let mut pts = Vec::with_capacity(h.len() * 2 + 2);
         pts.push(egui::pos2(data.left(), data.bottom()));
@@ -682,21 +739,20 @@ pub fn isi_view<P: DataProvider>(
             Stroke::new(2.0_f32, selection_colour(slot)),
         ));
     }
+    if let Some(hist) = candidate {
+        dp.extend(Shape::dashed_line(
+            &step(&hist),
+            Stroke::new(2.0_f32, ui.visuals().hyperlink_color),
+            6.0,
+            4.0,
+        ));
+    }
 
     // Split what-if: inside dashed, outside dotted, in the cluster colour,
     // each part's own counts on the same axis.
     if let Some(sp) = split {
         if let Some(slot) = shown.iter().position(|&c| c == sp.cluster) {
             let colour = selection_colour(slot);
-            let step = |h: &[u32]| {
-                let mut pts = Vec::with_capacity(h.len() * 2);
-                for (i, &count) in h.iter().enumerate() {
-                    let x0 = data.left() + bw * i as f32;
-                    pts.push(egui::pos2(x0, y_of(count)));
-                    pts.push(egui::pos2(x0 + bw, y_of(count)));
-                }
-                pts
-            };
             // Parts' histograms, cached per preview and bin range.
             let hid = egui::Id::new(("isi_split_hists", session.journal_path()));
             let hkey = (Arc::as_ptr(&sp) as usize, p.log_x, lo_key, hi_key, n_bins);

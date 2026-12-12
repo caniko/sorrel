@@ -78,6 +78,26 @@ Trace preprocessing settings do not change stored waveforms.
   stored waveforms into phy templates. The `share`, `blind`, `auto`, and
   spike-rescue workflows are not supported for `.ntt`.
 
+## Re-cluster unresolved spikes
+
+Open **View → Re-cluster** to look for units among spikes already detected.
+For a new `.ntt` file, start with **All Unsorted** and the stored tetrode
+waveforms. After manual curation, choose **Unsorted + Noise** or limit the
+pool to selected clusters. Good and MUA units cannot enter the pool. On
+multi-shank recordings, choose one shank at a time so the features describe
+nearby spikes.
+
+Click **Fit Candidates**. Try ISO-SPLIT to estimate the number of groups,
+or HDBSCAN to leave isolated spikes out of the groups. Click a candidate row
+to highlight its spikes and inspect its ISI histogram. A possible match to
+a Good unit is advisory and starts unchecked.
+
+**Apply Selected (1 Undo)** makes each checked group an `unsorted` unit.
+All other spikes in the pool, including spikes with missing features, go
+into **one** residual cluster. Check its label before applying: it defaults
+to `noise` if any source was labelled `noise`. Undo restores the original
+clusters and labels. Fitting and previewing alone do not edit the session.
+
 ## Probe geometry
 
 If a `probe.json` or `probegroup.json` ([probeinterface]) is present in
