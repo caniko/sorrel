@@ -155,7 +155,6 @@ description = "Compare two units from a synthetic recording in Sorrel. Inspect w
 
 [[pages.sections]]
 type = "hero"
-eyebrow = "Sorrel / Spike curation"
 title = "Same neuron or two?"
 tagline = "Compare waveform shape and spike timing. Preview a merge before it changes your spike sort."
 subtitle = ""
@@ -205,14 +204,14 @@ html = '''
       </picture>
       <span class="lightbox-cue">View workspace</span>
     </a>
-    <figcaption>01 / Choose a cluster. Compare its waveform shape with the spread of its spikes in feature space.</figcaption>
+    <figcaption>Choose a cluster. Compare its waveform shape with the spread of its spikes in feature space.</figcaption>
   </figure>
   <figure class="screenshot-slot">
     <a href="/showcase/hero-still.webp" class="lightbox-trigger" data-lightbox-image="/showcase/hero-still.webp" data-lightbox-alt="The same spikes highlighted across waveforms, feature plots, 3D space and the time brush." data-lightbox-caption="Check when the selected spikes occur.">
       <img src="/showcase/hero-still.webp" alt="The same spikes highlighted across waveforms, feature plots, 3D space and the time brush." width="1824" height="1040" loading="lazy">
       <span class="lightbox-cue">View linked selections</span>
     </a>
-    <figcaption>02 / Brush a group of spikes. Follow the highlight to the time axis to see when they occur.</figcaption>
+    <figcaption>Brush a group of spikes. Follow the highlight to the time axis to see when they occur.</figcaption>
   </figure>
 </div>
 <noscript>
@@ -266,6 +265,7 @@ caption = "Branching history: revisit an edit without losing the alternatives"
 [[pages.sections]]
 type = "feature_grid"
 id = "features"
+show_index = false
 heading = "Built for curation work"
 
 [[pages.sections.features]]
@@ -319,7 +319,6 @@ html = '''
 [[pages.sections]]
 type = "nexus_highlights"
 id = "nexus-sorrel"
-eyebrow = "PUBLIC EVIDENCE"
 heading = "Sorrel on Nexus"
 endpoint = "https://nexus.beloda.co/api/public/v1/highlights"
 ws_endpoint = "wss://nexus.beloda.co/api/public/v1/highlights/ws"
