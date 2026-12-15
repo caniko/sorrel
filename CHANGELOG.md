@@ -16,6 +16,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The waveform preview keeps unit numbers and axis labels visible as the sweep crosses the plot.
 - **SpikeInterface equal-frame split export guard.** Mark splits that separate equal-timestamp spikes originating from different units as unrepresentable in `curation.json` rather than silently exporting an order-dependent split.
 - Chocolatey packaging uses a Simit revision that understands the release configuration's ARM64 Winget field.
 
