@@ -29,7 +29,7 @@
 
     # Static project-site generator for the landing page (built via crane below).
     plinth = {
-      url = "git+https://github.com/caniko/plinth.git?ref=trunk&rev=b7f83d23b3962de1a398997211438277c9511752";
+      url = "git+https://github.com/caniko/plinth.git?ref=trunk&rev=450e426a1cb9111f8ef7c93af08e7a0205beb972";
       flake = false;
     };
   };

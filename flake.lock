@@ -671,17 +671,17 @@
     "plinth": {
       "flake": false,
       "locked": {
-        "lastModified": 1795893019,
-        "narHash": "sha256-+OknWhAmJJVapqNf5++l6KYvYvtGYnVi+1PhdHkrlZE=",
+        "lastModified": 1797307980,
+        "narHash": "sha256-7BfXYjdFP4uzJTYSzi6NBtSRjGyLbpmqjwP1T7O5yuU=",
         "ref": "trunk",
-        "rev": "b7f83d23b3962de1a398997211438277c9511752",
-        "revCount": 508,
+        "rev": "450e426a1cb9111f8ef7c93af08e7a0205beb972",
+        "revCount": 514,
         "type": "git",
         "url": "https://github.com/caniko/plinth.git"
       },
       "original": {
         "ref": "trunk",
-        "rev": "b7f83d23b3962de1a398997211438277c9511752",
+        "rev": "450e426a1cb9111f8ef7c93af08e7a0205beb972",
         "type": "git",
         "url": "https://github.com/caniko/plinth.git"
       }

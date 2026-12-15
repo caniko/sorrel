@@ -110,6 +110,9 @@
     then releaseError "Sorrel release links target ${builtins.head versions}, newer than workspace version ${version}."
     else version;
   domain = "sorrel.beloda.co";
+  posters = pkgs.runCommand "sorrel-traces" {} ''
+    ${pkgs.nodejs}/bin/node ${root + "/website/poster.mjs"} ${landingWidget} "$out"
+  '';
   website = mkProjectSite {
     pname = "sorrel-website";
     inherit domain;
@@ -122,9 +125,18 @@
       }) [
         "website/site.css"
         "website/platform.js"
+        "website/studio.mjs"
+        "website/beloda-mark.svg"
+        "website/social.png"
         "website/fonts"
         "assets/showcase"
         "assets/icon/sorrel.svg"
+      ]
+      ++ [
+        {
+          source = posters;
+          target = "website/posters";
+        }
       ];
     widgets = {
       "sorrel-curation" = landingWidget;
@@ -148,6 +160,9 @@
   };
 
   site = pkgs.runCommand "sorrel-site" {} ''
+    cp ${root + "/website/platform.js"} platform.js
+    cp ${root + "/website/platform.test.cjs"} platform.test.cjs
+    ${pkgs.nodejs}/bin/node platform.test.cjs ${website}
     mkdir -p $out
     cp -r ${website}/. $out/
     mkdir -p $out/docs

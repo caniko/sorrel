@@ -1,4 +1,4 @@
-// Run with: node website/platform.test.cjs
+// Run with: node website/platform.test.cjs <rendered site directory>
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
@@ -82,8 +82,25 @@ const cases = [
 ];
 
 async function main() {
-  assert.match(readFileSync(`${__dirname}/plinth-project.toml`, "utf8"), /Winget pending/);
-  assert.doesNotMatch(readFileSync(`${__dirname}/plinth-project.toml`, "utf8"), /winget install/i);
+  const root = process.argv[2];
+  assert.ok(root, "Pass the rendered site directory");
+  const download = readFileSync(`${root}/download/index.html`, "utf8");
+  const home = readFileSync(`${root}/index.html`, "utf8");
+  assert.doesNotMatch(home + download, /\b(?:winget|choco(?:latey)?)\s+install\b/i);
+  const windows = [...download.matchAll(/<article\b[^>]*data-platforms="windows"[^>]*>([\s\S]*?)<\/article>/g)];
+  const links = new Map(windows.map(([, html]) => {
+    const [, href, label] = html.match(/<a\b[^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/);
+    return [label, href];
+  }));
+  const [, version] = download.match(/github\.com\/caniko\/sorrel\/releases\/tag\/([\d.]+)"/);
+  const release = `https://github.com/caniko/sorrel/releases/download/${version}`;
+  for (const [label, arch] of [["x64", "x86_64"], ["ARM64", "aarch64"]]) {
+    const base = `${release}/sorrel-${version}-${arch}-windows`;
+    assert.equal(links.get(`Download Windows ${label} .zip`), `${base}.zip`);
+    assert.equal(links.get(`Download ${label} CLI .exe`), `${base}.exe`);
+    assert.equal(links.get(`Download ${label} GUI .exe`), `${base}-gui.exe`);
+  }
+  assert.equal(links.get("Package manager notes"), "/docs/getting-started/installation.html#windows-package-managers");
   for (const [navigator, expected] of cases) await check(navigator, expected);
   await runInNewContext(script, {
     navigator: {},
