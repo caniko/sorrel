@@ -607,8 +607,9 @@ mod refit {
         }
 
         fn shutdown(mut self) {
-            let req = self.read("janus.shutdown");
-            self.reply(&req, json!({"ok":true}));
+            // Unix socket clients disconnect without shutting down a shared daemon.
+            let mut line = String::new();
+            assert_eq!(self.0.read_line(&mut line).unwrap(), 0);
         }
     }
 

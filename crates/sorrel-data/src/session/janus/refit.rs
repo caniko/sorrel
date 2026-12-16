@@ -52,10 +52,14 @@ impl<P: ApplyPhyLabel> Session<P> {
                 "channel hint outside recording"
             );
         }
-        // Same center halo as the cubic renderer, clipped at segment edges.
+        // Two-stage halo: Janus pads the refit voltage slice by `pre_samples + 2`
+        // on each side, and untouched neighbors within one more spline support
+        // window contribute tails into that padded slice.
         let w = model.template_window();
-        let start = (req.t_start as u64).saturating_sub(w.post_samples as u64 + 1);
-        let stop = (req.t_stop as u64 + w.pre_samples as u64 + 2).min(segment.n_samples);
+        let left = (req.t_start as u64).saturating_sub(w.pre_samples as u64 + 2);
+        let right = (req.t_stop as u64 + w.pre_samples as u64 + 2).min(segment.n_samples);
+        let start = left.saturating_sub(w.post_samples as u64 + 1);
+        let stop = (right + w.pre_samples as u64 + 2).min(segment.n_samples);
         model.event_rows(req.segment_id, start, stop)
     }
 
@@ -135,6 +139,8 @@ impl<P: ApplyPhyLabel> Session<P> {
                     sample_index: rejection.sample_index.try_into()?,
                     unit_idx: target_unit_idx,
                     channel_hint: None,
+                    template_version_idx: (target_unit_idx as u32 == rejection.unit_idx)
+                        .then_some(rejection.template_version_idx as i32),
                 });
                 rejection.sample_index
             }
@@ -150,6 +156,7 @@ impl<P: ApplyPhyLabel> Session<P> {
                     sample_index,
                     unit_idx: target_unit_idx,
                     channel_hint,
+                    template_version_idx: None,
                 });
                 sample_index as u64
             }
@@ -240,25 +247,26 @@ impl<P: ApplyPhyLabel> Session<P> {
             );
         }
         let mut max_trial = -1;
-        let mut indices = HashSet::new();
-        for alt in &mut patch.alternatives {
-            let id = req
-                .component_id
-                .context("refit alternatives need a component")?;
-            ensure!(indices.insert(alt.alt_idx), "duplicate refit alternative");
-            alt.component_id = id;
-            alt.segment_id = req.segment_id;
-            for e in &mut alt.events {
-                self.cluster_for_unit(i32::try_from(e.unit_idx)?)?;
-                ensure!(
-                    (e.template_version_idx as usize) < model.template_versions().len()
-                        && window.contains(&(e.sample_index as i64)),
-                    "invalid refit alternative event"
-                );
-                e.component_id = id;
-                e.segment_id = req.segment_id;
-                max_trial = max_trial.max(e.event_id);
+        if let Some(id) = req.component_id {
+            let mut indices = HashSet::new();
+            for alt in &mut patch.alternatives {
+                ensure!(indices.insert(alt.alt_idx), "duplicate refit alternative");
+                alt.component_id = id;
+                alt.segment_id = req.segment_id;
+                for e in &mut alt.events {
+                    self.cluster_for_unit(i32::try_from(e.unit_idx)?)?;
+                    ensure!(
+                        (e.template_version_idx as usize) < model.template_versions().len()
+                            && window.contains(&(e.sample_index as i64)),
+                        "invalid refit alternative event"
+                    );
+                    e.component_id = id;
+                    e.segment_id = req.segment_id;
+                    max_trial = max_trial.max(e.event_id);
+                }
             }
+        } else {
+            patch.alternatives.clear();
         }
         let evidence_only = patch.replaced_event_ids.is_empty() && patch.new_events.is_empty();
         let cmd = CurationCommand::ApplyRefitPatch {

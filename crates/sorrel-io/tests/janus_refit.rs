@@ -32,6 +32,7 @@ fn request() -> RefitWindowRequest {
             sample_index: 40,
             unit_idx: 2,
             channel_hint: Some(5),
+            template_version_idx: None,
         }],
         active_unit_idxs: Some(vec![2]),
         current_events: Some(vec![serde_json::from_value(event()).unwrap()]),
@@ -183,6 +184,7 @@ mod transport {
             sample_index: 41,
             unit_idx: 2,
             channel_hint: None,
+            template_version_idx: None,
         });
         let patch = client.refit_window(&req)?;
         assert_eq!(patch.replaced_event_ids, [9]);

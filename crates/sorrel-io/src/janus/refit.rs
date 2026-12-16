@@ -29,6 +29,8 @@ pub struct RescueHint {
     pub sample_index: i64,
     pub unit_idx: i32,
     pub channel_hint: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version_idx: Option<i32>,
 }
 
 /// A segment-local, half-open sample window. Validate against the bundle rate before sending.

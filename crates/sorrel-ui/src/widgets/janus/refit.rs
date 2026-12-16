@@ -121,8 +121,10 @@ impl Worker {
                         }
                     }
                 }
-                if let Err(err) = client.shutdown() {
-                    log::warn!("Janus refit shutdown: {err:#}");
+                if config.cmd.is_some() {
+                    if let Err(err) = client.shutdown() {
+                        log::warn!("Janus refit shutdown: {err:#}");
+                    }
                 }
             })
             .context("start refit worker")?;
