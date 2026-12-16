@@ -6,6 +6,7 @@
 
 use sorrel_io::SampleIndex;
 
+use crate::refractory::SpikeSegments;
 use crate::RefractoryExposure;
 
 /// Cross-correlogram between two spike trains: for every spike in `a`, count
@@ -191,6 +192,17 @@ pub fn isi_violations(spike_times: &[SampleIndex], refractory_samples: u64) -> u
         .count()
 }
 
+impl SpikeSegments<'_> {
+    pub(crate) fn isi_violations(self, times: &[SampleIndex], refractory_samples: u64) -> usize {
+        if self.0.is_empty() {
+            return isi_violations(times, refractory_samples);
+        }
+        self.trains(times)
+            .map(|train| isi_violations(train, refractory_samples))
+            .sum()
+    }
+}
+
 /// Return sorted local indices to discard from runs of consecutive spikes
 /// at most `tol_samples` apart. Keep the earliest spike with the highest
 /// finite amplitude, or the first spike if amplitudes are missing or unusable.
@@ -225,6 +237,19 @@ pub fn isi_violation_rate(
     refractory_samples: u64,
     sample_rate: f32,
 ) -> f32 {
+    isi_violation_rate_from_count(spike_times, refractory_samples, sample_rate, || {
+        isi_violations(spike_times, refractory_samples)
+    })
+}
+
+/// As [`isi_violation_rate`], reusing the count from the quality breakdown.
+/// Segment boundaries affect the numerator, not the first-to-last spike span.
+pub fn isi_violation_rate_from_count(
+    spike_times: &[SampleIndex],
+    refractory_samples: u64,
+    sample_rate: f32,
+    count: impl FnOnce() -> usize,
+) -> f32 {
     if spike_times.len() < 2
         || refractory_samples == 0
         || !sample_rate.is_finite()
@@ -232,7 +257,6 @@ pub fn isi_violation_rate(
     {
         return f32::NAN;
     }
-    let n = isi_violations(spike_times, refractory_samples);
     let duration_s = (spike_times[spike_times.len() - 1]
         .0
         .saturating_sub(spike_times[0].0)) as f32
@@ -240,7 +264,7 @@ pub fn isi_violation_rate(
     if duration_s <= 0.0 {
         return f32::NAN;
     }
-    n as f32 / duration_s
+    count() as f32 / duration_s
 }
 
 /// Hill et al. (2011) estimate of the refractory-period contamination
@@ -271,27 +295,45 @@ pub fn refractory_contamination<'a>(
     sample_rate: f32,
 ) -> f32 {
     let exposure = exposure.into();
+    contamination_from_count(
+        spike_times.len(),
+        || {
+            exposure
+                .segments
+                .isi_violations(spike_times, refractory_samples)
+        },
+        refractory_samples,
+        exposure,
+        sample_rate,
+    )
+}
+
+pub(crate) fn contamination_from_count(
+    n_spikes: usize,
+    violations: impl FnOnce() -> usize,
+    refractory_samples: u64,
+    exposure: RefractoryExposure<'_>,
+    sample_rate: f32,
+) -> f32 {
     let total_duration_samples = exposure.samples;
-    if spike_times.len() < 2 || refractory_samples == 0 || total_duration_samples == 0 {
+    if n_spikes < 2 || refractory_samples == 0 || total_duration_samples == 0 {
         return f32::NAN;
     }
-    let n = spike_times.len() as f64;
+    let n = n_spikes as f64;
     if let Some(span) = exposure.recorded {
         let ratio = exposure.recorded_ratio(span, refractory_samples);
         if ratio == 0.0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
             return f32::NAN;
         }
-        let viol = isi_violations(spike_times, refractory_samples) as f64;
-        return ((viol / (2.0 * ratio * n * n)) as f32).clamp(0.0, 1.0);
+        return ((violations() as f64 / (2.0 * ratio * n * n)) as f32).clamp(0.0, 1.0);
     }
-    let viol = isi_violations(spike_times, refractory_samples) as f64;
     let total_s = total_duration_samples as f64 / sample_rate as f64;
     let rp_s = refractory_samples as f64 / sample_rate as f64;
     if !total_s.is_finite() || total_s <= 0.0 || rp_s <= 0.0 {
         return f32::NAN;
     }
     // Hill 2011 linearised false-positive fraction: N_viol·T / (2·t_ref·N²).
-    let f_p = viol * total_s / (2.0 * rp_s * n * n);
+    let f_p = violations() as f64 * total_s / (2.0 * rp_s * n * n);
     (f_p as f32).clamp(0.0, 1.0)
 }
 
@@ -434,6 +476,25 @@ pub fn sliding_refractory_argmin(
     total_duration_samples: u64,
     sample_rate: f32,
 ) -> (f32, u64) {
+    sliding_refractory_argmin_with_exposure(
+        spike_times,
+        min_refractory_samples,
+        max_refractory_samples,
+        n_steps,
+        total_duration_samples.into(),
+        sample_rate,
+    )
+}
+
+/// The legacy inclusive grid, with the same pair boundaries as the session sweep.
+pub fn sliding_refractory_argmin_with_exposure(
+    spike_times: &[SampleIndex],
+    min_refractory_samples: u64,
+    max_refractory_samples: u64,
+    n_steps: usize,
+    exposure: RefractoryExposure<'_>,
+    sample_rate: f32,
+) -> (f32, u64) {
     if max_refractory_samples < min_refractory_samples || max_refractory_samples == 0 {
         return (0.0, 0);
     }
@@ -447,12 +508,7 @@ pub fn sliding_refractory_argmin(
             lo + ((hi - lo) * step as u64) / (n_steps as u64 - 1)
         }
     });
-    refractory_argmin(
-        spike_times,
-        windows,
-        total_duration_samples.into(),
-        sample_rate,
-    )
+    refractory_argmin(spike_times, windows, exposure, sample_rate)
 }
 
 fn refractory_argmin(

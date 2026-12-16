@@ -14,6 +14,7 @@ pub enum Scope {
     Waveforms,
     Ccg,
     Submit,
+    Janus,
 }
 
 impl Scope {
@@ -25,6 +26,7 @@ impl Scope {
             Self::Waveforms => "Waveforms (hovered)",
             Self::Ccg => "CCG (hovered)",
             Self::Submit => "Dialogs and text commands",
+            Self::Janus => "Janus (Trace visible)",
         }
     }
 
@@ -63,11 +65,20 @@ pub enum WaveformAction {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JanusAction {
+    Cmr,
+    Model,
+    Footprints,
+    Residual,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Intent(Intent),
     Shell(ShellAction),
     Waveform(WaveformAction),
+    Janus(JanusAction),
     CcgNormalize,
     Fullscreen,
     Settings,
@@ -613,6 +624,34 @@ pub const COMMANDS: &[Command] = &[
         Action::CcgNormalize,
         "N"
     ),
+    command!(
+        "janus.cmr",
+        "Switch between spike band and per-shank CMR",
+        Janus,
+        Action::Janus(JanusAction::Cmr),
+        "Y"
+    ),
+    command!(
+        "janus.model",
+        "Toggle summed model",
+        Janus,
+        Action::Janus(JanusAction::Model),
+        "T"
+    ),
+    command!(
+        "janus.footprints",
+        "Toggle event footprints",
+        Janus,
+        Action::Janus(JanusAction::Footprints),
+        "F"
+    ),
+    command!(
+        "janus.residual",
+        "Toggle residual",
+        Janus,
+        Action::Janus(JanusAction::Residual),
+        "D"
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,7 +810,7 @@ impl Keymap {
                 return Err(format!("Unknown shortcut action {id:?}"));
             }
         }
-        let bindings = COMMANDS
+        let mut bindings = COMMANDS
             .iter()
             .map(|c| {
                 let strings: Vec<&str> = overrides
@@ -785,6 +824,16 @@ impl Keymap {
                     .map_err(|e| format!("{}: {e}", c.id))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Never invalidate an existing keymap that already used a Janus
+        // default. An explicit binding still goes through conflict checking.
+        if !overrides.is_empty() {
+            for (i, c) in COMMANDS.iter().enumerate() {
+                if c.scope == Scope::Janus && !overrides.contains_key(c.id) {
+                    let (other, current) = bindings.split_at_mut(i);
+                    current[0].retain(|k| !other.iter().flatten().any(|b| b.overlaps(k)));
+                }
+            }
+        }
         let map = Self { bindings };
         for (i, c) in COMMANDS.iter().enumerate() {
             for (a, chord) in map.bindings[i].iter().enumerate() {
@@ -856,10 +905,12 @@ impl Keymap {
                                         || scope == Scope::Submit
                                         || c.action == Action::Intent(Intent::Cancel)
                                         || c.action == Action::Fullscreen
-                                        || (!matches!(scope, Scope::Waveforms | Scope::Ccg)
-                                            && (b.primary
-                                                || b.ctrl
-                                                || matches!(b.key, Key::Escape | Key::F1))))
+                                        || (!matches!(
+                                            scope,
+                                            Scope::Waveforms | Scope::Ccg | Scope::Janus
+                                        ) && (b.primary
+                                            || b.ctrl
+                                            || matches!(b.key, Key::Escape | Key::F1))))
                             })
                     })
                     .map(|(_, c)| c.action)

@@ -77,6 +77,25 @@ figure.wave{grid-column:1/-1}
 <main>
 <h1>sorrel report</h1>
 <p class="sub">{{ cards.len() }} clusters{% for (label, n) in counts %} · {{ n }} {{ label }}{% endfor %} · {{ sample_rate_khz }} kHz · {{ duration_min }} min</p>
+{%- if let Some(g) = generative %}
+<section class="card" id="generative">
+<h2>Janus · {{ g.n_components }} components across all segments</h2>
+<p>ambiguity_rate: {% if let Some(rate) = g.ambiguity_rate %}{{ rate }}{% else %}—{% endif %} ·
+abstention_rate: {% if let Some(rate) = g.abstention_rate %}{{ rate }}{% else %}—{% endif %} ·
+truncated_components: {{ g.truncated_components }}</p>
+{% if !g.top_residual_windows.is_empty() %}
+<table class="index">
+<caption>Highest unexplained residual energy · segment-local samples</caption>
+<thead><tr><th>component_id</th><th>segment_id</th><th>[t_start, t_stop)</th><th>unexplained_residual_energy</th></tr></thead>
+<tbody>
+{% for window in g.top_residual_windows %}
+<tr><td>{{ window.component_id }}</td><td>{{ window.segment_id }}</td><td>[{{ window.t_start }}, {{ window.t_stop }})</td><td>{{ window.unexplained_residual_energy }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endif %}
 
 <table class="index">
 <thead><tr><th>cluster</th><th>label</th>{% for (heading, metric, _unit) in kpis %}<th title="{{ metric }}">{{ heading }}</th>{% endfor %}</tr></thead>

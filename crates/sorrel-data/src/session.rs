@@ -470,6 +470,11 @@ impl<P: DataProvider> Session<P> {
     /// so whatever an interrupted save leaves on disk matches a seal; call
     /// [`Self::mark_saved`] once they are.
     pub fn seal(&mut self, artifacts: u64) -> Result<()> {
+        #[cfg(feature = "native")]
+        anyhow::ensure!(
+            self.provider.generative().is_none(),
+            "Janus bundles are read-only"
+        );
         self.journal.append(&Record::Seal {
             node: self.head,
             artifacts,
@@ -572,6 +577,12 @@ impl<P: DataProvider> Session<P> {
         P: HasTemplateWaveforms,
     {
         self.cluster_index.seed_template_waveforms(&self.provider);
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn seed_janus_waveforms(&mut self) -> Result<()> {
+        let model = self.provider.generative().expect("Janus model");
+        self.cluster_index.seed_janus_waveforms(model)
     }
 
     /// True when template waveforms have been seeded.
@@ -1309,6 +1320,10 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
+        anyhow::ensure!(
+            !P::READ_ONLY || self.journal.n_records() == 0,
+            "Janus bundles cannot replay Sorrel edits"
+        );
         let mut target = self.head;
         // `(id, redo target of its parent before it)` while the last record is a node.
         let mut last_node = None;
@@ -1431,6 +1446,7 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
+        anyhow::ensure!(!P::READ_ONLY, "Janus bundles are read-only");
         if self.record_sink.is_some() {
             bail!("history jumps aren't available on a remote guest yet");
         }
@@ -1501,6 +1517,7 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
+        anyhow::ensure!(!P::READ_ONLY, "Janus bundles are read-only");
         match cmd {
             CurationCommand::Undo => {
                 let Some(h) = self.head else { return Ok(()) };
@@ -2080,6 +2097,9 @@ const _: fn() = || {
 
 /// Backends that map `PhyLabelOp` -> their associated `Label`.
 pub trait ApplyPhyLabel: DataProvider {
+    /// Whether this backend supports inspection but not curation.
+    const READ_ONLY: bool = false;
+
     fn label_from_op(op: PhyLabelOp) -> Self::Label;
 }
 
@@ -2108,6 +2128,15 @@ impl ApplyPhyLabel for sorrel_io::SortingAnalyzerProvider {
             PhyLabelOp::SetMua => PhyLabel::Mua,
             PhyLabelOp::SetNoise => PhyLabel::Noise,
         }
+    }
+}
+
+#[cfg(feature = "native")]
+impl ApplyPhyLabel for sorrel_io::JanusBundleProvider {
+    const READ_ONLY: bool = true;
+
+    fn label_from_op(op: PhyLabelOp) -> Self::Label {
+        sorrel_io::KilosortProvider::label_from_op(op)
     }
 }
 

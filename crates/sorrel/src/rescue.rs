@@ -1106,6 +1106,7 @@ impl SessionVisitor for Rescue {
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
         let a = self.0;
+        anyhow::ensure!(!P::READ_ONLY, "rescue requires a writable phy session");
         if a.hybrid_frac.is_some() && (a.apply || a.save) {
             log::warn!("--hybrid-frac is a dry run; ignoring --apply/--save");
         }

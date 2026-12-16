@@ -140,6 +140,9 @@ impl JournalBackend for InMemoryJournal {
 #[derive(Debug)]
 enum Storage {
     Memory(InMemoryJournal),
+    /// An immutable source has a baseline, but no Sorrel journal or cache.
+    #[cfg(feature = "native")]
+    Bundle(InMemoryJournal, std::path::PathBuf),
     #[cfg(feature = "native")]
     Disk(disk::DiskJournal),
 }
@@ -159,9 +162,27 @@ impl Journal {
         InMemoryJournal::new(dataset_hash, n_clusters).into()
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn bundle(root: &Path, baseline: u64, n_clusters: u32) -> Result<Self> {
+        Ok(Self(Storage::Bundle(
+            InMemoryJournal::new(baseline, n_clusters),
+            root.canonicalize()?,
+        )))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn bundle_root(&self) -> Option<&Path> {
+        match &self.0 {
+            Storage::Bundle(_, root) => Some(root),
+            _ => None,
+        }
+    }
+
     fn backend(&self) -> &dyn JournalBackend {
         match &self.0 {
             Storage::Memory(journal) => journal,
+            #[cfg(feature = "native")]
+            Storage::Bundle(journal, _) => journal,
             #[cfg(feature = "native")]
             Storage::Disk(journal) => journal,
         }
@@ -182,6 +203,8 @@ impl Journal {
     pub fn append(&mut self, rec: &Record) -> Result<()> {
         match &mut self.0 {
             Storage::Memory(journal) => journal.append(rec),
+            #[cfg(feature = "native")]
+            Storage::Bundle(..) => anyhow::bail!("Janus bundles are read-only"),
             #[cfg(feature = "native")]
             Storage::Disk(journal) => journal.append(rec),
         }
@@ -210,6 +233,8 @@ impl Journal {
     pub fn disk_path(&self) -> Option<&Path> {
         match &self.0 {
             Storage::Memory(_) => None,
+            #[cfg(feature = "native")]
+            Storage::Bundle(..) => None,
             #[cfg(feature = "native")]
             Storage::Disk(journal) => Some(journal.path()),
         }

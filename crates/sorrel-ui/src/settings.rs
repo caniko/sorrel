@@ -134,6 +134,8 @@ pub struct Runtime {
     pub open: bool,
     pub modal: bool,
     pub shell_owned: bool,
+    /// Set by the active recording for this pass only, never by a background pop-out.
+    pub(crate) janus: bool,
     pub warning: Option<String>,
     path: Option<PathBuf>,
     writable: bool,
@@ -152,6 +154,7 @@ impl Default for Runtime {
             open: false,
             modal: false,
             shell_owned: false,
+            janus: false,
             warning: None,
             path: None,
             writable: true,
@@ -437,6 +440,7 @@ pub fn refractory(ctx: &Context) -> RefractoryParams {
 pub fn show(ctx: &Context) -> Option<(RefractoryParams, RefractoryParams)> {
     let shared = shared(ctx);
     let mut rt = shared.lock().unwrap();
+    let janus = std::mem::take(&mut rt.janus);
     if !rt.open {
         return None;
     }
@@ -486,7 +490,7 @@ pub fn show(ctx: &Context) -> Option<(RefractoryParams, RefractoryParams)> {
             });
         }
         let search = rt.search.to_ascii_lowercase();
-        let mut commands: Vec<_> = COMMANDS.iter().collect();
+        let mut commands: Vec<_> = COMMANDS.iter().filter(|c| janus || c.scope != Scope::Janus).collect();
         commands.sort_by_key(|c| (c.scope as u8, c.id));
         let mut previous_scope = None;
         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.48).max(100.0))

@@ -1227,6 +1227,10 @@ impl SessionVisitor for RerunArgs {
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        anyhow::ensure!(
+            self.read_only() || !P::READ_ONLY,
+            "Janus bundles are read-only"
+        );
         let session = seeded(session, seed)?;
         self.run(
             &SessionHost::new(session),

@@ -514,7 +514,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         if let Some(ms) = prefs.window_ms {
             self.window_len = ((ms / 1000.0) * sr.max(1.0)).round().max(1.0) as u32;
         }
-        let hp = prefs.hp.then_some(TracePreproc::HP_DEFAULT_HZ);
+        // A Janus spike band is already filtered. Never inherit a classical HP setting.
+        let hp = (prefs.hp && read(&self.session).provider.generative().is_none())
+            .then_some(TracePreproc::HP_DEFAULT_HZ);
         self.trace_cfg = TracePreproc::from_flags(hp, prefs.cmr);
         let anchor = prefs.anchor.filter(|&a| {
             a < n_clusters && !read(&self.session).spike_times(ClusterId(a)).is_empty()
@@ -1003,6 +1005,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
 
     /// Stop background jobs so the write lock is free at once.
     fn cancel_jobs(&mut self) {
+        if let Some(janus) = &mut self.trace_cache.janus {
+            janus.cancel();
+        }
         self.waveform_cache.cancel();
         self.ccg_cache.cancel();
         self.suggest_cache.cancel();
@@ -1835,7 +1840,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         ]
         .map(|(k, v)| (k.to_string(), v))
         .to_vec();
-        let groups = [
+        let mut groups = vec![
             ("Recording", section(Scope::Recording)),
             ("Application", section(Scope::Application)),
             ("Window", section(Scope::Window)),
@@ -1844,6 +1849,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             ("Dialogs and text commands", section(Scope::Submit)),
             ("Mouse", mouse),
         ];
+        if self.trace_cache.janus.is_some() {
+            groups.push((Scope::Janus.name(), section(Scope::Janus)));
+        }
         egui::Window::new("Keyboard & mouse")
             .collapsible(false)
             .resizable(false)
@@ -2865,7 +2873,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// The tile tree (when `ui` is given) and the pop-out windows, with the
     /// view actions they queued applied. `ui` is `None` for an inactive
     /// dataset tab, which keeps only its pop-outs alive.
-    fn tiles_and_popouts(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>)
+    fn tiles_and_popouts(&mut self, ctx: &egui::Context, mut ui: Option<&mut egui::Ui>)
     where
         P: HasGeometry,
         P::Label: PartialEq,
@@ -2874,8 +2882,6 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         // side effects as actions, applied once the read lock is gone.
         let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
         let proposals = self.host.proposals();
-        let closed = layout::missing_panes(&self.tree);
-        let active_tabs = layout::active_tabs(&self.tree);
         let jobs = JobCtx {
             session: Arc::clone(&self.session),
             egui: ctx.clone(),
@@ -2890,6 +2896,27 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             if self.reconcile_brushes(session.version()) {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
+            let mut shanks = self.channel_shanks.as_slice();
+            if let Some(model) = session.provider.generative() {
+                self.per_shank_cmr = true;
+                if shanks.is_empty() {
+                    shanks = session.provider.channel_shanks();
+                }
+                if let Some(ui) = ui.as_deref_mut() {
+                    let state = self.trace_cache.janus.get_or_insert_with(Default::default);
+                    if let Some(window) = state.side_panel(ui, model, &jobs) {
+                        (self.window_start, self.window_len) = window;
+                        if !self.detached.popped.contains(&Pane::Trace) {
+                            layout::add_pane(&mut self.tree, Pane::Trace, None);
+                            if self.detached.maximized != self.tree.tiles.find_pane(&Pane::Trace) {
+                                self.detached.maximized = None;
+                            }
+                        }
+                    }
+                }
+            }
+            let closed = layout::missing_panes(&self.tree);
+            let active_tabs = layout::active_tabs(&self.tree);
             // Depths are backend-specific and walk every spike, so they
             // come from a worker and are memoised per curation version.
             let depths_arc = self.depth_fn.and_then(|f| {
@@ -2907,11 +2934,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             self.waveform_cache.set_preproc(
                 &session.provider,
                 self.trace_cfg,
-                if self.per_shank_cmr {
-                    &self.channel_shanks
-                } else {
-                    &[]
-                },
+                if self.per_shank_cmr { shanks } else { &[] },
             );
             // Colour-scheme colours for unselected clusters, per curation
             // version and scheme.
@@ -3000,7 +3023,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     cfg: &mut self.trace_cfg,
                     gpu: self.gpu_preproc.as_ref(),
                     cache: &mut self.trace_cache,
-                    shanks: &self.channel_shanks,
+                    shanks,
                     per_shank: &mut self.per_shank_cmr,
                     display: self.trace_display,
                 },
@@ -3323,6 +3346,7 @@ where
             let shared = crate::settings::shared(&ctx);
             let mut rt = shared.lock().unwrap();
             rt.modal = self.pending_confirm.is_some();
+            rt.janus = self.trace_cache.janus.is_some();
             rt.shell_owned
         };
         if !shell_owned {

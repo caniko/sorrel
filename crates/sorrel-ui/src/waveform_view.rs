@@ -10,16 +10,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui};
-use sorrel_data::Session;
-use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples};
+use sorrel_compute::cmr::GroupedCmr;
+use sorrel_data::{ClusterIndex, Session};
+use sorrel_io::{ClusterId, DataProvider, GenerativeProvider, SampleIndex, TraceSamples};
 use sorrel_render::{
-    apply_preproc_cpu, extract_snippet, prefetch_snippets, snippet_window, spike_window,
-    TracePreproc,
+    apply_preproc_cpu, extract_snippet, prefetch_snippets, snippet_in_bounds, snippet_window,
+    spike_window, TracePreproc,
 };
 
 use crate::brush::{BrushSource, SpikeBrush, TimeBrush};
 use crate::feature_view::{ChannelEdit, FeatureLink};
-use crate::jobs::{JobCtx, Memo, TraceRetries};
+use crate::jobs::{Job, JobCtx, JobPoll, Memo, TraceRetries};
 use crate::layout::ViewAction;
 use crate::prefs::{WaveformMode, WaveformParams, WaveformSource};
 use crate::theme::{selection_colour, Theme};
@@ -52,6 +53,13 @@ pub(crate) fn waveform_window_samples(sr: f32) -> u32 {
 
 /// Shared by the Waveforms, Trace and Probe callers of `WaveformCache::ensure`.
 pub(crate) fn waveform_window<P: DataProvider>(provider: &P) -> (u32, u32) {
+    if let Some(model) = provider.generative() {
+        // Janus ends at +post (exclusive); Sorrel includes the last tick.
+        let w = model.template_window();
+        let pre = w.pre_samples as u32;
+        let post = w.post_samples.saturating_sub(1) as u32;
+        return (pre, post.max(2u32.saturating_sub(pre)));
+    }
     spike_window(provider, waveform_window_samples(provider.sample_rate()))
 }
 
@@ -101,6 +109,10 @@ pub struct WaveformCache {
     /// `[cluster]` -> `(template id, share of the cluster's spikes)`, biggest
     /// share first; empty when spike templates are not seeded.
     templates: Vec<Vec<(u32, f32)>>,
+    /// Janus fits follow the measured reference but not the raw sampling
+    /// or classical template share cap.
+    versions: Option<Box<VersionCache>>,
+    overlay_versions: bool,
     /// y range frozen on first draw (phy v2.1 `data_bounds or ...`):
     /// `(mode, n_channels, all_generation, lo, hi)`. Resets on mode change,
     /// a new complete all-spike result, and `R`.
@@ -256,14 +268,9 @@ fn compute_brushed<P: DataProvider>(
                 .filter_map(move |i| times.get(i as usize).copied().map(|t| (slot, i, t)))
         })
         .collect();
-    let sr = session.provider.sample_rate();
-    let stored = provider.stored_snippet_window().is_some();
     let valid: Vec<_> = spikes
         .into_iter()
-        .filter(|&(_, _, t)| {
-            stored
-                || trace_window(provider.n_samples(), sr, t, (key.pre, key.post), key.cfg).is_some()
-        })
+        .filter(|&(_, _, t)| snippet_in_bounds(provider, t, (key.pre, key.post)))
         .collect();
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -318,20 +325,6 @@ fn compute_brushed<P: DataProvider>(
     })
 }
 
-/// A valid snippet window can be unavailable, even if no fetch is pending
-/// by the time we inspect the result. Off-recording spikes are not misses.
-pub(crate) fn trace_window(
-    n_samples: SampleIndex,
-    sr: f32,
-    t: SampleIndex,
-    (pre, post): (u32, u32),
-    cfg: TracePreproc,
-) -> Option<(SampleIndex, u32)> {
-    let (start, len, _) = snippet_window(sr, t, pre, post, cfg);
-    (t.0 >= u64::from(pre) && start.0.checked_add(u64::from(len))? <= n_samples.0)
-        .then_some((start, len))
-}
-
 /// Read only the requested channels into the snippet buffer. CMR is the
 /// exception: its median needs the full probe (or shank) before projection.
 pub(crate) fn extract_display_snippet<P: DataProvider>(
@@ -351,7 +344,10 @@ pub(crate) fn extract_display_snippet<P: DataProvider>(
     if chans.is_empty() || chans.iter().any(|&ch| ch >= nc) {
         return None;
     }
-    if cfg.has_cmr() || provider.stored_snippet_window().is_some() {
+    if cfg.has_cmr()
+        || provider.stored_snippet_window().is_some()
+        || provider.generative().is_some()
+    {
         let full = extract_snippet(provider, t, pre, post, cfg, shanks)?;
         return Some(select(&full, nc, chans, |x| x));
     }
@@ -409,6 +405,158 @@ fn spread(idx: &[u32], cap: usize) -> impl Iterator<Item = u32> + '_ {
     (0..take).map(move |i| idx[i * idx.len() / take])
 }
 
+/// Version indices are global, often far apart for two fits of one unit.
+/// Keep colours stable across selection changes and the Amplitudes pane.
+pub(crate) fn version_colour(idx: u32) -> Color32 {
+    let hue = idx.wrapping_mul(0x9e37_79b9) as f32 / u32::MAX as f32;
+    egui::ecolor::Hsva::new(hue, 0.72, 0.86, 1.0).into()
+}
+
+struct VersionCurve {
+    slot: usize,
+    idx: u32,
+    count: usize,
+    visible: bool,
+    peak: Option<usize>,
+    samples: anyhow::Result<Vec<f32>>,
+}
+
+fn version_curves(
+    model: &dyn GenerativeProvider,
+    index: &ClusterIndex,
+    selection: &[ClusterId],
+    mut cmr: Option<GroupedCmr>,
+    cancel: &AtomicBool,
+) -> Vec<VersionCurve> {
+    let mut curves = Vec::new();
+    let nc = model.manifest().n_channels as usize;
+    for (slot, &cluster) in selection.iter().enumerate() {
+        let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+        // An original unit may also have versions with no assigned events.
+        for v in model.template_versions() {
+            if v.unit_idx == cluster.0 {
+                counts.insert(v.template_version_idx, 0);
+            }
+        }
+        // Merges/splits move global rows, not their fitted unit or version.
+        for &row in index.global_indices(cluster) {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if let Some(event) = model.event_for_spike(row as usize) {
+                *counts.entry(event.template_version_idx).or_default() += 1;
+            }
+        }
+        for (idx, count) in counts {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            // These are individual display curves, not additive model terms.
+            // Reference the full probe before choosing the peak or visible channels.
+            let samples = model.render_template(idx).map(|values| {
+                let mut samples: Vec<_> = values.into_iter().map(|x| x as f32).collect();
+                if let Some(cmr) = &mut cmr {
+                    cmr.subtract(&mut samples);
+                }
+                samples
+            });
+            let peak = samples.as_ref().ok().and_then(|v| template_peak(v, nc));
+            curves.push(VersionCurve {
+                slot,
+                idx,
+                count,
+                visible: count > 0 && samples.is_ok(),
+                peak,
+                samples,
+            });
+        }
+    }
+    curves
+}
+
+struct VersionCache {
+    selection: Vec<ClusterId>,
+    version: u64,
+    job: Option<Job<(), Vec<VersionCurve>>>,
+    curves: Vec<VersionCurve>,
+}
+
+impl VersionCache {
+    fn new<P: DataProvider>(
+        session: &Session<P>,
+        selection: &[ClusterId],
+        cmr: Option<GroupedCmr>,
+        jobs: Option<&JobCtx<Session<P>>>,
+    ) -> Self {
+        let clusters = selection.to_vec();
+        let build = move |s: &Session<P>, cancel: &AtomicBool| {
+            let model = s.provider.generative().expect("generative selection");
+            version_curves(model, s.cluster_index(), &clusters, cmr, cancel)
+        };
+        let (job, curves) = if let Some(jobs) = jobs {
+            let job = Job::spawn((), Arc::clone(&jobs.session), jobs.repaint(), build);
+            (Some(job), Vec::new())
+        } else {
+            (None, build(session, &AtomicBool::new(false)))
+        };
+        Self {
+            selection: selection.to_vec(),
+            version: session.version(),
+            job,
+            curves,
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui, model: &dyn GenerativeProvider) -> bool {
+        let mut changed = false;
+        if let Some(job) = &self.job {
+            match job.poll_result() {
+                JobPoll::Pending => {
+                    ui.spinner();
+                    return false;
+                }
+                JobPoll::Disconnected => {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Sub-template load failed");
+                    return false;
+                }
+                JobPoll::Ready(curves) => {
+                    self.curves = curves;
+                    self.job = None;
+                    changed = true;
+                }
+            }
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("waveform-versions")
+            .max_height(76.0)
+            .show(ui, |ui| {
+                for curve in &mut self.curves {
+                    let v = &model.template_versions()[curve.idx as usize];
+                    let label = format!(
+                        "c{} · v{} {} / {} · {} · {} events",
+                        self.selection[curve.slot],
+                        curve.idx,
+                        v.unit_id,
+                        v.template_version,
+                        v.origin,
+                        curve.count
+                    );
+                    if let Err(e) = &curve.samples {
+                        ui.colored_label(ui.visuals().warn_fg_color, format!("{label}: {e}"));
+                    } else {
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(10., 10.), Sense::hover());
+                            ui.painter().rect_filled(r, 2., version_colour(curve.idx));
+                            changed |= ui.checkbox(&mut curve.visible, label).changed();
+                        });
+                    }
+                }
+            });
+        changed
+    }
+}
+
 impl Default for WaveformCache {
     fn default() -> Self {
         Self {
@@ -419,6 +567,8 @@ impl Default for WaveformCache {
             snippets: Vec::new(),
             means: Vec::new(),
             templates: Vec::new(),
+            versions: None,
+            overlay_versions: false,
             frozen: None,
             linked: None,
             brushed: None,
@@ -468,9 +618,18 @@ impl WaveformCache {
         } else {
             (cfg, shanks)
         };
-        let preproc_changed = self.cfg != cfg;
-        if self.shanks != shanks || preproc_changed {
-            self.shanks = shanks.to_vec();
+        let shanks_changed = self.shanks != shanks;
+        if shanks_changed || self.cfg != cfg {
+            if provider.generative().is_some() {
+                // Drop pending jobs as well as ready curves before the next paint.
+                if shanks_changed || self.cfg.has_cmr() != cfg.has_cmr() {
+                    self.versions = None;
+                }
+                self.frozen = None;
+            }
+            if shanks_changed {
+                shanks.clone_into(&mut self.shanks);
+            }
             self.key = None;
             self.linked = None;
             self.brushed = None;
@@ -502,6 +661,9 @@ impl WaveformCache {
     /// never be rendered for a newer selection.
     pub fn cancel(&mut self) {
         self.all.cancel();
+        if self.versions.as_ref().is_some_and(|v| v.job.is_some()) {
+            self.versions = None;
+        }
         self.brushed_memo.cancel();
         self.time_brush.cancel();
         self.time_brush_ready = false;
@@ -857,22 +1019,24 @@ impl WaveformCache {
         }
 
         // Templates each cluster uses, by share of its spikes.
-        self.templates = selection
-            .iter()
-            .map(|&c| {
-                let ts = session.spike_templates(c);
-                let mut counts: std::collections::HashMap<u32, usize> = Default::default();
-                for &t in ts {
-                    *counts.entry(t).or_insert(0) += 1;
-                }
-                let mut v: Vec<(u32, usize)> = counts.into_iter().collect();
-                v.sort_by_key(|&(t, n)| (std::cmp::Reverse(n), t));
-                v.truncate(MAX_TEMPLATES);
-                v.into_iter()
-                    .map(|(t, n)| (t, n as f32 / ts.len() as f32))
-                    .collect()
-            })
-            .collect();
+        if session.provider.generative().is_none() {
+            self.templates = selection
+                .iter()
+                .map(|&c| {
+                    let ts = session.spike_templates(c);
+                    let mut counts: std::collections::HashMap<u32, usize> = Default::default();
+                    for &t in ts {
+                        *counts.entry(t).or_insert(0) += 1;
+                    }
+                    let mut v: Vec<(u32, usize)> = counts.into_iter().collect();
+                    v.sort_by_key(|&(t, n)| (std::cmp::Reverse(n), t));
+                    v.truncate(MAX_TEMPLATES);
+                    v.into_iter()
+                        .map(|(t, n)| (t, n as f32 / ts.len() as f32))
+                        .collect()
+                })
+                .collect();
+        }
 
         if !incomplete {
             self.key = Some(key);
@@ -1730,6 +1894,7 @@ fn waveform_view_impl<P: DataProvider>(
 ) {
     if selection.is_empty() {
         cache.clear_all();
+        cache.versions = None;
         cache.brushed = None;
         cache.brushed_memo.cancel();
         cache.time_brush.cancel();
@@ -1763,7 +1928,8 @@ fn waveform_view_impl<P: DataProvider>(
     // Only a real text editor, a modal/settings dialog, an open popup or
     // another pane owning the pointer suppresses them; a focused button or
     // table must not (the old `egui_wants_keyboard_input` gate did).
-    let has_templates = session.has_template_waveforms();
+    let model = session.provider.generative();
+    let has_templates = model.is_some() || session.has_template_waveforms();
     let hovered = ui.rect_contains_pointer(ui.max_rect());
     let keys_allowed = waveform_keys_allowed(
         hovered,
@@ -1791,6 +1957,42 @@ fn waveform_view_impl<P: DataProvider>(
             cache.frozen = None;
         }
     }
+    if let Some(model) = model {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut params.mode, WaveformMode::Waveforms, "spikes + mean");
+            ui.selectable_value(&mut params.mode, WaveformMode::Mean, "mean");
+            ui.selectable_value(
+                &mut params.mode,
+                WaveformMode::Templates,
+                "Sub-templates (µV)",
+            );
+            if params.mode != WaveformMode::Templates {
+                ui.checkbox(&mut cache.overlay_versions, "Overlay sub-templates")
+                    .on_hover_text("Unit-amplitude, zero-shift model waveforms in µV");
+            }
+        });
+        if params.mode == WaveformMode::Templates || cache.overlay_versions {
+            if cache
+                .versions
+                .as_ref()
+                .is_none_or(|v| v.selection != selection || v.version != session.version())
+            {
+                let cmr = cache
+                    .cfg
+                    .has_cmr()
+                    .then(|| GroupedCmr::new(nc, &cache.shanks));
+                cache.versions = Some(Box::new(VersionCache::new(session, selection, cmr, jobs)));
+                cache.frozen = None;
+            }
+            if let Some(v) = &mut cache.versions {
+                if v.controls(ui, model) {
+                    cache.frozen = None;
+                }
+            }
+        } else if cache.versions.take().is_some() {
+            cache.frozen = None;
+        }
+    }
     let mode = if params.mode == WaveformMode::Templates && !has_templates {
         WaveformMode::Waveforms
     } else {
@@ -1801,6 +2003,13 @@ fn waveform_view_impl<P: DataProvider>(
     cache.ensure(session, selection, pre, post);
     let geometry_available = geometry.len() == nc;
     params.max_channels = params.max_channels.clamp(1, nc);
+    let fit_peak = cache
+        .versions
+        .iter()
+        .flat_map(|v| &v.curves)
+        .filter(|v| v.visible)
+        .min_by_key(|v| (v.slot, std::cmp::Reverse(v.count)))
+        .and_then(|v| v.peak);
     let peak = cache
         .templates
         .first()
@@ -1808,6 +2017,7 @@ fn waveform_view_impl<P: DataProvider>(
         .and_then(|&(tid, _)| session.template_waveform(tid))
         .and_then(|w| template_peak(w, session.template_shape().2))
         .filter(|&ch| ch < nc)
+        .or(fit_peak)
         .or_else(|| cache.peak_channel(0))
         .unwrap_or(0);
     let chans = display_channels(nc, peak, geometry, shanks, params.max_channels);
@@ -1860,7 +2070,8 @@ fn waveform_view_impl<P: DataProvider>(
     // All-spike extraction starts only once the shared channel set is known,
     // so comparisons keep one four-channel layout. The worker is keyed
     // independently of the legacy sample cache used by Probe/Trace.
-    let all_source = params.source == WaveformSource::AllSpikes;
+    let fits_only = model.is_some() && mode == WaveformMode::Templates;
+    let all_source = !fits_only && params.source == WaveformSource::AllSpikes;
     if all_source {
         if let Some(jobs) = jobs {
             cache.ensure_all(session, jobs, selection, pre, post, &chans);
@@ -1901,7 +2112,7 @@ fn waveform_view_impl<P: DataProvider>(
         "raw"
     };
     let ms = pre as f32 / sr * 1000.0;
-    let window = if stored {
+    let window = if stored || model.is_some() {
         let after = post as f32 / sr * 1000.0;
         format!("−{ms:.2}/+{after:.2} ms")
     } else {
@@ -2004,7 +2215,9 @@ fn waveform_view_impl<P: DataProvider>(
     if reset_frozen.get() {
         cache.frozen = None;
     }
-    if all_source {
+    if fits_only {
+        ui.weak("Unit-amplitude fits · zero shift · counts include segment-edge events");
+    } else if all_source {
         let all = cache.all_current();
         let progress = cache.all_progress();
         let elapsed = cache
@@ -2242,40 +2455,47 @@ impl<P: DataProvider> Ctx<'_, P> {
         } else {
             0
         };
-        self.cache
-            .frozen_range(mode, nc, generation, |cache| match mode {
-                WaveformMode::Waveforms => {
-                    if all_source {
-                        if let Some(all) = cache.all_current() {
-                            return all_signed_range(all, chans, true);
-                        }
-                    }
-                    signed_range(cache, chans, nc, snippet_len, true)
+        self.cache.frozen_range(mode, nc, generation, |cache| {
+            let mut range = if mode == WaveformMode::Templates {
+                (0.0, 0.0)
+            } else {
+                let snips = mode == WaveformMode::Waveforms;
+                match cache.all_current().filter(|_| all_source) {
+                    Some(all) => all_signed_range(all, chans, snips),
+                    None => signed_range(cache, chans, nc, snippet_len, snips),
                 }
-                WaveformMode::Mean => {
-                    if all_source {
-                        if let Some(all) = cache.all_current() {
-                            return all_signed_range(all, chans, false);
-                        }
-                    }
-                    signed_range(cache, chans, nc, snippet_len, false)
-                }
-                WaveformMode::Templates => {
-                    let (_, ns, nch) = session.template_shape();
-                    let (mut lo, mut hi) = (0.0f32, 0.0f32);
-                    for &(tid, _) in cache.templates.iter().flatten() {
-                        let w = session.template_waveform(tid).unwrap_or(&[]);
-                        for row in w.chunks_exact(nch.max(1)).take(ns) {
+            };
+            if let Some(versions) = &cache.versions {
+                let (mut lo, mut hi) = (0.0f32, 0.0f32);
+                for curve in versions.curves.iter().filter(|v| v.visible) {
+                    if let Ok(samples) = &curve.samples {
+                        for row in samples.chunks_exact(nc) {
                             for &ch in chans {
-                                let v = row.get(ch).copied().unwrap_or(0.0);
-                                lo = lo.min(v);
-                                hi = hi.max(v);
+                                lo = lo.min(row[ch]);
+                                hi = hi.max(row[ch]);
                             }
                         }
                     }
-                    pad_range(lo, hi, 0.08)
                 }
-            })
+                let fit = pad_range(lo, hi, 0.08);
+                range = (range.0.min(fit.0), range.1.max(fit.1));
+            } else if mode == WaveformMode::Templates {
+                let (_, ns, nch) = session.template_shape();
+                let (mut lo, mut hi) = (0.0f32, 0.0f32);
+                for &(tid, _) in cache.templates.iter().flatten() {
+                    let w = session.template_waveform(tid).unwrap_or(&[]);
+                    for row in w.chunks_exact(nch.max(1)).take(ns) {
+                        for &ch in chans {
+                            let v = row.get(ch).copied().unwrap_or(0.0);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                    }
+                }
+                range = pad_range(lo, hi, 0.08);
+            }
+            range
+        })
     }
 
     /// Returns the channel edit a click on a box asks for.
@@ -2294,7 +2514,10 @@ impl<P: DataProvider> Ctx<'_, P> {
         } else {
             channel_peak_abs(&self.cache.means, self.nc)
         };
-        if chans.iter().all(|&c| peaks[c] <= 0.0) && self.mode != WaveformMode::Templates {
+        if self.cache.versions.is_none()
+            && self.mode != WaveformMode::Templates
+            && chans.iter().all(|&c| peaks[c] <= 0.0)
+        {
             ui.label("no waveforms in range — try expanding the selection");
             return None;
         }
@@ -2414,13 +2637,23 @@ impl<P: DataProvider> Ctx<'_, P> {
         } else {
             overlap_slot(0, present.len()).1
         };
-        let ms_px = sub_w * slot_w / (self.snippet_len as f32 - 1.0).max(1.0) * self.sr * 0.001;
+        let span_ms = (self.snippet_len as f32 - 1.0).max(1.0) * 1000.0 / self.sr;
+        let (ms, unit) = if self.session.provider.generative().is_some() {
+            ((span_ms * 0.5).min(1.0), "µV")
+        } else {
+            (1.0, "amp")
+        };
+        let ms_px = sub_w * slot_w * ms / span_ms;
         scale_bar(
             &painter,
             Pos2::new(rect.left() + 10.0, rect.bottom() - 8.0),
             ms_px,
             amp * tile_y_scale,
-            &format!("1 ms / {} amp", tick_label(amp, amp)),
+            &format!(
+                "{} ms / {} {unit}",
+                tick_label(ms, ms),
+                tick_label(amp, amp)
+            ),
             theme,
         );
 
@@ -2540,7 +2773,28 @@ impl<P: DataProvider> Ctx<'_, P> {
         // Once the full-set mean exists, show that exact mean while the
         // complete cloud is rasterized/uploaded, never a capped substitute.
         let all_raster = all.filter(|all| all.raster_complete);
+        let draw_versions = || {
+            let Some(versions) = &cache.versions else {
+                return;
+            };
+            for curve in versions.curves.iter().filter(|v| v.visible) {
+                let Ok(samples) = &curve.samples else {
+                    continue;
+                };
+                let pts = samples
+                    .chunks_exact(self.nc)
+                    .enumerate()
+                    .map(|(t, row)| map(curve.slot, t as f32 / last, row[ch]))
+                    .collect();
+                let colour = version_colour(curve.idx).gamma_multiply(fade);
+                painter.add(egui::Shape::line(pts, Stroke::new(mean_width, colour)));
+            }
+        };
         if self.mode == WaveformMode::Templates {
+            if cache.versions.is_some() {
+                draw_versions();
+                return;
+            }
             let (_, ns, nch) = self.session.template_shape();
             for (k, &ci) in present.iter().enumerate() {
                 let c = selection_colour(ci);
@@ -2785,6 +3039,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                 ));
             }
         }
+        draw_versions();
         // Hundreds of overlapping spikes saturate even at `fade`, so a veil
         // of the plot background is what makes a dimmed box read as dimmed.
         if mark.dimmed {
@@ -2924,6 +3179,18 @@ fn all_signed_range(all: &AllResult, chans: &[usize], snips: bool) -> (f32, f32)
         }
     }
     pad_range(lo, hi, 0.08)
+}
+
+#[cfg(test)]
+#[path = "../../sorrel-io/tests/support/janus.rs"]
+mod janus_fixture;
+
+#[cfg(test)]
+pub(crate) fn janus_session() -> (tempfile::TempDir, Session<sorrel_io::JanusBundleProvider>) {
+    let dir = tempfile::tempdir().unwrap();
+    janus_fixture::write_bundle(dir.path());
+    let provider = sorrel_io::JanusBundleProvider::open(dir.path()).unwrap();
+    (dir, Session::in_memory(provider))
 }
 
 #[cfg(test)]
@@ -3148,6 +3415,65 @@ pub(crate) mod test_trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn janus_version_overlay_tracks_reference_shanks_peak_and_scale() {
+        use sorrel_io::HasGeometry;
+
+        let (_dir, session) = janus_session();
+        let p = &session.provider;
+        let original = p.render_template(1).unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = WaveformCache {
+            overlay_versions: true,
+            ..Default::default()
+        };
+        let mut params = WaveformParams {
+            mode: WaveformMode::Mean,
+            source: WaveformSource::Sampled,
+            max_channels: 1,
+            ..Default::default()
+        };
+        let mut draw = |cfg, shanks: &[u32]| {
+            cache.set_preproc(p, cfg, shanks);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                waveform_view(
+                    ui,
+                    &session,
+                    &[ClusterId(1)],
+                    p.channel_positions(),
+                    shanks,
+                    &mut cache,
+                    &mut params,
+                    &FeatureLink::default(),
+                    &crate::brush::Brushes::default(),
+                    &mut Vec::new(),
+                );
+            });
+            let curve = &cache.versions.as_ref().unwrap().curves[0];
+            let samples = curve.samples.as_ref().unwrap();
+            if cfg.has_cmr() && shanks == p.channel_shanks() {
+                assert!(samples.as_chunks::<3>().0.iter().all(|row| row[2] == 0.0));
+                assert!(cache.means[0][2].iter().all(|&x| x == 0.0));
+            }
+            (
+                [samples[6], samples[7], samples[8]],
+                curve.peak,
+                cache.frozen.unwrap().3,
+            )
+        };
+        let raw = draw(TracePreproc::Off, p.channel_shanks());
+        assert_eq!((raw.0[2], raw.1), (-59.0, Some(2)));
+        assert!(raw.2 < -59.0);
+        let referenced = draw(TracePreproc::Cmr, p.channel_shanks());
+        assert_eq!(referenced.0, [5.5, -5.5, 0.0]);
+        assert!(matches!(referenced.1, Some(0 | 1)));
+        assert!(referenced.2 > -59.0);
+        let regrouped = draw(TracePreproc::Cmr, &[0, 1, 1]);
+        assert_eq!(regrouped.0, [0.0, 22.0, -22.0]);
+        assert_eq!(draw(TracePreproc::Off, &[0, 1, 1]), raw);
+        assert_eq!(p.render_template(1).unwrap(), original);
+    }
 
     #[test]
     fn ccg_brush_paints_individual_spikes_in_both_waveform_modes() {

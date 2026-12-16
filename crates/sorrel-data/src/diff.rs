@@ -10,6 +10,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sorrel_io::kilosort::{read_cluster_group_tsv, PhyLabel};
+use sorrel_io::{DataProvider, GenerativeProvider, JanusBundleProvider};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -689,9 +690,57 @@ pub fn read_disputed(path: &Path) -> Result<HashSet<u32>> {
 /// Spike units and `(unit, label)` rows of a saved curation.
 type Loaded = (Vec<u32>, Vec<(u32, PhyLabel)>);
 
-/// Load a curation saved as phy files (`spike_clusters.npy`, optional
-/// `cluster_group.tsv`) from `dir`.
-fn load_curation(dir: &Path) -> Result<Loaded> {
+/// Janus exports use Sorrel spike order. Hold the original model while
+/// comparing native inputs so a different assignment at a tie cannot silently
+/// compare one event against another.
+fn load_root(root: &Path) -> Result<(Vec<u32>, Option<Box<JanusBundleProvider>>)> {
+    if crate::open::is_janus_bundle(root) {
+        let provider = Box::new(JanusBundleProvider::open(root)?);
+        let model = provider.generative().expect("Janus model");
+        let clusters = (0..model.n_events())
+            .map(|row| model.event_for_spike(row).unwrap().unit_idx)
+            .collect();
+        return Ok((clusters, Some(provider)));
+    }
+    let path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
+    let clusters =
+        sorrel_io::npy::read_1d_u32(&path).with_context(|| format!("read {}", path.display()))?;
+    Ok((clusters, None))
+}
+
+fn load_curation(dir: &Path, root: Option<&dyn GenerativeProvider>) -> Result<Loaded> {
+    if crate::open::is_janus_bundle(dir) {
+        let root = root.context("comparing Janus bundles requires a Janus --root")?;
+        let provider = JanusBundleProvider::open(dir)?;
+        let model = provider.generative().expect("Janus model");
+        ensure!(
+            model.n_events() == root.n_events(),
+            "Janus event counts differ"
+        );
+        let mut clusters = Vec::with_capacity(root.n_events());
+        for row in 0..root.n_events() {
+            let event = root.event_for_spike(row).unwrap();
+            let candidate = model.event_for_spike(row).unwrap();
+            ensure!(
+                (event.segment_id, event.sample_index)
+                    == (candidate.segment_id, candidate.sample_index),
+                "Janus event windows differ at spike {row}"
+            );
+            let unit = if candidate.event_id == event.event_id {
+                candidate.unit_idx
+            } else {
+                let tick = event.sample_index;
+                model
+                    .event_rows(event.segment_id, tick, tick + 1)?
+                    .map(|i| model.event_for_spike(i).unwrap())
+                    .find(|e| e.event_id == event.event_id)
+                    .with_context(|| format!("missing Janus event {}", event.event_id))?
+                    .unit_idx
+            };
+            clusters.push(unit);
+        }
+        return Ok((clusters, Vec::new()));
+    }
     let clusters = sorrel_io::npy::read_1d_u32(&dir.join("spike_clusters.npy"))
         .with_context(|| format!("read {}/spike_clusters.npy", dir.display()))?;
     let tsv = dir.join("cluster_group.tsv");
@@ -711,10 +760,9 @@ pub fn diff_dirs(
     root: &Path,
     opts: &SpikeDiffOpts,
 ) -> Result<SpikeDiff> {
-    let root_path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
-    let root_clusters = sorrel_io::npy::read_1d_u32(&root_path)
-        .with_context(|| format!("read {}", root_path.display()))?;
-    let ((tc, tl), (sc, sl)) = (load_curation(truth)?, load_curation(test)?);
+    let (root_clusters, provider) = load_root(root)?;
+    let model = provider.as_deref().and_then(DataProvider::generative);
+    let ((tc, tl), (sc, sl)) = (load_curation(truth, model)?, load_curation(test, model)?);
     diff_spikes(
         &root_clusters,
         &Curation {
@@ -736,10 +784,9 @@ pub fn root_truths_dirs(
     root: &Path,
     opts: &SpikeDiffOpts,
 ) -> Result<(bool, Vec<RootTruth>)> {
-    let root_path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
-    let root_clusters = sorrel_io::npy::read_1d_u32(&root_path)
-        .with_context(|| format!("read {}", root_path.display()))?;
-    let (clusters, labels) = load_curation(truth)?;
+    let (root_clusters, provider) = load_root(root)?;
+    let model = provider.as_deref().and_then(DataProvider::generative);
+    let (clusters, labels) = load_curation(truth, model)?;
     let c = Curation {
         clusters: &clusters,
         labels: &labels,

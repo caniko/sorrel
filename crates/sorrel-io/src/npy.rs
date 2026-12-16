@@ -199,7 +199,7 @@ fn parse_shape(s: &str) -> Result<Vec<usize>> {
 /// map starts at the file head; `header.data_offset` is where the payload
 /// begins (see [`payload`]). Mapping instead of reading keeps peak memory
 /// at one copy: the decoded `Vec` is the only allocation.
-fn read_payload(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
+pub(crate) fn read_payload(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
     let header = read_header(path)?;
     if header.fortran_order {
         bail!(

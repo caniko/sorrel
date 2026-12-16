@@ -43,6 +43,10 @@ where
     F: Fn(&P::Label) -> &'static str,
 {
     ensure!(
+        session.provider.generative().is_none(),
+        "Janus bundles are read-only"
+    );
+    ensure!(
         !has_added_spikes(session.cluster_index()),
         "this session added spikes: only a save of its own phy directory rewrites the \
          per-spike arrays they need"
@@ -361,6 +365,7 @@ where
     P: DataProvider + ApplyPhyLabel,
     F: Fn(&P::Label) -> &'static str,
 {
+    ensure!(!P::READ_ONLY, "Janus bundles are read-only");
     anyhow::ensure!(
         session.journal().disk_path().is_some(),
         "{}: cannot save and seal a session backed by an in-memory journal",

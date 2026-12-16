@@ -151,6 +151,8 @@ impl SessionVisitor for Export {
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        let (Destination::New(path, _) | Destination::Append(path)) = &self.destination;
+        session.ensure_export_path(path)?;
         let session = seeded(session, seed)?;
         let p = &session.provider;
         let rate = p.exact_sample_rate()?;

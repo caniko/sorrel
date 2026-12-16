@@ -9,8 +9,9 @@
 
 use crate::distribution::amplitude_cutoff;
 use crate::drift::{amplitude_drift_correlation, longest_silent_gap_frac, presence_cv};
-use crate::metrics::{amplitude_snr, isi_violations, presence_ratio, refractory_contamination};
+use crate::metrics::{amplitude_snr, contamination_from_count, presence_ratio};
 use crate::metrics_iso::IsolationMetrics;
+use crate::refractory::SpikeSegments;
 use sorrel_io::{SampleIndex, SessionSpan};
 
 /// Per-cluster quality breakdown. All fields are bounded to `[0, 1]`
@@ -126,6 +127,27 @@ pub fn quality_breakdown(
     sample_rate: f32,
     presence_bins: usize,
 ) -> QualityBreakdown {
+    quality_breakdown_segmented(
+        spike_times,
+        spike_amplitudes,
+        refractory_samples,
+        span,
+        sample_rate,
+        presence_bins,
+        SpikeSegments::default(),
+    )
+}
+
+/// As [`quality_breakdown`], with pair boundaries in the exposed spike train.
+pub fn quality_breakdown_segmented(
+    spike_times: &[SampleIndex],
+    spike_amplitudes: &[f32],
+    refractory_samples: u64,
+    span: impl Into<SessionSpan>,
+    sample_rate: f32,
+    presence_bins: usize,
+    segments: SpikeSegments<'_>,
+) -> QualityBreakdown {
     let span = span.into();
     let n = spike_times.len();
     let spike_amplitudes = if spike_amplitudes.len() == n {
@@ -134,14 +156,19 @@ pub fn quality_breakdown(
         &[]
     };
     let exposed = span.metric_spikes(spike_times);
-    let raw_contamination =
-        refractory_contamination(&exposed, refractory_samples, &span, sample_rate);
+    let violations = segments.isi_violations(&exposed, refractory_samples);
+    let raw_contamination = contamination_from_count(
+        exposed.len(),
+        || violations,
+        refractory_samples,
+        segments.exposure(&span),
+        sample_rate,
+    );
     let raw_presence = presence_ratio(spike_times, span.clone(), presence_bins);
     let raw_gap = longest_silent_gap_frac(spike_times, span.clone());
     let raw_snr = amplitude_snr(spike_amplitudes);
     let raw_cutoff = amplitude_cutoff(spike_amplitudes, 30);
     let raw_drift = amplitude_drift_correlation(spike_times, spike_amplitudes);
-    let raw_isi_violations = isi_violations(&exposed, refractory_samples) as u32;
     let raw_presence_cv = presence_cv(spike_times, span, presence_bins);
 
     QualityBreakdown {
@@ -162,7 +189,7 @@ pub fn quality_breakdown(
         raw_snr,
         raw_amp_cutoff: raw_cutoff,
         raw_drift_corr: raw_drift,
-        raw_isi_violations,
+        raw_isi_violations: violations as u32,
         raw_presence_cv,
         n_spikes: n,
         isolation: None,

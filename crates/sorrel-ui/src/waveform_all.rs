@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sorrel_data::Session;
-use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples};
-use sorrel_render::{apply_preproc_cpu, snippet_window, TracePreproc};
+use sorrel_io::{ClusterId, DataProvider, SampleIndex};
+use sorrel_render::{extract_snippet_into, prefetch_snippets, snippet_in_bounds, TracePreproc};
 
 use crate::jobs::JobCtx;
 
@@ -463,85 +463,6 @@ impl SnipScratch {
             median: Vec::with_capacity(snippet_len),
         }
     }
-
-    /// Same window and dtype centring as `sorrel_render::extract_snippet`,
-    /// but into `self.buf` (only the post-margin samples when no preproc is
-    /// needed). Returns false when the window is short/not resident.
-    #[allow(clippy::too_many_arguments)]
-    fn extract<P: DataProvider>(
-        &mut self,
-        provider: &P,
-        t: SampleIndex,
-        pre: u32,
-        post: u32,
-        cfg: TracePreproc,
-        shanks: &[u32],
-        nc: usize,
-        snippet_len: usize,
-    ) -> bool {
-        if let Some(window) = provider.stored_snippet_window() {
-            if nc == 0 || window != (pre, post) {
-                self.buf.clear();
-                return false;
-            }
-            self.buf
-                .resize((pre as usize + post as usize + 1) * nc, 0.0);
-            if !provider.stored_snippet(t, &mut self.buf) {
-                self.buf.clear();
-                return false;
-            }
-            return true;
-        }
-        let sr = provider.sample_rate();
-        let (start, len, margin) = snippet_window(sr, t, pre, post, cfg);
-        let slice = provider.trace(start, len);
-        if nc == 0 || slice.samples.len() != len as usize * nc {
-            self.buf.clear();
-            return false;
-        }
-        let margin_values = margin as usize * nc;
-        self.buf.clear();
-        let borrow = slice.samples.borrow();
-        if cfg.is_off() {
-            // The settles-trimmed part is never used without preproc.
-            match borrow {
-                TraceSamples::I16(s) => self
-                    .buf
-                    .extend(s[margin_values..].iter().map(|&v| v as f32)),
-                TraceSamples::U16(s) => self.buf.extend(
-                    s[margin_values..]
-                        .iter()
-                        .map(|&v| v as f32 - i16::MAX as f32),
-                ),
-                TraceSamples::I32(s) => self
-                    .buf
-                    .extend(s[margin_values..].iter().map(|&v| v as f32)),
-                TraceSamples::F32(s) => self.buf.extend_from_slice(&s[margin_values..]),
-                TraceSamples::OwnedI16(v) => self
-                    .buf
-                    .extend(v[margin_values..].iter().map(|&v| v as f32)),
-                TraceSamples::OwnedF32(v) => self.buf.extend_from_slice(&v[margin_values..]),
-            }
-        } else {
-            match borrow {
-                TraceSamples::I16(s) => self.buf.extend(s.iter().map(|&v| v as f32)),
-                TraceSamples::U16(s) => self
-                    .buf
-                    .extend(s.iter().map(|&v| v as f32 - i16::MAX as f32)),
-                TraceSamples::I32(s) => self.buf.extend(s.iter().map(|&v| v as f32)),
-                TraceSamples::F32(s) => self.buf.extend_from_slice(s),
-                TraceSamples::OwnedI16(v) => self.buf.extend(v.iter().map(|&v| v as f32)),
-                TraceSamples::OwnedF32(v) => self.buf.extend_from_slice(&v),
-            }
-            apply_preproc_cpu(&mut self.buf, nc, cfg, sr, shanks);
-            if margin_values > 0 && margin_values < self.buf.len() {
-                self.buf.copy_within(margin_values.., 0);
-                let keep = self.buf.len() - margin_values;
-                self.buf.truncate(keep);
-            }
-        }
-        self.buf.len() == snippet_len * nc
-    }
 }
 
 /// Subtract each display channel's upper median. Exact same value as
@@ -638,8 +559,6 @@ fn extract_pass1_chunk<P: DataProvider>(
     valid_out: &mut [bool],
     nc: usize,
     snippet_len: usize,
-    sr: f32,
-    n_samples: u64,
     progress: &AllProgress,
     cancel: &AtomicBool,
 ) -> Pass1Chunk {
@@ -652,7 +571,7 @@ fn extract_pass1_chunk<P: DataProvider>(
             out.cancelled = true;
             return out;
         }
-        sorrel_render::prefetch_snippets(
+        prefetch_snippets(
             &session.provider,
             batch.iter().copied(),
             (key.pre, key.post),
@@ -667,26 +586,22 @@ fn extract_pass1_chunk<P: DataProvider>(
                 return out;
             }
             progress.done.fetch_add(1, Ordering::Relaxed);
-            if session.provider.stored_snippet_window().is_none() {
-                let (start, len, _) = snippet_window(sr, t, key.pre, key.post, key.cfg);
-                if t.0 < key.pre as u64 || start.0.saturating_add(len as u64) > n_samples {
-                    out.invalid += 1;
-                    out.out_of_range += 1;
-                    progress.invalid.fetch_add(1, Ordering::Relaxed);
-                    progress.out_of_range.fetch_add(1, Ordering::Relaxed);
-                    local += 1;
-                    continue;
-                }
+            if !snippet_in_bounds(&session.provider, t, (key.pre, key.post)) {
+                out.invalid += 1;
+                out.out_of_range += 1;
+                progress.invalid.fetch_add(1, Ordering::Relaxed);
+                progress.out_of_range.fetch_add(1, Ordering::Relaxed);
+                local += 1;
+                continue;
             }
-            if !scratch.extract(
+            if !extract_snippet_into(
                 &session.provider,
                 t,
                 key.pre,
                 key.post,
                 key.cfg,
                 &key.shanks,
-                nc,
-                snippet_len,
+                &mut scratch.buf,
             ) {
                 out.invalid += 1;
                 out.missing += 1;
@@ -825,8 +740,6 @@ fn run_all_emit<P: DataProvider>(
     let nc = key.n_channels as usize;
     let snippet_len = (key.pre + key.post + 1) as usize;
     let render_channels = &key.render_channels;
-    let n_samples = session.provider.n_samples().0;
-    let sr = session.provider.sample_rate();
     let mut last_repaint = Instant::now();
 
     let total: usize = key
@@ -870,8 +783,6 @@ fn run_all_emit<P: DataProvider>(
                         mask,
                         nc,
                         snippet_len,
-                        sr,
-                        n_samples,
                         progress,
                         cancel,
                     )
@@ -886,8 +797,6 @@ fn run_all_emit<P: DataProvider>(
                 valid_mask,
                 nc,
                 snippet_len,
-                sr,
-                n_samples,
                 progress,
                 cancel,
             )
@@ -1099,8 +1008,6 @@ where
 {
     let nc = key.n_channels as usize;
     let snippet_len = (key.pre + key.post + 1) as usize;
-    let n_samples = session.provider.n_samples().0;
-    let sr = session.provider.sample_rate();
     let render_channels = &key.render_channels;
     let init = || {
         (
@@ -1126,10 +1033,8 @@ where
                     &mut acc.1,
                     raster_lo,
                     raster_hi,
-                    sr,
                     nc,
                     snippet_len,
-                    n_samples,
                     progress,
                     cancel,
                 );
@@ -1152,10 +1057,8 @@ where
             &mut scratch,
             raster_lo,
             raster_hi,
-            sr,
             nc,
             snippet_len,
-            n_samples,
             progress,
             cancel,
         );
@@ -1188,10 +1091,8 @@ fn rasterize_batch_into<P: DataProvider>(
     scratch: &mut SnipScratch,
     raster_lo: f32,
     raster_hi: f32,
-    sr: f32,
     nc: usize,
     snippet_len: usize,
-    n_samples: u64,
     progress: &AllProgress,
     cancel: &AtomicBool,
 ) -> usize {
@@ -1202,7 +1103,7 @@ fn rasterize_batch_into<P: DataProvider>(
         if cancel.load(Ordering::Relaxed) {
             return drawn;
         }
-        sorrel_render::prefetch_snippets(
+        prefetch_snippets(
             &session.provider,
             batch.iter().copied(),
             (key.pre, key.post),
@@ -1215,21 +1116,14 @@ fn rasterize_batch_into<P: DataProvider>(
             if !valid_mask.get(base + offset).copied().unwrap_or(false) {
                 continue;
             }
-            if session.provider.stored_snippet_window().is_none() {
-                let (start, len, _) = snippet_window(sr, t, key.pre, key.post, key.cfg);
-                if start.0.saturating_add(len as u64) > n_samples {
-                    continue;
-                }
-            }
-            if !scratch.extract(
+            if !extract_snippet_into(
                 &session.provider,
                 t,
                 key.pre,
                 key.post,
                 key.cfg,
                 &key.shanks,
-                nc,
-                snippet_len,
+                &mut scratch.buf,
             ) {
                 continue;
             }
@@ -1383,7 +1277,7 @@ mod tests {
     use super::*;
     use crate::waveform_view::subtract_median_baseline;
     use sorrel_data::Journal;
-    use sorrel_io::TraceSlice;
+    use sorrel_io::{TraceSamples, TraceSlice};
 
     const SR: f32 = 30_000.0;
     const NC: usize = 2;
@@ -1487,6 +1381,17 @@ mod tests {
     }
 
     #[test]
+    fn janus_all_spikes_classifies_segment_edges_as_out_of_range_not_missing() {
+        let (_dir, session) = crate::waveform_view::janus_session();
+        let key = all_key(&session, &[ClusterId(0), ClusterId(1)]);
+        let progress = AllProgress::new(8, 2);
+        let result = run_all(&session, &key, &progress, &AtomicBool::new(false), None);
+        assert_eq!((result.total, result.valid, result.drawn), (8, 5, 5));
+        assert_eq!((result.out_of_range, result.missing), (3, 0));
+        assert!(!result.incomplete);
+    }
+
+    #[test]
     fn stored_snippet_extractors_agree_and_the_full_pass_includes_both_edges() {
         let (mut session, _dir) = crate::waveform_view::stored_test::session(3);
         session.provider.trace_samples = 0;
@@ -1498,11 +1403,19 @@ mod tests {
         assert!(snip.iter().skip(1).step_by(2).all(|&v| v == 0.0));
         assert!(sorrel_render::extract_snippet(p, t, 8, 23, cfg, &[]).is_none());
         assert!(sorrel_render::extract_snippet(p, SampleIndex(8), 7, 24, cfg, &[]).is_none());
-        let mut scratch = SnipScratch::new(2, 32);
-        assert!(scratch.extract(p, t, 7, 24, cfg, &[], 2, 32));
-        assert_eq!(scratch.buf, snip);
-        assert!(!scratch.extract(p, t, 8, 23, cfg, &[], 2, 32));
-        assert!(!scratch.extract(p, SampleIndex(8), 7, 24, cfg, &[], 2, 32));
+        let mut buf = Vec::new();
+        assert!(extract_snippet_into(p, t, 7, 24, cfg, &[], &mut buf));
+        assert_eq!(buf, snip);
+        assert!(!extract_snippet_into(p, t, 8, 23, cfg, &[], &mut buf));
+        assert!(!extract_snippet_into(
+            p,
+            SampleIndex(8),
+            7,
+            24,
+            cfg,
+            &[],
+            &mut buf
+        ));
 
         let mut key = all_key(&session, &[ClusterId(0)]);
         (key.pre, key.post) = crate::waveform_view::waveform_window(p);
@@ -1650,8 +1563,6 @@ mod tests {
                 &mut vec![false; times.len()],
                 NC,
                 3,
-                key.sample_rate,
-                key.n_samples,
                 &AllProgress::new(times.len(), 1),
                 &AtomicBool::new(false),
             )

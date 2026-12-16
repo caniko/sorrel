@@ -51,8 +51,12 @@ fn main(
     // Load — each thread covers two slots.
     let a0 = tid * 2u;
     let a1 = a0 + 1u;
-    shared_buf[a0] = select(PAD_SENTINEL, data[row + a0], a0 < nc);
-    shared_buf[a1] = select(PAD_SENTINEL, data[row + a1], a1 < nc);
+    // Guard the loads themselves: select evaluates both operands, including
+    // channels in the next workgroup's row or beyond the last short row.
+    shared_buf[a0] = PAD_SENTINEL;
+    shared_buf[a1] = PAD_SENTINEL;
+    if (a0 < nc) { shared_buf[a0] = data[row + a0]; }
+    if (a1 < nc) { shared_buf[a1] = data[row + a1]; }
     workgroupBarrier();
 
     // Bitonic sort on 512 elements.

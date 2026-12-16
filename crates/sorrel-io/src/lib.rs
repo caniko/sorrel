@@ -13,6 +13,8 @@ pub mod events;
 pub mod extras;
 #[cfg(feature = "native-io")]
 pub mod fsutil;
+#[cfg(feature = "native-io")]
+pub mod janus;
 pub mod kilosort;
 #[cfg(feature = "native-io")]
 pub mod ks4_rez;
@@ -50,6 +52,8 @@ pub use extras::{
     HasAmplitudes, HasGeometry, HasPcFeatures, HasQualityMetrics, HasSpikeTemplates,
     HasTemplateWaveforms, QualityMetrics,
 };
+#[cfg(feature = "native-io")]
+pub use janus::{GenerativeProvider, JanusBundleProvider};
 pub use kilosort::PhyLabel;
 #[cfg(feature = "native-io")]
 pub use kilosort::{KilosortProvider, RootView};

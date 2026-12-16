@@ -284,6 +284,25 @@ fn read_tools() -> Vec<Value> {
     ]
 }
 
+/// Curation includes tools that can write audit logs or rules without
+/// dispatching a session command. Explicit exports are guarded separately.
+fn curation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "relabel"
+            | "merge"
+            | "split"
+            | "remove_duplicates"
+            | "apply_rehome"
+            | "tag"
+            | "rules_apply"
+            | "decide"
+            | "undo"
+            | "save"
+            | "propose"
+    )
+}
+
 /// Tool catalogue (`tools/list`).
 pub fn tool_list() -> Value {
     let mut tools = read_tools();
@@ -422,12 +441,15 @@ where
     if let (Some(name), None) = (&env.client, &env.seat) {
         env.seat = Some(host.agent_joined(name.clone()));
     }
-    respond(line, |name, args| call_tool(host, env, name, args))
+    respond(line, P::READ_ONLY, |name, args| {
+        call_tool(host, env, name, args)
+    })
 }
 
 /// The JSON-RPC envelope.
 fn respond(
     line: &str,
+    read_only: bool,
     call: impl FnOnce(&str, &Value) -> Result<Value, ToolError>,
 ) -> Option<Value> {
     if line.trim().is_empty() {
@@ -450,7 +472,13 @@ fn respond(
             "serverInfo": {"name": "sorrel", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_list()})),
+        "tools/list" => {
+            let mut tools = tool_list();
+            if let (true, Value::Array(tools)) = (read_only, &mut tools) {
+                tools.retain(|t| !curation_tool(t["name"].as_str().unwrap_or_default()));
+            }
+            Ok(json!({"tools": tools}))
+        }
         "prompts/list" => Ok(prompts_list()),
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -539,6 +567,9 @@ where
     P: DataProvider + ApplyPhyLabel + HasGeometry,
     F: Fn(&P::Label) -> &'static str + Sync,
 {
+    if P::READ_ONLY && curation_tool(name) {
+        return fail("Janus bundles are read-only");
+    }
     let agent = env.agent();
     let resolved;
     let args = match args.get("candidate").and_then(Value::as_str) {

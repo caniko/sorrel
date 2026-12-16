@@ -25,6 +25,8 @@ pub mod evaluate;
 pub mod feature_oracle;
 pub mod feature_subspace;
 #[cfg(feature = "native")]
+pub mod generative;
+#[cfg(feature = "native")]
 pub mod host;
 #[cfg(feature = "native")]
 pub mod instance;
@@ -97,8 +99,8 @@ pub use journal::artifacts_hash;
 pub use journal::{baseline_hash, InMemoryJournal, Journal, JournalBackend, Record};
 #[cfg(feature = "native")]
 pub use open::{
-    journal_path, open_identity_sealed, open_journal, open_phy, open_sorting_analyzer,
-    retire_snapshot, seed_phy, JournalOpts,
+    journal_path, open_identity_sealed, open_janus, open_journal, open_phy, open_sorting_analyzer,
+    retire_snapshot, seed_janus, seed_phy, JournalOpts,
 };
 #[cfg(feature = "phy-export")]
 pub use phy_export::export_phy;

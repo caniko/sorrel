@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use eframe::egui_wgpu::RenderState;
 use sorrel_data::baseline_hash;
+use sorrel_data::open::is_janus_bundle;
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::InstanceRequest;
 use sorrel_data::{
@@ -44,6 +45,7 @@ enum Backend {
     Kilosort,
     SortingAnalyzer,
     Neuralynx,
+    Janus,
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
     Nwb,
     #[cfg(feature = "hdf5")]
@@ -454,7 +456,7 @@ enum Client {
 enum JournalCmd {
     /// Print every committed record, oldest first
     Dump {
-        /// Journal file (default name: <DATA_DIR>/sorrel.journal)
+        /// Sorrel journal file, Janus bundle directory or its curation_journal.jsonl
         #[arg(value_name = "JOURNAL")]
         path: PathBuf,
         /// Emit a JSON array instead of one record per line
@@ -491,10 +493,10 @@ enum LlmBackend {
 struct OpenArgs {
     #[command(flatten)]
     refractory: RefractoryArgs,
-    /// phy / Kilosort, SortingAnalyzer, Neuralynx .ntt, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
+    /// phy / Kilosort, SortingAnalyzer, read-only Janus bundle, Neuralynx .ntt, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
     #[arg(value_name = "DATA_DIR", required = true)]
     root: Option<PathBuf>,
-    /// kilosort | sorting-analyzer | neuralynx | nwb | rez (legacy alias: ks4-rez)
+    /// kilosort | sorting-analyzer | janus | neuralynx | nwb | rez (legacy alias: ks4-rez)
     #[arg(long, value_name = "NAME", value_parser = parse_backend)]
     backend: Option<Backend>,
     /// Raw recording (overrides params.py:dat_path, or pairs NWB units with a raw NWB)
@@ -674,6 +676,7 @@ fn parse_backend(s: &str) -> std::result::Result<Backend, String> {
     Ok(match s {
         "kilosort" | "phy" => Backend::Kilosort,
         "sorting-analyzer" | "spikeinterface" | "si" => Backend::SortingAnalyzer,
+        "janus" => Backend::Janus,
         "neuralynx" | "ntt" => Backend::Neuralynx,
         #[cfg(any(feature = "hdf5", feature = "zarr"))]
         "nwb" => Backend::Nwb,
@@ -749,6 +752,7 @@ fn detect_backend(root: &Path) -> Result<Backend> {
         sorrel_io::Backend::Neuralynx => Backend::Neuralynx,
         sorrel_io::Backend::Kilosort => Backend::Kilosort,
         sorrel_io::Backend::SortingAnalyzer => Backend::SortingAnalyzer,
+        sorrel_io::Backend::Janus => Backend::Janus,
         sorrel_io::Backend::Nwb => {
             let (enabled, feature) = if root.is_dir() {
                 (cfg!(feature = "zarr"), "zarr")
@@ -898,7 +902,13 @@ fn with_session_refractory<V: SessionVisitor>(
             );
             detected
         }
-        (Some(b), false) => b,
+        (Some(b), false) => {
+            anyhow::ensure!(
+                b == Backend::Janus || !is_janus_bundle(open.root()),
+                "Janus bundles are read-only; use --backend janus"
+            );
+            b
+        }
         (None, false) => detect_backend(open.root())?,
     };
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
@@ -918,6 +928,42 @@ fn with_session_refractory<V: SessionVisitor>(
                 .set_refractory(refractory)
                 .map_err(anyhow::Error::msg)?;
             v.visit(session, Box::new(seed_kilosort), ctx)
+        }
+        Backend::Janus => {
+            anyhow::ensure!(
+                open.journal.is_none() && !open.discard_journal,
+                "Janus bundles are read-only; --journal and --discard-journal are not supported"
+            );
+            anyhow::ensure!(
+                open.dat.is_none()
+                    && open.sample_rate.is_none()
+                    && open.n_channels.is_none()
+                    && open.dtype.is_none()
+                    && open.offset.is_none()
+                    && open.spikeglx_meta.is_none()
+                    && open.oebin.is_none(),
+                "Janus recording parameters come from the bundle; remove raw recording overrides"
+            );
+            #[cfg(any(feature = "hdf5", feature = "zarr"))]
+            anyhow::ensure!(open.nwb_series.is_none(), "--nwb-series requires NWB");
+            let mut session = sorrel_data::open_janus(open.root())?;
+            session
+                .set_refractory(refractory)
+                .map_err(anyhow::Error::msg)?;
+            if let Some(flag) = &open.sorter {
+                session.set_sorter(flag.clone());
+            }
+            let ctx = OpenCtx {
+                remote: false,
+                save_dir: open.root().to_path_buf(),
+                reseal_on_save: false,
+                positions: session.provider.channel_positions().to_vec(),
+                shanks: session.provider.channel_shanks().to_vec(),
+                metrics: Default::default(),
+                nwb_start_time: 0.0,
+                depth_source: None,
+            };
+            v.visit(session, Box::new(sorrel_data::seed_janus), ctx)
         }
         Backend::SortingAnalyzer => {
             let root = open.root().to_path_buf();
@@ -1335,10 +1381,16 @@ impl SessionVisitor for TabBuilder<'_> {
         }
     }
 
-    fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
+    fn visit<P>(self, session: Session<P>, seed: Seed<P>, mut ctx: OpenCtx<P>) -> Result<()>
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        if P::READ_ONLY {
+            // SorrelApp writes preferences on exit and uses this directory
+            // for screenshots and QC. It must never point into the bundle.
+            ctx.save_dir = janus_host_dir(self.open.root())?;
+            session.ensure_export_path(&ctx.save_dir)?;
+        }
         let events = load_events(self.open, ctx.nwb_start_time, self.remote_trials)?;
         *self.out = Some(Box::new(build_tab(
             session,
@@ -1421,6 +1473,7 @@ impl SessionVisitor for Replay {
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        anyhow::ensure!(!P::READ_ONLY, "Janus has no Sorrel journal to replay");
         let session = seeded(session, seed)?;
         std::fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
         save_to_phy(&session, &self.0, phy_label_str)?;
@@ -1522,6 +1575,7 @@ impl SessionVisitor for Apply {
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        anyhow::ensure!(self.dry_run || !P::READ_ONLY, "Janus bundles are read-only");
         use sorrel_data::CurationCommand;
         let mut session = seeded(session, seed)?;
         let current = |c: sorrel_io::ClusterId| session.label(c).unwrap_or_default().as_str();
@@ -1795,7 +1849,10 @@ fn auto_llm_journal_ok(llm: bool, discard_journal: bool) -> Result<()> {
 /// `uv run --script` reads the sidecar's PEP 723 dependencies; an explicit or
 /// platform interpreter must already have them installed.
 fn run_auto_sidecar(open: &OpenArgs, out: &Path, flags: &[String]) -> Result<()> {
-    if !matches!(open.backend, None | Some(Backend::Kilosort)) || !open.root().is_dir() {
+    if !matches!(open.backend, None | Some(Backend::Kilosort))
+        || !open.root().is_dir()
+        || is_janus_bundle(open.root())
+    {
         bail!("sorrel auto supports Kilosort/phy directories");
     }
     if open.oebin.is_some() {
@@ -2026,6 +2083,13 @@ fn describe<P: DataProvider<Label = PhyLabel>>(
         }),
         ("undo history", s.history_len().to_string()),
     ]);
+    if let Some(g) = p.generative() {
+        rows.extend([
+            ("backend", g.manifest().schema.clone()),
+            ("# segments", g.segments().len().to_string()),
+            ("# components", g.n_components().to_string()),
+        ]);
+    }
     rows
 }
 
@@ -2055,6 +2119,16 @@ fn host_dir(open: &OpenArgs) -> PathBuf {
     }
 }
 
+/// Keep the GUI's per-dataset state and host identity outside immutable inputs.
+/// Preserve the folder name for the tab label; disambiguate equal names by path.
+fn janus_host_dir(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    Ok(sorrel_data::user_dir()?
+        .join("janus")
+        .join(sorrel_data::serve::mcp_registry_id(&root, None))
+        .join(root.file_name().context("missing Janus bundle name")?))
+}
+
 fn session_host_dir(open: &OpenArgs) -> Result<PathBuf> {
     if is_remote(open.root()) {
         #[cfg(feature = "dandi")]
@@ -2063,6 +2137,11 @@ fn session_host_dir(open: &OpenArgs) -> Result<PathBuf> {
         );
         #[cfg(not(feature = "dandi"))]
         bail!("remote NWB datasets require building with --features dandi");
+    }
+    if open.backend == Some(Backend::Janus)
+        || (open.backend.is_none() && is_janus_bundle(open.root()))
+    {
+        return janus_host_dir(open.root());
     }
     Ok(host_dir(open))
 }
@@ -2251,6 +2330,10 @@ fn session_key(open: &OpenArgs) -> Result<Option<String>> {
     args.discard_journal = false;
     // Refractory flags patch a matching live session; they don't identify it.
     args.refractory = Default::default();
+    // Explicit and detected Janus opens refer to the same immutable session.
+    if args.backend == Some(Backend::Janus) && is_janus_bundle(args.root()) {
+        args.backend = None;
+    }
     // A file's name matters even through a symlink: it names its journal.
     args.root = Some(if is_dataset_directory(args.root()) {
         session_path(args.root())
@@ -2313,7 +2396,7 @@ fn remote_registry_key(_: &OpenArgs) -> Result<Option<String>> {
 /// `sorrel mcp`: bridge stdio to a running host, else serve in-process.
 fn run_mcp(open: &OpenArgs) -> Result<()> {
     if let Some(key) = session_key(open)? {
-        let dir = host_dir(open);
+        let dir = session_host_dir(open)?;
         open.refractory.configure_host(|request| {
             sorrel_data::serve::call_once_for_session(
                 &dir,
@@ -2351,10 +2434,14 @@ fn busy_hint(e: anyhow::Error) -> anyhow::Error {
 /// `sorrel run --headless`: the host and its MCP listener, no window.
 struct Headless<'a>(&'a OpenArgs, Option<String>);
 impl SessionVisitor for Headless<'_> {
-    fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
+    fn visit<P>(self, session: Session<P>, seed: Seed<P>, mut ctx: OpenCtx<P>) -> Result<()>
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
+        if P::READ_ONLY {
+            ctx.save_dir = janus_host_dir(self.0.root())?;
+            session.ensure_export_path(&ctx.save_dir)?;
+        }
         let command = if self.1.is_some() {
             format!("sorrel mcp {}", mcp_open_args(self.0)?)
         } else {
@@ -2426,6 +2513,7 @@ fn mcp_open_args(open: &OpenArgs) -> Result<String> {
             match b {
                 Backend::Kilosort => "kilosort",
                 Backend::SortingAnalyzer => "sorting-analyzer",
+                Backend::Janus => "janus",
                 Backend::Neuralynx => "neuralynx",
                 #[cfg(any(feature = "hdf5", feature = "zarr"))]
                 Backend::Nwb => "nwb",
@@ -2489,6 +2577,36 @@ fn diff_dirs(
 }
 
 fn journal_dump(path: &Path, json: bool) -> Result<()> {
+    // Inspect the producer's records, not Sorrel commands. Projected notes
+    // are not a replacement for the full journal.
+    let bundle = is_janus_bundle(path);
+    if bundle
+        || (path.file_name() == Some(OsStr::new("curation_journal.jsonl"))
+            && path.parent().is_some_and(is_janus_bundle))
+    {
+        let path = if bundle {
+            path.join("curation_journal.jsonl")
+        } else {
+            path.to_owned()
+        };
+        let records = match std::fs::File::open(&path) {
+            Ok(file) => serde_json::Deserializer::from_reader(std::io::BufReader::new(file))
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("read {}", path.display()))?,
+            Err(e) if bundle && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        if json {
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &records)?;
+            println!();
+        } else {
+            for record in records {
+                println!("{record}");
+            }
+        }
+        return Ok(());
+    }
     let records = Journal::read_only_records(path)?;
     if json {
         serde_json::to_writer_pretty(std::io::stdout().lock(), &records)?;
@@ -2509,6 +2627,7 @@ fn gpu_check() -> Result<()> {
 }
 
 fn clear_cache(root: &Path) -> Result<()> {
+    anyhow::ensure!(!is_janus_bundle(root), "Janus bundles have no Sorrel cache");
     let dataset_dir = if root.is_file() || sorrel_io::nwb::is_zarr_path(root) {
         root.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -2665,7 +2784,7 @@ fn tab_target<'a>(
     tabs: impl Iterator<Item = (&'a Path, Option<&'a str>)>,
 ) -> Result<Option<usize>> {
     let Some(key) = key else { return Ok(None) };
-    let dir = session_path(&host_dir(open));
+    let dir = session_path(&session_host_dir(open)?);
     for (i, (dataset, tab_key)) in tabs.enumerate() {
         if session_path(dataset) == dir {
             sorrel_data::serve::check_session_reuse(
@@ -2707,7 +2826,7 @@ fn tab_opener() -> Opener {
             if open.refractory.overrides().into_iter().any(|flag| flag) {
                 let configured = open.refractory.configure_host(|request| {
                     sorrel_data::serve::call_once_for_session(
-                        &host_dir(&open),
+                        &session_host_dir(&open)?,
                         key.as_deref(),
                         open.discard_journal,
                         request,
@@ -3082,7 +3201,7 @@ fn run_call(open: &OpenArgs, tool: &str, args: Option<&str>, raw: bool) -> Resul
         "params": {"name": tool, "arguments": args},
     });
     let running_reply = if let Some(key) = session_key(open)? {
-        let dir = host_dir(open);
+        let dir = session_host_dir(open)?;
         let call = |request: &serde_json::Value| {
             sorrel_data::serve::call_once_for_session(
                 &dir,
@@ -3486,6 +3605,7 @@ fn main() -> Result<()> {
                 .root
                 .as_deref()
                 .context("sorrel blind --phy-curated needs DATA_DIR")?;
+            anyhow::ensure!(!is_janus_bundle(dir), "blind requires a phy directory");
             let files =
                 sorrel_data::write_phy_curated_pair(dir, open.dat.as_deref(), &input, &truth)?;
             println!(

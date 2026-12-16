@@ -71,6 +71,10 @@ where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str,
 {
+    anyhow::ensure!(
+        session.provider.generative().is_none(),
+        "Janus bundles are read-only"
+    );
     let doc = curation_document(session, label_str);
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)

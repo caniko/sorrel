@@ -505,6 +505,32 @@ impl ClusterIndex {
         self.similar_templates = provider.similar_templates().to_vec();
     }
 
+    /// Janus stores spline coefficients, not voltage samples. Use the same
+    /// zero-shift, unit-amplitude rendering as the generative views.
+    #[cfg(feature = "native")]
+    pub(crate) fn seed_janus_waveforms(
+        &mut self,
+        model: &dyn sorrel_io::GenerativeProvider,
+    ) -> anyhow::Result<()> {
+        let versions = model.template_versions();
+        let samples = model.template_window().n_samples;
+        let channels = model.manifest().n_channels as usize;
+        let stride = samples * channels;
+        let mut waveforms: std::sync::Arc<[f32]> =
+            std::iter::repeat_n(0.0, versions.len() * stride).collect();
+        let dst = std::sync::Arc::get_mut(&mut waveforms).unwrap();
+        for (version, row) in versions.iter().zip(dst.chunks_exact_mut(stride)) {
+            let rendered = model.render_template(version.template_version_idx)?;
+            anyhow::ensure!(rendered.len() == stride, "invalid Janus template shape");
+            for (slot, sample) in row.iter_mut().zip(rendered) {
+                *slot = sample as f32;
+            }
+        }
+        self.template_waveforms = waveforms;
+        self.template_shape = (versions.len(), samples, channels);
+        Ok(())
+    }
+
     /// Flat `(n_templates, n_samples, n_channels)` template buffer. Empty
     /// when not seeded.
     #[inline]
