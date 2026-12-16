@@ -23,7 +23,7 @@
 //! surface and is deliberately out of scope.
 
 use crate::brief::{render_brief, rle, BriefOpts};
-use crate::command::{Actor, CurationCommand, Method};
+use crate::command::{Actor, CommandClass, CurationCommand, Method};
 use crate::host::{AgentPolicy, HostEvent, SessionHost};
 use crate::proposals::{self, Action, Proposal, Source};
 use crate::qc_export::{collect_qc_rows_with, QcRow};
@@ -36,7 +36,7 @@ use crate::session::{ApplyPhyLabel, Session};
 use crate::suggest::{
     rank_merge_candidates, rank_split_candidates, MergeCandidate, SplitCandidate, SuggestConfig,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sorrel_io::{ClusterId, DataProvider, HasGeometry};
 use std::io::{BufRead, Read, Write};
@@ -142,6 +142,7 @@ pub struct Env<'a, F> {
     pub save_dir: &'a Path,
     pub reseal_on_save: bool,
     pub label_str: F,
+    one_shot: bool,
     ui: Option<Arc<Ui>>,
     events: Option<Receiver<HostEvent>>,
     /// Listed among the host's agents once `initialize` named the client.
@@ -167,6 +168,7 @@ impl<'a, F> Env<'a, F> {
             save_dir,
             reseal_on_save,
             label_str,
+            one_shot: false,
             ui: None,
             events: None,
             seat: None,
@@ -177,6 +179,12 @@ impl<'a, F> Env<'a, F> {
             client: None,
             own: Default::default(),
         }
+    }
+
+    /// The local host will be dropped after this request, before any explicit save.
+    pub fn one_shot(mut self) -> Self {
+        self.one_shot = true;
+        self
     }
 
     /// Give `select` / `selection` a GUI to act on.
@@ -223,10 +231,7 @@ impl<'a, F> Env<'a, F> {
         }
     }
 
-    fn capture_client(&mut self, line: &str) {
-        let Ok(req) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+    fn capture_client(&mut self, req: &Value) {
         if req["method"] == "initialize" {
             if let Some(name) = req
                 .pointer("/params/clientInfo/name")
@@ -249,18 +254,35 @@ pub fn actor_name(a: &Actor) -> &str {
     }
 }
 
-fn read_tools() -> Vec<Value> {
+fn read_tools(janus: bool) -> Vec<Value> {
     let cluster = json!({"type": "object", "properties": {"cluster": {"type": "integer"}}, "required": ["cluster"]});
-    let limit = |d: u32| json!({"type": "object", "properties": {"limit": {"type": "integer", "default": d}}});
-    vec![
-        json!({"name": "list_clusters", "description": "Compact TSV of clusters (id n label tags origin parents note; - = empty); optional label filter and tag-prefix filter (\"review:\" = the review queue). For evidence use brief",
+    let mut tools = vec![
+        json!({"name": "list_clusters", "description": if janus {
+            "TSV of active clusters. Use id for metrics and GUI selection, unit_idx for Janus commands. Optional label and tag-prefix filters."
+        } else {
+            "Compact TSV of clusters (id n label tags origin parents note; - = empty); optional label filter and tag-prefix filter (\"review:\" = the review queue). For evidence use brief"
+        },
          "inputSchema": {"type": "object", "properties": {"label": {"type": "string"}, "tag": {"type": "string"}}}}),
-        json!({"name": "refractory", "description": "Get current and default refractory periods in milliseconds, or set any supplied values. Changes what metrics, brief, suggest, eval and probe use for the whole session, including the human's GUI when attached. Not persisted.",
+        json!({"name": "refractory", "description": if janus {
+            "Get or set session refractory periods in milliseconds for metrics and suggestions. Not persisted."
+        } else {
+            "Get current and default refractory periods in milliseconds, or set any supplied values. Changes what metrics, brief, suggest, eval and probe use for the whole session, including the human's GUI when attached. Not persisted."
+        },
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "fixed_ms": {"type": "number"}, "sweep_min_ms": {"type": "number", "description": "Exclusive lower bound"},
                 "sweep_max_ms": {"type": "number", "description": "Inclusive upper bound"}, "sweep_step_ms": {"type": "number"}}}}),
-        json!({"name": "metrics", "description": "Quality metrics of one cluster as JSON (same columns as cluster_qc.tsv, plus refractory settings). srp_contamination is a nominal 90% upper limit on contamination from the sliding-RP test; null means not confirmed at or below 35% (too few spikes or heavier contamination), so never treat null as clean. rpv_post_* is a contamination posterior at the fixed window (flat prior): read [lo95, hi95], not the mean alone; lo95 > x is evidence of contamination if contaminating spikes are diffuse (Poisson) and the fixed window is no longer than the unit's refractory period; a wide interval from near 0 is too little data. brief level 2 gives the same numbers for many units at once, quantised",
+        json!({"name": "metrics", "description": if janus {
+            "Quality metrics and refractory settings for a cluster id from list_clusters."
+        } else {
+            "Quality metrics of one cluster as JSON (same columns as cluster_qc.tsv, plus refractory settings). srp_contamination is a nominal 90% upper limit on contamination from the sliding-RP test; null means not confirmed at or below 35% (too few spikes or heavier contamination), so never treat null as clean. rpv_post_* is a contamination posterior at the fixed window (flat prior): read [lo95, hi95], not the mean alone; lo95 > x is evidence of contamination if contaminating spikes are diffuse (Poisson) and the fixed window is no longer than the unit's refractory period; a wide interval from near 0 is too little data. brief level 2 gives the same numbers for many units at once, quantised"
+        },
          "inputSchema": cluster}),
+    ];
+    if janus {
+        return tools;
+    }
+    let limit = |d: u32| json!({"type": "object", "properties": {"limit": {"type": "integer", "default": d}}});
+    tools.extend([
         json!({"name": "suggest", "description": "Merge components and split candidates for the current curation, each with a handle (m<k>, s<cluster>.<k>) and a one-line counterfactual; pass the handle as candidate to split/propose/eval",
          "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "brief", "description": "Token-lean text review of the whole sort: header (population quantiles, flag legend), ledger of flagged units, and with level 2 or clusters per-unit cards (metrics, ACG/amplitude SAX strings, auto evidence). Numbers are quantised so flag decisions match the raw metrics. Level 3 adds relations: one line per merge component (handle m<k>) and split candidate (handle s<cluster>.<k>) with the counterfactual metrics of the result; act on them by handle (split/propose {candidate}), never by spike index",
@@ -281,7 +303,38 @@ fn read_tools() -> Vec<Value> {
          "inputSchema": {"type": "object", "properties": {"q": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}, "required": ["q"]}}),
         json!({"name": "eval", "description": "Counterfactual of a merge or split without applying it: per-part and merged contamination, presence and cutoff, plus per-pair CCG dip/synchrony z and amplitude KS. {merge:[ids]} tests any merge; {candidate:\"s12.1\"|\"m3\"} a handle from brief level 3 or suggest",
          "inputSchema": {"type": "object", "properties": {"merge": {"type": "array", "items": {"type": "integer"}}, "candidate": {"type": "string"}}}}),
-    ]
+    ]);
+    tools
+}
+
+const JANUS_PAGE_SIZE: usize = 50;
+const JANUS_PAGE_MAX: usize = 500;
+
+fn add_janus_tools(tools: &mut Vec<Value>) {
+    let empty = json!({"type": "object", "properties": {}});
+    let page = json!({"type": "object", "properties": {
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": JANUS_PAGE_MAX, "default": JANUS_PAGE_SIZE}
+    }});
+    tools.extend([
+        json!({"name": "components", "description": "Janus component summaries by component_id. Bounds are half-open segment-local samples. Use alternatives for fits, active events and rejected seeds.",
+            "inputSchema": page}),
+        json!({"name": "alternatives", "description": "One Janus component with selected_alternative_idx, alternatives, rejected seeds and active_events. Only replayable alternatives with a score can be selected; an empty fit is silence.",
+            "inputSchema": {"type": "object", "properties": {"component_id": {"type": "integer"}}, "required": ["component_id"]}}),
+        json!({"name": "events", "description": "Active Janus events in segment, sample, event_id order, including isolated events (component_id -1). Preserve signed 64-bit IDs exactly.",
+            "inputSchema": page}),
+        json!({"name": "notes", "description": "Current Janus notes with target IDs and journal provenance.", "inputSchema": empty}),
+        json!({"name": "pending", "description": "Deferred physical requests on the applied Janus journal path. These do not modify active events.", "inputSchema": empty}),
+        json!({"name": "suggest", "description": "Ranked generative suggestions for the active Janus model.", "inputSchema": empty}),
+        json!({"name": "apply_command", "description": "Apply one undoable Janus v1 command in memory; save_journal persists it. Preserve signed 64-bit IDs. Physical requests are deferred, not fitted. Requires direct mode.",
+            "inputSchema": {"type": "object", "required": ["kind", "payload"], "properties": {
+                "kind": {"type": "string", "description": "PascalCase command name or snake_case alias (also label, merge, split)."},
+                "payload": {"type": "object", "description": "LabelUnit {unit_idx,label:good|mua|noise|unsorted}; MergeUnits {source_unit_idxs,target_unit_idx}; SplitUnit {source_unit_idx,event_ids,new_unit_idx}; SelectAlternative {component_id,alt_idx}; ResolveDuplicate {component_id,keep_event_ids,drop_event_ids,mode:single_unit|superposition} (exact disjoint active partition); SetNote {target_kind:unit|component|event,target_id,text}; PromoteAbstention {component_id,rejected_seed_id,target_unit_idx}; RequestRescueSpike {segment_id,sample_index (segment-local),channel_hint (nullable),target_unit_idx}; RequestDeleteEvent {event_id}; ApplyRefitPatch {refit_id,component_id (nullable),replaced_event_ids,new_events,new_residual_l2,patch_sha256}."}
+            }}}),
+        json!({"name": "undo", "description": "Undo the last Janus command in memory. Requires direct mode.", "inputSchema": empty}),
+        json!({"name": "redo", "description": "Redo an undone Janus command in memory. Requires direct mode.", "inputSchema": empty}),
+        json!({"name": "save_journal", "description": "Explicitly save the applied Janus curation journal. Requires direct mode.", "inputSchema": empty}),
+    ]);
 }
 
 /// Curation includes tools that can write audit logs or rules without
@@ -303,9 +356,7 @@ fn curation_tool(name: &str) -> bool {
     )
 }
 
-/// Tool catalogue (`tools/list`).
-pub fn tool_list() -> Value {
-    let mut tools = read_tools();
+fn add_curation_tools(tools: &mut Vec<Value>) {
     tools.extend([
         json!({"name": "relabel", "description": "Set a cluster's label (good | mua | noise | unsorted); journaled and undoable. Queued as a proposal instead when the human chose propose-only",
          "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "label": {"type": "string"}}, "required": ["cluster", "label"]}}),
@@ -335,6 +386,22 @@ pub fn tool_list() -> Value {
             "confidence": {"type": "number"},
             "reasons": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
           "required": ["action", "confidence", "reasons"]}}),
+    ]);
+}
+
+/// Catalogue without an open session (the classical tools).
+pub fn tool_list() -> Value {
+    session_tools(false, false)
+}
+
+fn session_tools(janus: bool, read_only: bool) -> Value {
+    let mut tools = read_tools(janus);
+    if janus {
+        add_janus_tools(&mut tools);
+    } else if !read_only {
+        add_curation_tools(&mut tools);
+    }
+    tools.extend([
         json!({"name": "select", "description": "Move the human's GUI selection to these clusters so they see what you are discussing (needs the GUI)",
          "inputSchema": {"type": "object", "properties": {"clusters": {"type": "array", "items": {"type": "integer"}}}, "required": ["clusters"]}}),
         json!({"name": "selection", "description": "The clusters the human has selected in the GUI right now (needs the GUI)",
@@ -437,34 +504,24 @@ where
     P: DataProvider + ApplyPhyLabel + HasGeometry,
     F: Fn(&P::Label) -> &'static str + Sync,
 {
-    env.capture_client(line);
-    if let (Some(name), None) = (&env.client, &env.seat) {
-        env.seat = Some(host.agent_joined(name.clone()));
-    }
-    respond(line, P::READ_ONLY, |name, args| {
-        call_tool(host, env, name, args)
-    })
-}
-
-/// The JSON-RPC envelope.
-fn respond(
-    line: &str,
-    read_only: bool,
-    call: impl FnOnce(&str, &Value) -> Result<Value, ToolError>,
-) -> Option<Value> {
     if line.trim().is_empty() {
         return None;
     }
-    let req: Value = match serde_json::from_str(line) {
+    let mut req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(rpc_error(Value::Null, -32700, &e.to_string())),
     };
+    env.capture_client(&req);
+    if let (Some(name), None) = (&env.client, &env.seat) {
+        env.seat = Some(host.agent_joined(name.clone()));
+    }
+    let mut params = req.get_mut("params").map(Value::take).unwrap_or_default();
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
     if id.is_null() {
         return None; // notification (e.g. notifications/initialized)
     }
+    let janus = || host.read().provider.generative().is_some();
     let reply = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -472,18 +529,13 @@ fn respond(
             "serverInfo": {"name": "sorrel", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => {
-            let mut tools = tool_list();
-            if let (true, Value::Array(tools)) = (read_only, &mut tools) {
-                tools.retain(|t| !curation_tool(t["name"].as_str().unwrap_or_default()));
-            }
-            Ok(json!({"tools": tools}))
-        }
+        "tools/list" => Ok(json!({"tools": session_tools(janus(), P::READ_ONLY)})),
+        "prompts/list" if janus() => Ok(json!({"prompts": []})),
         "prompts/list" => Ok(prompts_list()),
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             match name {
-                "review" | "triage" => review_prompt()
+                "review" | "triage" if !janus() => review_prompt()
                     .map(|text| {
                         json!({"description": "Review a spike sort", "messages": [{"role": "user",
                             "content": {"type": "text", "text": text}}]})
@@ -493,9 +545,12 @@ fn respond(
             }
         }
         "tools/call" => {
+            let args = params
+                .get_mut("arguments")
+                .map(Value::take)
+                .unwrap_or_else(|| json!({}));
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call(name, &args) {
+            match call_tool(host, env, name, args) {
                 Ok(content) => Ok(json!({"content": content, "isError": false})),
                 Err(ToolError::Unknown) => Err((-32601, format!("unknown tool {name}"))),
                 Err(ToolError::Failed(msg)) => {
@@ -557,19 +612,164 @@ fn check<P: DataProvider>(session: &Session<P>, c: u32) -> Result<ClusterId, Too
     }
 }
 
+fn janus_page(args: &Value, total: usize) -> Result<std::ops::Range<usize>, ToolError> {
+    let integer = |key| args.get(key).map(|_| arg_u32(args, key)).transpose();
+    let offset = integer("offset")?.unwrap_or(0) as usize;
+    let limit = integer("limit")?.map_or(JANUS_PAGE_SIZE, |v| v as usize);
+    if !(1..=JANUS_PAGE_MAX).contains(&limit) {
+        return fail(format!("limit must be in 1..={JANUS_PAGE_MAX}"));
+    }
+    Ok(offset..total.min(offset.saturating_add(limit)))
+}
+
+fn call_janus_read<P: DataProvider>(
+    session: &Session<P>,
+    model: &dyn sorrel_io::GenerativeProvider,
+    name: &str,
+    args: &Value,
+) -> Result<Value, ToolError> {
+    let event = |row| model.event(row).context("missing active Janus event");
+    Ok(match name {
+        "components" => {
+            let total = model.n_components();
+            let page = janus_page(args, total)?;
+            let mut components = Vec::with_capacity(page.len());
+            for id in page {
+                let c = model.component(id as i64)?;
+                components.push(json!({
+                    "component_id": c.component_id, "segment_id": c.segment_id,
+                    "t_start": c.t_start, "t_stop": c.t_stop, "status": c.status,
+                    "ambiguity_margin": c.ambiguity_margin,
+                    "unexplained_residual_energy": c.unexplained_residual_energy,
+                    "n_primary_seeds": c.n_primary_seeds,
+                    "selected_alternative_idx": c.selected_alternative_idx,
+                    "n_alternatives": c.alternatives.len(), "n_rejected": c.rejected.len(),
+                }));
+            }
+            let mut out = json!({"total": total});
+            out["components"] = Value::Array(components);
+            text(out)
+        }
+        "alternatives" => {
+            let id = args["component_id"]
+                .as_i64()
+                .context("missing or invalid integer component_id")?;
+            let c = model.component(id)?;
+            // The chosen fit need not match the live partition after duplicate resolution.
+            let mut active = Vec::new();
+            let bounds = c.event_bounds();
+            for row in model.event_rows(c.segment_id, bounds.start, bounds.end)? {
+                let e = event(row)?;
+                if e.component_id == id {
+                    active.push(e);
+                }
+            }
+            let mut out = json!(c);
+            out["active_events"] = json!(active);
+            text(out)
+        }
+        "events" => {
+            let total = model.n_events();
+            let events = janus_page(args, total)?
+                .map(event)
+                .collect::<Result<Vec<_>>>()?;
+            text(json!({"total": total, "events": events}))
+        }
+        "notes" => text(json!({"notes": session.bundle_notes()})),
+        "pending" => {
+            let pending: Vec<_> = session
+                .bundle_records()
+                .iter()
+                .filter(|r| r.class == CommandClass::Physical)
+                .collect();
+            text(json!({"pending": pending}))
+        }
+        "suggest" => text(json!({"generative": crate::generative::suggest(session)?})),
+        _ => return Err(ToolError::Unknown),
+    })
+}
+
+fn call_janus_edit<P: DataProvider + ApplyPhyLabel, F>(
+    host: &SessionHost<P>,
+    env: &mut Env<F>,
+    name: &str,
+    mut args: Value,
+) -> Result<Value, ToolError> {
+    if env.one_shot {
+        return fail(format!(
+            "`sorrel call` requires a running host for Janus `{name}`. \
+             Use `sorrel mcp DIR` and call `save_journal` in the same session, \
+             or run `sorrel apply DIR --curation FILE --save`."
+        ));
+    }
+    let cmd = match name {
+        "save_journal" => {
+            let mut session = host.write();
+            refuse_if_propose_only(host)?;
+            session.save_bundle_journal()?;
+            return Ok(text(json!({"ok": true, "version": session.version()})));
+        }
+        "undo" => CurationCommand::Undo,
+        "redo" => CurationCommand::Redo,
+        "apply_command" => {
+            let payload = args.get_mut("payload").context("missing payload")?.take();
+            let kind = args["kind"]
+                .as_str()
+                .context("missing string argument kind")?;
+            crate::bundle::decode_command(kind, payload)?
+        }
+        _ => return Err(ToolError::Unknown),
+    };
+    let class = cmd.class();
+    let event = host
+        .apply_built(env.agent(), |_| {
+            refuse_if_propose_only(host)?;
+            Ok(Some(cmd))
+        })?
+        .expect("Janus edits always supply a command");
+    let ev = env.mine(event);
+    let mut reply = json!({"ok": true, "version": ev.version, "node": ev.node,
+        "change": ev.desc, "clusters": ev.clusters});
+    if name == "apply_command" {
+        reply["class"] = json!(class);
+        reply["deferred"] = json!(class == CommandClass::Physical);
+    }
+    Ok(text(reply))
+}
+
 fn call_tool<P, F>(
     host: &SessionHost<P>,
     env: &mut Env<F>,
     name: &str,
-    args: &Value,
+    args: Value,
 ) -> Result<Value, ToolError>
 where
     P: DataProvider + ApplyPhyLabel + HasGeometry,
     F: Fn(&P::Label) -> &'static str + Sync,
 {
+    if !matches!(
+        name,
+        "list_clusters" | "metrics" | "refractory" | "select" | "selection" | "export_phy"
+    ) {
+        let session = host.read();
+        if let Some(model) = session.provider.generative() {
+            if !args.is_object() {
+                return fail("expected Janus tool arguments to be an object");
+            }
+            if matches!(name, "apply_command" | "save_journal" | "undo" | "redo") {
+                drop(session);
+                return call_janus_edit(host, env, name, args);
+            }
+            if curation_tool(name) {
+                return fail("use apply_command or save_journal for Janus curation");
+            }
+            return call_janus_read(&session, model, name, &args);
+        }
+    }
     if P::READ_ONLY && curation_tool(name) {
         return fail("Janus bundles are read-only");
     }
+    let args = &args;
     let agent = env.agent();
     let resolved;
     let args = match args.get("candidate").and_then(Value::as_str) {
@@ -1545,6 +1745,10 @@ where
                 }
             };
             let mut out = String::from("id\tn\tlabel\ttags\torigin\tparents\tnote");
+            let janus = session.provider.generative().is_some();
+            if janus {
+                out += "\tunit_idx";
+            }
             for c in (0..session.n_clusters()).map(ClusterId) {
                 let n = session.spike_times(c).len();
                 let Some(label) = session.label(c).map(|l| label_str(&l)) else {
@@ -1576,6 +1780,13 @@ where
                     dash(parents),
                     dash(session.note(c).to_string()),
                 );
+                if janus {
+                    use std::fmt::Write;
+                    let unit = session
+                        .janus_unit_idx(c)
+                        .context("missing Janus unit_idx")?;
+                    write!(out, "\t{unit}").unwrap();
+                }
             }
             json!([{"type": "text", "text": out}])
         }
@@ -2664,6 +2875,286 @@ mod tests {
 
     fn payload(reply: &Value) -> Value {
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn janus_label(label: &sorrel_io::PhyLabel) -> &'static str {
+        label.as_str()
+    }
+
+    #[test]
+    fn janus_rpc_discovery_and_direct_calls_are_capability_scoped() {
+        let (dir, session) = crate::raw_waveform::janus_session();
+        let host = SessionHost::new(session);
+        let mut env = Env::new(dir.path(), false, janus_label);
+        let list = rpc(1, "tools/list", json!({}));
+        let reply = handle_line(&host, &mut env, &list).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let janus_only = [
+            "components",
+            "alternatives",
+            "events",
+            "notes",
+            "pending",
+            "apply_command",
+            "save_journal",
+            "redo",
+        ];
+        for name in janus_only.into_iter().chain(["suggest", "undo"]) {
+            assert!(tools.iter().any(|t| t["name"] == name), "{name}");
+        }
+        let apply = tools.iter().find(|t| t["name"] == "apply_command").unwrap();
+        assert_eq!(apply["inputSchema"]["required"], json!(["kind", "payload"]));
+        for name in ["propose", "rules_apply", "decide", "split", "save"] {
+            assert!(!tools.iter().any(|t| t["name"] == name));
+            let reply = handle_line(&host, &mut env, &call(2, name, json!({}))).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+        }
+        assert!(!dir.path().join(".sorrel").exists());
+        host.set_policy(AgentPolicy::ProposeOnly);
+        let reply = handle_line(&host, &mut env, &call(3, "suggest", json!({}))).unwrap();
+        let suggestions = payload(&reply);
+        assert!(suggestions["generative"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| { s["kind"] == "ambiguous_component" && s["evidence"]["component_id"] == 0 }));
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = SessionHost::new(mock_session(dir.path()));
+        let mut env = Env::new(dir.path(), false, label);
+        let reply = handle_line(&host, &mut env, &list).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "propose"));
+        for name in janus_only {
+            assert!(!tools.iter().any(|t| t["name"] == name));
+            let reply = handle_line(&host, &mut env, &call(4, name, json!({}))).unwrap();
+            assert_eq!(reply["error"]["code"], -32601, "{reply}");
+        }
+    }
+
+    #[test]
+    fn janus_rpc_alternatives_follow_edits_and_publish_once() {
+        let (dir, session) = crate::raw_waveform::janus_session();
+        let host = SessionHost::new(session);
+        let mut env = Env::new(dir.path(), false, janus_label).subscribe(&host);
+        let mut observer = Env::new(dir.path(), false, janus_label).subscribe(&host);
+        let init = rpc(1, "initialize", json!({"clientInfo": {"name": "reviewer"}}));
+        handle_line(&host, &mut env, &init).unwrap();
+        let mut run = |name: &str, args| {
+            let reply = handle_line(&host, &mut env, &call(2, name, args)).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            payload(&reply)
+        };
+        let page = run("components", json!({"offset": 2, "limit": 1}));
+        assert_eq!(page["total"], 4);
+        assert_eq!(page["components"].as_array().unwrap().len(), 1);
+        assert_eq!(page["components"][0]["component_id"], 2);
+        assert_eq!(page["components"][0]["segment_id"], 1);
+        let first = json!({"component_id": 0});
+        let before = run("alternatives", first.clone());
+        assert_eq!(before["active_events"][0]["event_id"], 101);
+        assert_eq!(before["active_events"][1]["event_id"], 102);
+        let alt = &before["alternatives"][1];
+        let edit = run(
+            "apply_command",
+            json!({"kind": "select_alternative", "payload": {
+                "component_id": alt["component_id"], "alt_idx": alt["alt_idx"]
+            }}),
+        );
+        let messages = observer.notifications();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["params"]["data"]["actor"], "reviewer");
+        assert_eq!(messages[0]["params"]["data"]["version"], edit["version"]);
+        let after = run("alternatives", first.clone());
+        assert_eq!(after["selected_alternative_idx"], 1);
+        assert_eq!(after["active_events"].as_array().unwrap().len(), 1);
+        assert_eq!(after["active_events"][0]["event_id"], 1001);
+        assert_eq!(run("events", json!({}))["total"], 7);
+        run("undo", json!({}));
+        assert_eq!(run("alternatives", first.clone()), before);
+        run("redo", json!({}));
+        assert_eq!(run("alternatives", first), after);
+        assert!(
+            env.notifications().is_empty(),
+            "own edits are already in replies"
+        );
+    }
+
+    #[test]
+    fn janus_rpc_keeps_wire_units_distinct_from_dense_clusters() {
+        let (dir, session) = crate::raw_waveform::janus_session();
+        let host = SessionHost::new(session);
+        let mut env = Env::new(dir.path(), false, janus_label);
+        let mut run = |name: &str, args| {
+            let reply = handle_line(&host, &mut env, &call(1, name, args)).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            reply
+        };
+        run(
+            "apply_command",
+            json!({"kind": "split", "payload": {
+                "source_unit_idx": 0, "event_ids": [102], "new_unit_idx": 70
+            }}),
+        );
+        run(
+            "apply_command",
+            json!({"kind": "label", "payload": {"unit_idx": 70, "label": "good"}}),
+        );
+        let list = texts(&run("list_clusters", json!({"label": "good"})));
+        let row = list.lines().nth(1).unwrap();
+        assert!(
+            row.starts_with("2\t1\tgood\t") && row.ends_with("\t70"),
+            "{list}"
+        );
+        let component = payload(&run("alternatives", json!({"component_id": 0})));
+        assert_eq!(component["active_events"][1]["unit_idx"], 70);
+        assert_eq!(component["alternatives"][0]["events"][1]["unit_idx"], 0);
+        run(
+            "apply_command",
+            json!({"kind": "merge", "payload": {
+                "source_unit_idxs": [70], "target_unit_idx": 0
+            }}),
+        );
+        run(
+            "apply_command",
+            json!({"kind": "ResolveDuplicate", "payload": {
+                "component_id": 0, "keep_event_ids": [102], "drop_event_ids": [101], "mode": "single_unit"
+            }}),
+        );
+        let resolved = payload(&run("alternatives", json!({"component_id": 0})));
+        assert!(resolved["selected_alternative_idx"].is_null());
+        assert_eq!(resolved["active_events"].as_array().unwrap().len(), 1);
+        assert_eq!(resolved["active_events"][0]["event_id"], 102);
+        assert_eq!(resolved["active_events"][0]["unit_idx"], 0);
+    }
+
+    #[test]
+    fn janus_rpc_notes_and_deferred_requests_keep_exact_ids_and_save_only_on_request() {
+        const ID: i64 = 9_007_199_254_740_993;
+        let (dir, session) = crate::raw_waveform::janus_session();
+        let journal = dir.path().join("curation_journal.jsonl");
+        let notes = dir.path().join("notes.jsonl");
+        let original = std::fs::read(&journal).unwrap();
+        let original_notes = std::fs::read(&notes).unwrap();
+        let host = SessionHost::new(session);
+        let mut env = Env::new(dir.path(), false, janus_label);
+        let mut run = |name: &str, args| {
+            let reply = handle_line(&host, &mut env, &call(1, name, args)).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            payload(&reply)
+        };
+        let events = run("events", json!({}));
+        assert_eq!(events["events"][2]["event_id"], ID);
+        assert_eq!(events["events"][2]["component_id"], -1);
+        run(
+            "apply_command",
+            json!({"kind": "SetNote", "payload": {
+                "target_kind": "event", "target_id": ID, "text": "inspect this fit"
+            }}),
+        );
+        let live = run("notes", json!({}));
+        let note = live["notes"].as_array().unwrap().last().unwrap();
+        assert_eq!(note["target_id"], ID);
+        assert_eq!(note["journal"]["author"], "agent");
+        let edit = run(
+            "apply_command",
+            json!({"kind": "RequestDeleteEvent", "payload": {"event_id": ID}}),
+        );
+        assert_eq!(edit["deferred"], true);
+        assert_eq!(run("events", json!({})), events);
+        let deferred = run("pending", json!({}));
+        assert_eq!(deferred["pending"][0]["payload"]["event_id"], ID);
+        run("undo", json!({}));
+        assert_eq!(run("pending", json!({}))["pending"], json!([]));
+        run("redo", json!({}));
+        for (kind, payload) in [
+            (
+                "PromoteAbstention",
+                json!({"component_id": 3, "rejected_seed_id": 41, "target_unit_idx": 1}),
+            ),
+            (
+                "RequestRescueSpike",
+                json!({"segment_id": 1, "sample_index": 0, "channel_hint": null, "target_unit_idx": 0}),
+            ),
+            (
+                "ApplyRefitPatch",
+                json!({
+                    "refit_id": "trial", "component_id": null, "replaced_event_ids": [503],
+                    "new_events": [{"event_id": -ID, "segment_id": 1, "sample_index": 7168,
+                        "fractional_offset": 0.0, "amplitude_rel": 1.0, "unit_idx": 1, "template_version_idx": 1}],
+                    "new_residual_l2": 1.0, "patch_sha256": "ab".repeat(32)
+                }),
+            ),
+        ] {
+            let edit = run("apply_command", json!({"kind": kind, "payload": payload}));
+            assert_eq!(edit["deferred"], true, "{kind}");
+        }
+        assert_eq!(run("events", json!({})), events);
+        let pending = run("pending", json!({}));
+        assert_eq!(
+            pending["pending"][3]["payload"]["new_events"][0]["event_id"],
+            -ID
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        assert_eq!(std::fs::read(&notes).unwrap(), original_notes);
+        run("save_journal", json!({}));
+        run("undo", json!({}));
+        let refused = handle_line(&host, &mut env, &call(2, "save_journal", json!({}))).unwrap();
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let mut reopened = crate::open_janus(dir.path()).unwrap();
+        crate::seed_janus(&mut reopened).unwrap();
+        assert_eq!(reopened.bundle_notes().last().unwrap().target_id, ID);
+        let patch = &reopened.bundle_records().last().unwrap().payload;
+        assert_eq!(patch["new_events"][0]["event_id"], -ID);
+        assert_eq!(reopened.provider.generative().unwrap().n_events(), 8);
+    }
+
+    #[test]
+    fn janus_rpc_policy_and_validation_fail_without_changes() {
+        let (dir, session) = crate::raw_waveform::janus_session();
+        let host = SessionHost::new(session);
+        let mut env = Env::new(dir.path(), false, janus_label);
+        let events = host.subscribe(|| {});
+        let before = host.read().version();
+        let mut reject = |name: &str, args| {
+            let reply = handle_line(&host, &mut env, &call(1, name, args)).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            texts(&reply)
+        };
+        host.set_policy(AgentPolicy::ProposeOnly);
+        let label = json!({"kind": "label", "payload": {"unit_idx": 0, "label": "good"}});
+        assert!(reject("apply_command", label).contains("propose-only"));
+        for name in ["save_journal", "undo", "redo"] {
+            assert!(reject(name, json!({})).contains("propose-only"));
+        }
+        host.set_policy(AgentPolicy::Direct);
+        reject("events", json!({"limit": 0}));
+        reject("components", json!({"limit": JANUS_PAGE_MAX + 1}));
+        reject("alternatives", json!({"component_id": 0.5}));
+        let err = reject(
+            "alternatives",
+            json!({"component_id": -9_007_199_254_740_993_i64}),
+        );
+        assert!(err.contains("-9007199254740993"), "{err}");
+        reject(
+            "apply_command",
+            json!({"kind": "RequestDeleteEvent", "payload": {"event_id": u64::MAX}}),
+        );
+        reject(
+            "apply_command",
+            json!({"kind": "SelectAlternative", "payload": {
+                "component_id": 1, "alt_idx": 0
+            }}),
+        );
+        reject(
+            "apply_command",
+            json!({"kind": "ResolveDuplicate", "payload": {
+                "component_id": 0, "keep_event_ids": [101], "drop_event_ids": [101], "mode": "single_unit"
+            }}),
+        );
+        assert_eq!(host.read().version(), before);
+        assert!(events.try_recv().is_err());
+        assert!(host.proposals().is_empty());
     }
 
     #[test]

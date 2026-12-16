@@ -1,4 +1,4 @@
-//! Native, read-only Janus v1 bundle integration and producer parity.
+//! Native Janus v1 bundle integration, active model and producer parity.
 #![cfg(feature = "native-io")]
 
 #[path = "support/janus.rs"]
@@ -391,10 +391,74 @@ fn janus_mirrored_note_keeps_metadata_from_both_sources() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn janus_mirrors_check_flat_and_nested_provenance_before_export() -> Result<()> {
+    let dir = synthetic();
+    let root = dir.path();
+    let notes = root.join("notes.jsonl");
+    let entries = fs::read_to_string(root.join("curation_journal.jsonl"))?;
+    let entry: Value = serde_json::from_str(entries.lines().next().unwrap())?;
+    let mut mirror = entry["payload"].clone();
+    mirror["seq"] = json!(1);
+    for (field, value) in [
+        ("author", json!("Ben")),
+        ("timestamp_utc", json!("2026-01-02T03:05:06Z")),
+        ("class", json!("other")),
+    ] {
+        for nested in [false, true] {
+            let mut conflict = mirror.clone();
+            if nested {
+                conflict["journal"][field] = value.clone();
+            } else {
+                conflict[field] = value.clone();
+            }
+            fs::write(&notes, format!("{conflict}\n"))?;
+            let error = JanusBundleProvider::open(root).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(field) && message.contains("seq 1"),
+                "{message}"
+            );
+        }
+    }
+
+    mirror["author"] = entry["author"].clone();
+    mirror["journal"] = json!({"revision": BIG});
+    mirror["metadata"] = json!({"scale": "µV"});
+    fs::write(notes, format!("{mirror}\n{mirror}\n"))?;
+    let p = JanusBundleProvider::open(root)?;
+    let [first, second] = p.notes() else {
+        panic!("one note per sequence");
+    };
+    let note = serde_json::to_value(first)?;
+    assert_eq!(note["target_id"], "unit-A");
+    assert_eq!(note["author"], "Ada");
+    assert_eq!(note["journal"]["author"], "Ada");
+    assert_eq!(note["journal"]["timestamp_utc"], entry["timestamp_utc"]);
+    assert_eq!(note["journal"]["revision"], BIG);
+    assert_eq!(note["metadata"]["scale"], "µV");
+    assert_eq!(note["text"], second.text);
+    assert_eq!(second.journal.as_ref().unwrap()["author"], "Ben");
+    Ok(())
+}
+
 fn edit_json(path: &Path, edit: impl FnOnce(&mut Value)) -> Result<()> {
     let mut value = serde_json::from_slice(&fs::read(path)?)?;
     edit(&mut value);
     fs::write(path, serde_json::to_vec(&value)?)?;
+    Ok(())
+}
+
+fn edit_first_component(root: &Path, edit: impl FnOnce(&mut Value)) -> Result<()> {
+    // Pad the shortened line so later index entries remain valid.
+    let path = root.join("components.jsonl");
+    let records = fs::read_to_string(&path)?;
+    let (first, rest) = records.split_once('\n').unwrap();
+    let mut component: Value = serde_json::from_str(first)?;
+    edit(&mut component);
+    let line = serde_json::to_string(&component)?;
+    assert!(line.len() <= first.len());
+    fs::write(path, format!("{line:width$}\n{rest}", width = first.len()))?;
     Ok(())
 }
 
@@ -424,18 +488,12 @@ fn janus_minimal_producer_and_non_replayable_evidence() -> Result<()> {
     edit_json(&root.join("template_versions.json"), |v| {
         v[0].as_object_mut().unwrap().remove("origin");
     })?;
-    // Keep later index entries valid by padding the shortened first line to its old length.
-    let path = root.join("components.jsonl");
-    let records = fs::read_to_string(&path)?;
-    let (first, rest) = records.split_once('\n').unwrap();
-    let mut component: Value = serde_json::from_str(first)?;
-    let alt = &mut component["alternatives"][1];
-    alt["replayable"] = json!(false);
-    alt.as_object_mut().unwrap().remove("events");
-    alt["extra"] = json!("future");
-    let line = serde_json::to_string(&component)?;
-    assert!(line.len() <= first.len());
-    fs::write(path, format!("{line:width$}\n{rest}", width = first.len()))?;
+    edit_first_component(root, |component| {
+        let alt = &mut component["alternatives"][1];
+        alt["replayable"] = json!(false);
+        alt.as_object_mut().unwrap().remove("events");
+        alt["extra"] = json!("future");
+    })?;
 
     let p = check_parity(root)?;
     let producer = &p.manifest().producer;
@@ -544,6 +602,258 @@ fn janus_selection_round_trip_preserves_wire_rows() -> Result<()> {
     assert_eq!(selection, [6, 0, 2, 7, 1, 3, 5, 4].map(|i| wire[i]));
     selection.sort_unstable_by_key(|e| (e.segment_id, e.sample_index, e.event_id));
     assert_eq!(selection, wire);
+    Ok(())
+}
+
+#[test]
+fn janus_exports_inherited_ids_and_borrowed_knots() -> Result<()> {
+    let dir = tied_bundle()?;
+    let p = JanusBundleProvider::open(dir.path())?;
+    let event = serde_json::to_value(p.event(7).unwrap())?;
+    assert_eq!(event["event_id"], i64::MIN);
+    assert_eq!(event["segment_id"], 1);
+    assert_eq!(event["component_id"], -1);
+    let c = serde_json::to_value(p.component(2)?)?;
+    let alt = &c["alternatives"][0];
+    for record in [alt, &alt["events"][0]] {
+        assert_eq!(record["segment_id"], 1);
+        assert_eq!(record["component_id"], 2);
+    }
+    assert_eq!(
+        serde_json::to_value(p.component(3)?)?["rejected"][0]["seed_id"],
+        41
+    );
+    assert_eq!(serde_json::to_value(p.segments())?[1]["start_sample"], 8192);
+    assert_eq!(
+        serde_json::to_value(p.template_versions())?[2]["unit_id"],
+        "unit-A"
+    );
+    let knots = p.template_coefficients(2)?;
+    assert_eq!(knots.len(), 15);
+    assert_eq!(knots[6..9], [-60., -66., 12.]);
+    assert!(p.template_coefficients(u32::MAX).is_err());
+    Ok(())
+}
+
+fn active_rows(p: &dyn GenerativeProvider) -> (Vec<Event>, Vec<Event>) {
+    (0..p.n_events())
+        .map(|row| (p.event(row).unwrap(), p.event_for_spike(row).unwrap()))
+        .unzip()
+}
+
+// Preview adds the substituted events after neighbors; wire order can round
+// the same contributions differently.
+fn check_sum(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+    }
+}
+
+#[test]
+fn janus_relabels_keep_fitted_tie_order_across_replacement_and_restore() -> Result<()> {
+    let dir = tied_bundle()?;
+    let mut p = JanusBundleProvider::open(dir.path())?;
+    let baseline = p.reconstruct_window(0, 1016, 1033, None)?;
+    let (mut wire, mut spikes) = active_rows(&p);
+    let split = i32::MAX as u32;
+    for (row, index, unit) in [(0, 1, split), (1, 2, 73), (2, 0, 0), (6, 6, 21)] {
+        p.janus_mut().unwrap().set_spike_unit(row, unit);
+        wire[index].unit_idx = unit;
+        spikes[row].unit_idx = unit;
+    }
+    assert_eq!(
+        active_rows(p.generative().unwrap()),
+        (wire.clone(), spikes.clone())
+    );
+    assert_eq!(p.reconstruct_window(0, 1016, 1033, None)?, baseline);
+    assert_eq!(
+        p.reconstruct_window(0, 1020, 1021, Some(&[split]))?[0],
+        0.01953125
+    );
+
+    let c = p.component(0)?;
+    let alt = &c.alternatives[1];
+    let preview = p.preview_window(0, 1016, 1033, None, alt)?;
+    p.replace_component(0, &alt.events, Some(1))?;
+    assert_eq!(p.component(0)?.selected_alternative_idx, Some(1));
+    assert_eq!(p.n_events(), 7);
+    assert_eq!(p.event_rows(0, 1024, 1025)?, 0..2);
+    assert_eq!(p.event_rows(1, 1024, 1025)?, 5..6);
+    assert_eq!(p.event_for_spike(5), Some(wire[6]));
+    assert_eq!(p.event(6).unwrap().event_id, i64::MIN);
+    check_sum(&p.reconstruct_window(0, 1016, 1033, None)?, &preview);
+    assert_eq!(p.n_clusters(), 2);
+    assert_eq!(
+        p.spike_times(ClusterId(0)),
+        [1024, 1024, 8189, 8192, 9216].map(SampleIndex)
+    );
+    assert_eq!(p.spike_templates(ClusterId(0)), [0, 2, 0, 2, 2]);
+    assert_eq!(p.spike_amplitudes(ClusterId(1)), [0.75, 1., 1.]);
+
+    // Neither the external unit nor template version orders this tie.
+    let a = Event {
+        event_id: -BIG,
+        ..wire[0]
+    };
+    let b = Event {
+        event_id: BIG + 1,
+        amplitude_rel: 1.25 + 1e-10,
+        ..wire[1]
+    };
+    p.replace_component(0, &[b, a], None)?;
+    assert_eq!(p.component(0)?.selected_alternative_idx, None);
+    assert_eq!([0, 1, 2].map(|i| p.event(i).unwrap()), [a, wire[2], b]);
+    assert_eq!(
+        [0, 1, 2].map(|i| p.event_for_spike(i).unwrap()),
+        [wire[2], b, a]
+    );
+    let model = p.reconstruct_window(0, 1016, 1033, None)?;
+    let outer = p.reconstruct_window(0, 1020, 1021, Some(&[split]))?[0];
+    assert!((outer - b.amplitude_rel / 64.).abs() < 1e-14);
+    let mut trial = alt.clone();
+    trial.events = vec![b];
+    assert_eq!(
+        p.preview_window(0, 1020, 1021, Some(&[split]), &trial)?[0],
+        outer
+    );
+    p.set_spike_unit(1, 5);
+    assert_eq!(p.event(2), Some(Event { unit_idx: 5, ..b }));
+    assert_eq!(p.event_for_spike(2), Some(a));
+    assert_eq!(p.reconstruct_window(0, 1016, 1033, None)?, model);
+    assert_eq!(
+        p.component(0)?.alternatives[0].events,
+        c.alternatives[0].events
+    );
+    p.replace_component(0, &wire[..2], Some(0))?;
+    assert_eq!(p.component(0)?.selected_alternative_idx, Some(0));
+    assert_eq!(active_rows(&p), (wire, spikes));
+    assert_eq!(p.reconstruct_window(0, 1016, 1033, None)?, baseline);
+    Ok(())
+}
+
+#[test]
+fn janus_scored_silence_and_simultaneous_preview_keep_neighbor_halos() -> Result<()> {
+    let dir = tied_bundle()?;
+    edit_first_component(dir.path(), |c| c["alternatives"][1]["events"] = json!([]))?;
+    let mut p = JanusBundleProvider::open(dir.path())?;
+    p.set_spike_unit(1, 73);
+    let c = p.component(0)?;
+    let pair = &c.alternatives[0];
+    let silence = &c.alternatives[1];
+    assert!(silence.score.is_some() && silence.replayable && silence.events.is_empty());
+    let full = p.reconstruct_window(0, 1016, 1033, None)?;
+    let neighbor = p.reconstruct_window(0, 1016, 1033, Some(&[73]))?;
+    let original_norm = p.residual_l2(0)?;
+    p.replace_component(0, &silence.events, Some(silence.alt_idx))?;
+    assert_eq!(p.event_rows(0, 1024, 1025)?, 0..1);
+    assert_eq!(p.event_rows(1, 1024, 1025)?, 4..5);
+    assert_eq!(p.reconstruct_window(0, 1016, 1033, None)?, neighbor);
+    check_sum(&p.preview_window(0, 1016, 1033, None, pair)?, &full);
+    assert_eq!(
+        p.preview_window(0, 1016, 1033, Some(&[73]), pair)?,
+        neighbor
+    );
+    let TraceSamples::F32(signal) = p.trace(SampleIndex(0), 8192).samples else {
+        panic!("expected mapped voltage");
+    };
+    let energy: f64 = signal
+        .iter()
+        .zip(p.reconstruct_window(0, 0, 8192, None)?)
+        .map(|(&v, m)| (f64::from(v) - m).powi(2))
+        .sum();
+    let active_norm = p.residual_l2(0)?;
+    assert_ne!(active_norm, original_norm);
+    assert!((active_norm - energy.sqrt()).abs() < 1e-10);
+
+    let clusters = [3, 0, 1, 0, 0, 1].map(ClusterId);
+    let mut seen = Vec::new();
+    p.visit_footprints(0, 1020..1021, &clusters, None, Some(pair), &mut |f| {
+        seen.push((f.spike_row, f.cluster, f.event.event_id, f.event.unit_idx));
+    })?;
+    assert!(seen.contains(&(Some(0), ClusterId(3), BIG, 73)));
+    assert!(seen.contains(&(None, ClusterId(0), 102, 0)));
+    p.replace_component(0, &pair.events, Some(pair.alt_idx))?;
+    assert_eq!(p.reconstruct_window(0, 1016, 1033, None)?, full);
+    assert_eq!(p.preview_window(0, 1016, 1033, None, silence)?, neighbor);
+    let mut halo = Vec::new();
+    let clusters = [7, 3, 9, 0, 1, 0, 0, 1].map(ClusterId);
+    p.visit_footprints(
+        0,
+        1028..1029,
+        &clusters,
+        Some(&[ClusterId(9)]),
+        None,
+        &mut |f| {
+            halo.push((f.spike_row, f.event.event_id, f.samples[2]));
+        },
+    )?;
+    assert_eq!(halo, [(Some(2), 101, 0.0234375)]);
+    Ok(())
+}
+
+#[test]
+fn janus_failed_replacement_is_atomic_across_mapped_and_edited_ticks() -> Result<()> {
+    let dir = tied_bundle()?;
+    let mut p = JanusBundleProvider::open(dir.path())?;
+    let (wire, spikes) = active_rows(&p);
+    let moved = Event {
+        event_id: -BIG,
+        sample_index: 1026,
+        ..wire[0]
+    };
+    p.replace_component(0, &[moved], None)?;
+    p.replace_component(1, &[], None)?;
+    assert_eq!(p.event_rows(0, 1024, 1027)?, 0..2);
+    assert_eq!(p.event_rows(0, 8189, 8192)?, 2..2);
+    assert_eq!(p.event_for_spike(2), Some(wire[5]));
+    let before = active_rows(&p);
+    for bad in [
+        Event {
+            event_id: -BIG,
+            ..wire[4]
+        },
+        Event {
+            event_id: BIG,
+            ..wire[4]
+        },
+        Event {
+            event_id: i64::MIN,
+            ..wire[4]
+        },
+        Event {
+            event_id: wire[3].event_id,
+            ..wire[4]
+        },
+        Event {
+            unit_idx: u32::MAX,
+            ..wire[4]
+        },
+        Event {
+            template_version_idx: 3,
+            ..wire[4]
+        },
+        Event {
+            segment_id: 1,
+            ..wire[4]
+        },
+        Event {
+            sample_index: 8192,
+            ..wire[4]
+        },
+        Event {
+            component_id: 0,
+            ..wire[4]
+        },
+    ] {
+        assert!(p.replace_component(1, &[wire[3], bad], Some(0)).is_err());
+        assert_eq!(active_rows(&p), before);
+        assert_eq!(p.component(1)?.selected_alternative_idx, None);
+    }
+    p.replace_component(1, &wire[3..5], Some(0))?;
+    assert_eq!(p.event(1), Some(moved));
+    p.replace_component(0, &wire[..2], Some(0))?;
+    assert_eq!(active_rows(&p), (wire, spikes));
     Ok(())
 }
 

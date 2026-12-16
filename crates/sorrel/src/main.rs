@@ -11,6 +11,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use eframe::egui_wgpu::RenderState;
 use sorrel_data::baseline_hash;
+use sorrel_data::bundle::{read_records, BundleRecord};
+use sorrel_data::diff::{diff_janus, load_janus, JanusDiff};
 use sorrel_data::open::is_janus_bundle;
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::InstanceRequest;
@@ -110,11 +112,11 @@ enum Cmd {
         json: bool,
     },
     /// Run one MCP tool: through the running host, else on the dataset
-    /// opened in-process
+    /// opened in-process. Janus edits and save_journal require a running host
     Call {
         #[command(flatten)]
         open: OpenArgs,
-        /// Tool name (see `sorrel mcp tools`)
+        /// Tool name (see `sorrel mcp tools DATA_DIR`)
         tool: String,
         /// Tool arguments as a JSON object
         args: Option<String>,
@@ -145,11 +147,11 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
     },
-    /// Headless: rank merge and split suggestions for the current curation
+    /// Headless: rank generative evidence (Janus), or merge and split suggestions
     Suggest {
         #[command(flatten)]
         open: OpenArgs,
-        /// Emit JSON (`{"merges": [...], "splits": [...]}`) instead of a table
+        /// Emit JSON (`generative` for Janus, otherwise `merges` and `splits`)
         #[arg(long)]
         json: bool,
     },
@@ -172,21 +174,21 @@ enum Cmd {
         #[command(flatten)]
         args: rerun::RerunArgs,
     },
-    /// Headless: label clusters from QC-metric threshold rules (journaled, undoable)
+    /// Headless: apply QC rules, SpikeInterface curation or a Janus v1 journal
     Apply {
         #[command(flatten)]
         open: OpenArgs,
         /// TOML rule file; see docs/src/usage/rules-example.toml
         #[arg(long, value_name = "FILE", required_unless_present = "curation")]
         rules: Option<PathBuf>,
-        /// SpikeInterface curation.json (labels, `tags`, merges) to import,
-        /// e.g. the one `sorrel auto` writes
+        /// SpikeInterface curation.json, or for Janus a v1 JSONL journal
+        /// containing the existing history plus edits, or just new records
         #[arg(long, value_name = "FILE", conflicts_with = "rules")]
         curation: Option<PathBuf>,
-        /// Print the relabels without journaling them
+        /// Show decisions without saving, even with --save
         #[arg(long)]
         dry_run: bool,
-        /// Also write the phy artifacts (same as Ctrl-S in the GUI)
+        /// Write phy artifacts, or persist the Janus journal (otherwise in memory only)
         #[arg(long)]
         save: bool,
     },
@@ -277,17 +279,17 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<McpCmd>,
     },
-    /// Compare two cluster_group.tsv files (confusion table, kappa,
-    /// disagreements), or with `--root`, two curated directories spike by
-    /// spike (the bench score)
+    /// Compare two Janus bundles or v1 JSONL journals, two cluster_group.tsv
+    /// files, or with --root, score two curated directories spike by spike
     Diff {
-        /// cluster_group.tsv, or the truth directory
+        /// First bundle, journal, cluster_group.tsv or truth directory
         a: PathBuf,
-        /// cluster_group.tsv, or the directory under test
+        /// Second bundle, journal, cluster_group.tsv or directory under test
         b: PathBuf,
         #[arg(long)]
         json: bool,
-        /// Directory mode: the sort both started from (a `sorrel blind` input)
+        /// Original sort for spike scoring (same active event IDs), or a Janus
+        /// bundle to supply the fitted baseline when diffing two JSONL files
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
         /// Directory mode: minimum Jaccard overlap to count a unit as recovered
@@ -427,8 +429,10 @@ enum Cmd {
 
 #[derive(Subcommand, Debug)]
 enum McpCmd {
-    /// List the MCP tools (offline)
+    /// List this dataset's MCP tools, or the classical tools offline
     Tools {
+        #[arg(value_name = "DATA_DIR")]
+        dir: Option<PathBuf>,
         /// Print the full `tools/list` JSON
         #[arg(long)]
         json: bool,
@@ -454,9 +458,9 @@ enum Client {
 // Parsed once at startup; boxing OpenArgs would buy nothing.
 #[allow(clippy::large_enum_variant)]
 enum JournalCmd {
-    /// Print every committed record, oldest first
+    /// Validate and print committed records, oldest first (bundles also validate replay)
     Dump {
-        /// Sorrel journal file, Janus bundle directory or its curation_journal.jsonl
+        /// Sorrel journal file, Janus bundle directory or v1 .jsonl journal
         #[arg(value_name = "JOURNAL")]
         path: PathBuf,
         /// Emit a JSON array instead of one record per line
@@ -493,7 +497,7 @@ enum LlmBackend {
 struct OpenArgs {
     #[command(flatten)]
     refractory: RefractoryArgs,
-    /// phy / Kilosort, SortingAnalyzer, read-only Janus bundle, Neuralynx .ntt, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
+    /// phy / Kilosort, SortingAnalyzer, Janus bundle, Neuralynx .ntt, NWB (local, DANDI or HTTPS), or legacy MATLAB rez.mat
     #[arg(value_name = "DATA_DIR", required = true)]
     root: Option<PathBuf>,
     /// kilosort | sorting-analyzer | janus | neuralynx | nwb | rez (legacy alias: ks4-rez)
@@ -521,7 +525,7 @@ struct OpenArgs {
     /// Sorter name shown as Auto[NAME]; overrides detection
     #[arg(long, value_name = "NAME")]
     sorter: Option<String>,
-    /// Curation journal (default: <DATA_DIR>/sorrel.journal)
+    /// Sorrel journal (default: <DATA_DIR>/sorrel.journal; not used for Janus)
     #[arg(long, value_name = "PATH")]
     journal: Option<PathBuf>,
     /// Set the existing journal aside before opening (renamed to
@@ -905,7 +909,7 @@ fn with_session_refractory<V: SessionVisitor>(
         (Some(b), false) => {
             anyhow::ensure!(
                 b == Backend::Janus || !is_janus_bundle(open.root()),
-                "Janus bundles are read-only; use --backend janus"
+                "Janus bundles require --backend janus"
             );
             b
         }
@@ -932,7 +936,7 @@ fn with_session_refractory<V: SessionVisitor>(
         Backend::Janus => {
             anyhow::ensure!(
                 open.journal.is_none() && !open.discard_journal,
-                "Janus bundles are read-only; --journal and --discard-journal are not supported"
+                "Janus uses curation_journal.jsonl; --journal and --discard-journal are not supported"
             );
             anyhow::ensure!(
                 open.dat.is_none()
@@ -1434,6 +1438,9 @@ impl SessionVisitor for Suggest {
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
         let session = seeded(session, seed)?;
+        if session.provider.generative().is_some() {
+            return suggest_janus(&session, self.json);
+        }
         let cfg = SuggestConfig::default();
         let merges = rank_merge_candidates(&session, &cfg);
         let splits = rank_split_candidates(&session, &cfg);
@@ -1467,13 +1474,56 @@ impl SessionVisitor for Suggest {
     }
 }
 
+fn suggest_janus<P: DataProvider>(session: &Session<P>, json: bool) -> Result<()> {
+    use sorrel_data::generative::{suggest, GenerativeEvidence::*, GenerativeSuggestion};
+
+    #[derive(serde::Serialize)]
+    struct Suggestions {
+        generative: Vec<GenerativeSuggestion>,
+    }
+
+    let generative = suggest(session)?;
+    if json {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &Suggestions { generative })?;
+        println!();
+        return Ok(());
+    }
+    println!("Janus generative suggestions (score, segment, evidence; segment-local samples)");
+    for s in generative {
+        print!("  {:.3}\t{}\t", s.score, s.segment_id);
+        match s.evidence {
+            TruncatedComponent {
+                component_id, t_start, t_stop, unexplained_residual_energy,
+            } => println!(
+                "truncated_component {component_id} [{t_start}, {t_stop}) residual energy {unexplained_residual_energy}"
+            ),
+            AmbiguousComponent {
+                component_id, t_start, t_stop, ambiguity_margin,
+            } => println!(
+                "ambiguous_component {component_id} [{t_start}, {t_stop}) margin {ambiguity_margin}"
+            ),
+            CrossGroupDuplicate {
+                event_ids, unit_indices, separation_ms, additional_variance_reduction, ..
+            } => println!(
+                "cross_group_duplicate events {event_ids:?} units {unit_indices:?} separation {separation_ms:.4} ms, additional variance reduction {additional_variance_reduction:.4}"
+            ),
+            SubTemplateSplit {
+                unit_idx, template_version_indices, cosine, refractory_pairs, shoulder_pairs, ..
+            } => println!(
+                "sub_template_split unit {unit_idx} versions {template_version_indices:?} cosine {cosine:.4}, refractory/shoulder pairs {refractory_pairs}/{shoulder_pairs}"
+            ),
+        }
+    }
+    Ok(())
+}
+
 struct Replay(PathBuf);
 impl SessionVisitor for Replay {
     fn visit<P>(self, session: Session<P>, seed: Seed<P>, _: OpenCtx<P>) -> Result<()>
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
-        anyhow::ensure!(!P::READ_ONLY, "Janus has no Sorrel journal to replay");
+        anyhow::ensure!(!P::READ_ONLY, "use journal dump to validate Janus replay, or apply --curation to import Janus records");
         let session = seeded(session, seed)?;
         std::fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
         save_to_phy(&session, &self.0, phy_label_str)?;
@@ -1575,7 +1625,19 @@ impl SessionVisitor for Apply {
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
-        anyhow::ensure!(self.dry_run || !P::READ_ONLY, "Janus bundles are read-only");
+        if session.provider.generative().is_some() {
+            if let ApplySource::Curation {
+                path,
+                tag_splits: false,
+            } = &self.source
+            {
+                return apply_janus(seeded(session, seed)?, path, self.dry_run, self.save);
+            }
+        }
+        anyhow::ensure!(
+            self.dry_run || !P::READ_ONLY,
+            "use apply --curation FILE with a Janus v1 JSONL journal"
+        );
         use sorrel_data::CurationCommand;
         let mut session = seeded(session, seed)?;
         let current = |c: sorrel_io::ClusterId| session.label(c).unwrap_or_default().as_str();
@@ -1636,6 +1698,52 @@ impl SessionVisitor for Apply {
         }
         Ok(())
     }
+}
+
+fn apply_janus<P: ApplyPhyLabel>(
+    mut session: Session<P>,
+    path: &Path,
+    dry_run: bool,
+    save: bool,
+) -> Result<()> {
+    let records = read_records(path)?;
+    let existing = session.bundle_records();
+    let start = existing.len();
+    let skip = match (existing.last(), records.first()) {
+        (Some(last), Some(first)) if first.seq <= last.seq => {
+            anyhow::ensure!(
+                records.starts_with(existing),
+                "overlapping Janus sequence numbers: supply the complete matching history or only new records after seq {}",
+                last.seq
+            );
+            start
+        }
+        _ => 0,
+    };
+    // Validate the entire suffix against the evolving in-memory model before
+    // reporting success or replacing the on-disk journal.
+    for record in records.into_iter().skip(skip) {
+        let seq = record.seq;
+        session
+            .apply_bundle_record(record)
+            .with_context(|| format!("{}: seq {seq}", path.display()))?;
+    }
+    let added = session.bundle_records().len() - start;
+    for record in &session.bundle_records()[start..] {
+        println!("{}", RecordView::new(record));
+    }
+    let status = if dry_run {
+        "dry run; not saved"
+    } else if added == 0 {
+        "no changes; not saved"
+    } else if save {
+        session.save_bundle_journal()?;
+        "saved curation_journal.jsonl"
+    } else {
+        "not saved; use --save to persist"
+    };
+    println!("{added} new Janus records ({status})");
+    Ok(())
 }
 
 /// Write the phy artifacts like Ctrl-S in the GUI (sealing the journal on
@@ -2330,7 +2438,7 @@ fn session_key(open: &OpenArgs) -> Result<Option<String>> {
     args.discard_journal = false;
     // Refractory flags patch a matching live session; they don't identify it.
     args.refractory = Default::default();
-    // Explicit and detected Janus opens refer to the same immutable session.
+    // Explicit and detected Janus opens refer to the same bundle session.
     if args.backend == Some(Backend::Janus) && is_janus_bundle(args.root()) {
         args.backend = None;
     }
@@ -2576,33 +2684,175 @@ fn diff_dirs(
     Ok(d)
 }
 
-fn journal_dump(path: &Path, json: bool) -> Result<()> {
-    // Inspect the producer's records, not Sorrel commands. Projected notes
-    // are not a replacement for the full journal.
-    let bundle = is_janus_bundle(path);
-    if bundle
-        || (path.file_name() == Some(OsStr::new("curation_journal.jsonl"))
-            && path.parent().is_some_and(is_janus_bundle))
-    {
-        let path = if bundle {
-            path.join("curation_journal.jsonl")
+/// Presentation only. Never write the pending marker into a v1 envelope.
+#[derive(serde::Serialize)]
+struct RecordView<'a> {
+    #[serde(flatten)]
+    record: &'a BundleRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+}
+
+impl<'a> RecordView<'a> {
+    fn new(record: &'a BundleRecord) -> Self {
+        Self {
+            record,
+            status: (record.class == sorrel_data::CommandClass::Physical).then_some("pending"),
+        }
+    }
+}
+
+impl std::fmt::Display for RecordView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let r = self.record;
+        let class = if self.status.is_some() {
+            "physical (pending)"
         } else {
-            path.to_owned()
+            "topological"
         };
-        let records = match std::fs::File::open(&path) {
-            Ok(file) => serde_json::Deserializer::from_reader(std::io::BufReader::new(file))
-                .into_iter::<serde_json::Value>()
-                .collect::<Result<Vec<_>, _>>()
-                .with_context(|| format!("read {}", path.display()))?,
-            Err(e) if bundle && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        write!(
+            f,
+            "seq {}  {}  {:?}  {class}  {} {}",
+            r.seq, r.timestamp_utc, r.author, r.kind, r.payload
+        )
+    }
+}
+
+fn is_jsonl(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+}
+
+fn janus_root(path: &Path) -> Option<&Path> {
+    let dir = if path.file_name() == Some(OsStr::new("curation_journal.jsonl")) && path.is_file() {
+        path.parent()?
+    } else {
+        path
+    };
+    is_janus_bundle(dir).then_some(dir)
+}
+
+fn diff_janus_inputs(a: &Path, b: &Path, root: Option<&Path>, json: bool) -> Result<()> {
+    let (a_root, b_root) = (janus_root(a), janus_root(b));
+    let Some(baseline) = root.or(a_root).or(b_root) else {
+        return print_janus_diff(&read_records(a)?, &read_records(b)?, None, json);
+    };
+    let load = |path: &Path, bundle: Option<&Path>| match bundle {
+        Some(dir) if root.is_none() => load_janus(dir, None),
+        _ => load_janus(baseline, Some(path)),
+    };
+    let a = load(a, a_root)?;
+    let b = load(b, b_root)?;
+    print_janus_diff(
+        a.bundle_records(),
+        b.bundle_records(),
+        Some(diff_janus(&a, &b)?),
+        json,
+    )
+}
+
+// Both inputs are strictly ordered. A changed envelope at the same sequence
+// number appears on both sides, including author- or timestamp-only changes.
+fn only_in<'a>(records: &'a [BundleRecord], mut other: &[BundleRecord]) -> Vec<RecordView<'a>> {
+    let mut changes = Vec::new();
+    for record in records {
+        while other.first().is_some_and(|r| r.seq < record.seq) {
+            other = &other[1..];
+        }
+        if other.first() != Some(record) {
+            changes.push(RecordView::new(record));
+        }
+    }
+    changes
+}
+
+fn print_janus_diff(
+    a: &[BundleRecord],
+    b: &[BundleRecord],
+    state: Option<JanusDiff<'_>>,
+    json: bool,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Comparison<'a> {
+        only_a: Vec<RecordView<'a>>,
+        only_b: Vec<RecordView<'a>>,
+        state: Option<JanusDiff<'a>>,
+    }
+    let diff = Comparison {
+        only_a: only_in(a, b),
+        only_b: only_in(b, a),
+        state,
+    };
+    if json {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &diff)?;
+        println!();
+        return Ok(());
+    }
+    println!(
+        "Janus journal: -{} records, +{} records",
+        diff.only_a.len(),
+        diff.only_b.len()
+    );
+    for record in diff.only_a {
+        println!("- {record}");
+    }
+    for record in diff.only_b {
+        println!("+ {record}");
+    }
+    let Some(state) = diff.state else {
+        println!("Journal only; supply --root BUNDLE to compare replayed state.");
+        return Ok(());
+    };
+    println!(
+        "{} changed assignments, {} changed components",
+        state.assignments.len(),
+        state.components.len()
+    );
+    for (unit, before, after) in state.labels {
+        println!("unit {unit}: {before} -> {after}");
+    }
+    for row in state.assignments {
+        let id = row.event_id;
+        match (row.before, row.after) {
+            (Some(a), Some(b)) => println!("event {id}: unit {a} -> unit {b}"),
+            (None, Some(b)) => println!("event {id}: absent -> unit {b}"),
+            (Some(a), None) => println!("event {id}: unit {a} -> absent"),
+            (None, None) => unreachable!("an assignment change names an active event"),
+        }
+    }
+    for c in state.components {
+        println!(
+            "component {}: {} -> {}",
+            c.component_id,
+            serde_json::to_string(&c.before)?,
+            serde_json::to_string(&c.after)?
+        );
+    }
+    for (sign, notes) in [("-", state.notes_before), ("+", state.notes_after)] {
+        for note in notes {
+            println!("{sign} note {}", serde_json::to_string(note)?);
+        }
+    }
+    Ok(())
+}
+
+fn journal_dump(path: &Path, json: bool) -> Result<()> {
+    let root = janus_root(path);
+    if root.is_some() || is_jsonl(path) {
+        let (session, detached);
+        let records = if let Some(dir) = root {
+            session = load_janus(dir, None)?;
+            session.bundle_records()
+        } else {
+            detached = read_records(path)?;
+            detached.as_slice()
         };
         if json {
-            serde_json::to_writer_pretty(std::io::stdout().lock(), &records)?;
+            serde_json::to_writer_pretty(std::io::stdout().lock(), records)?;
             println!();
         } else {
             for record in records {
-                println!("{record}");
+                println!("{}", RecordView::new(record));
             }
         }
         return Ok(());
@@ -3109,16 +3359,30 @@ fn first_line(s: &str) -> &str {
 }
 
 /// `sorrel mcp tools`.
-fn mcp_tools(json: bool) -> Result<()> {
-    let list = sorrel_data::tool_list();
+fn mcp_tools(dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let list = if let Some(dir) = dir {
+        let mut reply = None;
+        with_session(
+            &OpenArgs {
+                root: Some(dir),
+                ..Default::default()
+            },
+            CallOnce {
+                request: r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                reply: &mut reply,
+                read_only: true,
+            },
+        )?;
+        reply.context("no tools/list reply")?["result"].take()
+    } else {
+        serde_json::json!({"tools": sorrel_data::tool_list()})
+    };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({"tools": list}))?
-        );
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &list)?;
+        println!();
         return Ok(());
     }
-    for t in list.as_array().into_iter().flatten() {
+    for t in list["tools"].as_array().context("missing MCP tool list")? {
         let name = t["name"].as_str().unwrap_or_default();
         println!(
             "{name:<20}{}",
@@ -3176,14 +3440,20 @@ fn mcp_config(client: Client, dir: Option<PathBuf>) -> Result<()> {
 struct CallOnce<'a> {
     request: &'a str,
     reply: &'a mut Option<serde_json::Value>,
+    read_only: bool,
 }
 impl SessionVisitor for CallOnce<'_> {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
     where
         P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
     {
         let host = sorrel_data::SessionHost::new(seeded(session, seed)?);
-        let mut env = sorrel_data::Env::new(&ctx.save_dir, ctx.reseal_on_save, phy_label_str);
+        let mut env =
+            sorrel_data::Env::new(&ctx.save_dir, ctx.reseal_on_save, phy_label_str).one_shot();
         *self.reply = sorrel_data::handle_line(&host, &mut env, self.request);
         Ok(())
     }
@@ -3225,6 +3495,7 @@ fn run_call(open: &OpenArgs, tool: &str, args: Option<&str>, raw: bool) -> Resul
                 CallOnce {
                     request: &line,
                     reply: &mut reply,
+                    read_only: false,
                 },
             )
             .map_err(busy_hint)?;
@@ -3589,11 +3860,17 @@ fn main() -> Result<()> {
                 Ok(())
             }
             #[cfg(feature = "dev")]
-            (None, false) if record.is_some() => {
+            _ if record.is_some() => {
                 bail!("sorrel diff: --record scores a curation; it needs two directories and --root DIR")
             }
+            (None, _) if disputed.is_none() && (is_jsonl(&a) || is_jsonl(&b) || is_janus_bundle(&a) || is_janus_bundle(&b)) => {
+                diff_janus_inputs(&a, &b, None, json)
+            }
+            (Some(root), false) if disputed.is_none() && is_jsonl(&a) && is_jsonl(&b) && is_janus_bundle(&root) => {
+                diff_janus_inputs(&a, &b, Some(&root), json)
+            }
             (None, false) if disputed.is_none() => diff_tsvs(&a, &b, json),
-            _ => bail!("sorrel diff: two directories need --root DIR; two files take no --root or --disputed"),
+            _ => bail!("sorrel diff: spike scoring needs two directories and --root DIR; --disputed is only for scoring"),
         },
         Some(Cmd::Blind {
             open,
@@ -3627,7 +3904,7 @@ fn main() -> Result<()> {
             },
         ),
         Some(Cmd::Mcp { open, sub }) => match (sub, open.root.is_some()) {
-            (Some(McpCmd::Tools { json }), _) => mcp_tools(json),
+            (Some(McpCmd::Tools { dir, json }), _) => mcp_tools(dir, json),
             (Some(McpCmd::Config { client, dir }), _) => mcp_config(client, dir),
             (None, true) => run_mcp(&open),
             (None, false) => run_mcp_active(open.refractory),
@@ -3994,7 +4271,7 @@ mod tests {
         assert!(matches!(
             parse(&["mcp", "tools", "--json"]).unwrap().cmd,
             Some(Cmd::Mcp {
-                sub: Some(McpCmd::Tools { json: true }),
+                sub: Some(McpCmd::Tools { json: true, .. }),
                 ..
             })
         ));

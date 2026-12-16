@@ -47,7 +47,7 @@ pub enum Record {
 
 /// Hash of one encoded record, chained into the node keys that
 /// [`Session::version`](crate::Session::version) reports.
-pub(crate) fn record_hash(parent_key: u64, rec: &Record) -> u64 {
+pub(crate) fn record_hash(parent_key: u64, rec: &impl Serialize) -> u64 {
     let mut h = Xxh3::new();
     h.update(&parent_key.to_le_bytes());
     h.update(&rmp_serde::to_vec(rec).unwrap_or_default());
@@ -140,9 +140,9 @@ impl JournalBackend for InMemoryJournal {
 #[derive(Debug)]
 enum Storage {
     Memory(InMemoryJournal),
-    /// An immutable source has a baseline, but no Sorrel journal or cache.
+    /// Bundle history is local to the session. Only an explicit v1 save writes to disk.
     #[cfg(feature = "native")]
-    Bundle(InMemoryJournal, std::path::PathBuf),
+    Bundle(InMemoryJournal, std::sync::Arc<crate::bundle::BundleSource>),
     #[cfg(feature = "native")]
     Disk(disk::DiskJournal),
 }
@@ -166,16 +166,25 @@ impl Journal {
     pub(crate) fn bundle(root: &Path, baseline: u64, n_clusters: u32) -> Result<Self> {
         Ok(Self(Storage::Bundle(
             InMemoryJournal::new(baseline, n_clusters),
-            root.canonicalize()?,
+            crate::bundle::BundleSource::open(root)?,
         )))
     }
 
     #[cfg(feature = "native")]
     pub(crate) fn bundle_root(&self) -> Option<&Path> {
         match &self.0 {
-            Storage::Bundle(_, root) => Some(root),
+            Storage::Bundle(_, source) => Some(source.root()),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn open_bundle_log(&self) -> Result<crate::bundle::BundleJournal> {
+        let Storage::Bundle(_, source) = &self.0 else {
+            anyhow::bail!("use open_janus to seed a bundle");
+        };
+        source.verify()?;
+        crate::bundle::BundleJournal::load(source.clone())
     }
 
     fn backend(&self) -> &dyn JournalBackend {
@@ -204,7 +213,7 @@ impl Journal {
         match &mut self.0 {
             Storage::Memory(journal) => journal.append(rec),
             #[cfg(feature = "native")]
-            Storage::Bundle(..) => anyhow::bail!("Janus bundles are read-only"),
+            Storage::Bundle(journal, _) => journal.append(rec),
             #[cfg(feature = "native")]
             Storage::Disk(journal) => journal.append(rec),
         }

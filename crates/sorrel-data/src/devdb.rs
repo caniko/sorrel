@@ -1133,7 +1133,18 @@ pub fn arm_actions(records: &[Record], evidence: Option<&Value>) -> Vec<ArmActio
                 CurationCommand::Note { .. }
                 | CurationCommand::Batch { .. }
                 | CurationCommand::Undo
-                | CurationCommand::Redo => return None,
+                | CurationCommand::Redo
+                // This benchmark projects Phy arm actions only.
+                | CurationCommand::LabelUnit { .. }
+                | CurationCommand::MergeUnits { .. }
+                | CurationCommand::SplitUnit { .. }
+                | CurationCommand::SelectAlternative { .. }
+                | CurationCommand::ResolveDuplicate { .. }
+                | CurationCommand::SetNote { .. }
+                | CurationCommand::PromoteAbstention { .. }
+                | CurationCommand::RequestRescueSpike { .. }
+                | CurationCommand::RequestDeleteEvent { .. }
+                | CurationCommand::ApplyRefitPatch { .. } => return None,
             };
             let l = llm(cluster);
             let reasons = l

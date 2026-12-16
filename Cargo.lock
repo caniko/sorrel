@@ -6270,6 +6270,7 @@ dependencies = [
  "askama",
  "blake3",
  "flate2",
+ "jiff",
  "log",
  "rayon",
  "rkyv",

@@ -6,7 +6,7 @@
 //!   see `sorrel_io::RootView`), and the files on disk must be the root or
 //!   one of sorrel's saves (`Seal` records): anything else is an external
 //!   edit that the next save would overwrite, so the open fails closed;
-//! - Janus bundles are immutable: no Sorrel journal, lock, or disk cache;
+//! - Janus uses its own append-only JSONL, no Sorrel journal, lock or disk cache;
 //! - every other backend reloads its original sort on open, so the seal is
 //!   the provider's identity.
 //!
@@ -323,11 +323,9 @@ pub fn open_janus(root: &Path) -> Result<Session<sorrel_io::JanusBundleProvider>
     Ok(Session::new(provider, journal))
 }
 
-/// Seed in Sorrel spike order, not the bundle's wire order at ties.
+/// Load the fitted rows, then replay the v1 journal in Sorrel spike order.
 pub fn seed_janus(session: &mut Session<sorrel_io::JanusBundleProvider>) -> Result<()> {
-    session.seed_amplitudes();
-    session.seed_templates();
-    session.seed_janus_waveforms()
+    session.seed_bundle()
 }
 
 impl<P: DataProvider> Session<P> {

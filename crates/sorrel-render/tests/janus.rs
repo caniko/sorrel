@@ -1,7 +1,7 @@
 #[path = "../../sorrel-io/tests/support/janus.rs"]
 mod fixture;
 
-use sorrel_data::Session;
+use sorrel_data::{open_janus, seed_janus, CurationCommand, DuplicateMode, Session};
 use sorrel_io::{ClusterId, DataProvider, GenerativeProvider, JanusBundleProvider, SampleIndex};
 use sorrel_render::{
     apply_preproc_cpu, build_janus_trace, extract_snippet, JanusTraceRequest, TracePreproc,
@@ -214,8 +214,7 @@ fn segment_boundary_clips_footprints_and_keeps_neighbors_and_unit_colors() {
     .unwrap();
     assert_eq!(hidden.residual_energy, expected_energy);
 
-    // Phase A is immutable. Supply alternate assignments to the visitor only:
-    // the retained neighbor follows its spike row, the preview its fitted unit.
+    // The retained neighbor follows its spike row, the preview its fitted unit.
     let mut assignments = session.spike_clusters_global().to_vec();
     assignments[2] = ClusterId(7);
     assignments[4] = ClusterId(8);
@@ -304,4 +303,112 @@ fn cmr_uses_full_shanks_and_references_the_sum_not_the_footprints() {
     assert!(hidden.model.is_empty() && hidden.footprints.is_empty());
     assert_eq!(hidden.residual_energy, expected);
     assert_eq!(hidden.residual[0].pos, tile.residual[0].pos);
+}
+
+#[test]
+fn committed_alternative_becomes_the_live_model_including_halo_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_bundle(dir.path());
+    let mut session = open_janus(dir.path()).unwrap();
+    seed_janus(&mut session).unwrap();
+    let req = request(1020, 9);
+    let before = build_janus_trace(&session, req).unwrap();
+    let alt = session
+        .provider
+        .component(0)
+        .unwrap()
+        .alternatives
+        .remove(1);
+    let expected = build_janus_trace(
+        &session,
+        JanusTraceRequest {
+            preview: Some(&alt),
+            ..req
+        },
+    )
+    .unwrap();
+    let assert_live = |s: &Session<JanusBundleProvider>, reference: &sorrel_render::JanusTrace| {
+        let live = build_janus_trace(s, req).unwrap();
+        assert_eq!(live.residual_energy, reference.residual_energy);
+        for (layer, expected) in [
+            (&live.model, &reference.model),
+            (&live.residual, &reference.residual),
+            (&live.signal, &before.signal),
+        ] {
+            assert!(layer
+                .iter()
+                .map(|v| v.pos)
+                .eq(expected.iter().map(|v| v.pos)));
+        }
+        assert_eq!(live.footprints.len(), reference.footprints.len());
+        // No visible centers; the old right-hand spline tail must disappear.
+        let tail = build_janus_trace(s, request(1028, 1)).unwrap();
+        assert_eq!(tail.model[2].pos[1], reference.model[26].pos[1]);
+        assert_eq!(tail.residual[2].pos[1], reference.residual[26].pos[1]);
+    };
+    let select = CurationCommand::SelectAlternative {
+        component_id: 0,
+        alt_idx: alt.alt_idx as usize,
+    };
+    session.dispatch(select).unwrap();
+    assert_live(&session, &expected);
+    assert_eq!(session.provider.event_for_spike(0).unwrap().event_id, 1001);
+    session.dispatch(CurationCommand::Undo).unwrap();
+    assert_live(&session, &before);
+    assert_eq!(session.provider.event_for_spike(0).unwrap().event_id, 102);
+    session.dispatch(CurationCommand::Redo).unwrap();
+    assert_live(&session, &expected);
+}
+
+#[test]
+fn resolved_pair_keeps_sparse_assignment_and_adjacent_segment_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_bundle(dir.path());
+    let mut session = open_janus(dir.path()).unwrap();
+    seed_janus(&mut session).unwrap();
+    session
+        .dispatch(CurationCommand::SplitUnit {
+            source_unit_idx: 1,
+            event_ids: vec![302],
+            new_unit_idx: 900_001,
+        })
+        .unwrap();
+    let req = request(8185, 12);
+    let before = build_janus_trace(&session, req).unwrap();
+    session
+        .dispatch(CurationCommand::ResolveDuplicate {
+            component_id: 1,
+            keep_event_ids: vec![302],
+            drop_event_ids: vec![301],
+            mode: DuplicateMode::SingleUnit,
+        })
+        .unwrap();
+    let live = build_janus_trace(&session, req).unwrap();
+    assert_eq!(live.footprints.len(), 2);
+    assert_eq!(
+        live.footprints[0].0,
+        session.janus_cluster(900_001).unwrap()
+    );
+    assert_eq!(live.footprints[1].0, ClusterId(0));
+    assert_ne!(live.residual_energy, before.residual_energy);
+    for ch in 0..3 {
+        let start = ch * 12;
+        // Segment zero ends just after the retained event's center.
+        for tick in 0..7 {
+            let expected = if tick < 2 {
+                0.
+            } else {
+                before.footprints[1].1[ch * 5 + tick - 2].pos[1]
+            };
+            assert_eq!(live.model[start + tick].pos[1], expected);
+        }
+        for i in start + 7..start + 12 {
+            assert_eq!(live.model[i].pos, before.model[i].pos);
+            assert_eq!(live.residual[i].pos, before.residual[i].pos);
+        }
+    }
+    session.dispatch(CurationCommand::Undo).unwrap();
+    let restored = build_janus_trace(&session, req).unwrap();
+    assert_eq!(restored.residual_energy, before.residual_energy);
+    assert_eq!(restored.footprints.len(), 3);
 }

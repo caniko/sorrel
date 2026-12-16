@@ -111,6 +111,7 @@ pub fn trace_view<P: DataProvider>(
     let theme = Theme::from_ui(ui);
     let janus = if session.provider.generative().is_some() {
         let state = cache.janus.get_or_insert_with(Default::default);
+        state.sync(session);
         let span = state.span();
         let target = target_points.min(ui.available_width().ceil().max(3.0) as usize);
         match state.frame(
@@ -303,6 +304,14 @@ pub fn trace_view<P: DataProvider>(
                 )
             },
         );
+        cache.janus.as_mut().unwrap().trace_cursor(
+            ui,
+            &resp,
+            plot,
+            (window_start, window_len),
+            n_channels,
+            display.flip,
+        );
     }
 
     // Spike markers for the selection: a translucent band on the peak-channel
@@ -425,11 +434,16 @@ pub fn trace_view<P: DataProvider>(
 }
 
 /// Recording-local Janus state. Only the current component owns full evidence;
-/// the queue is an immutable index built on first use, not at recording open.
+/// the queue is built on first use, not at recording open.
 pub(crate) mod janus {
+    mod edits;
+    mod input;
+
     use super::*;
     use crate::jobs::{Job, JobCtx, JobPoll};
     use crate::shortcuts::{Action, JanusAction, Scope};
+    use edits::{Editor, Rescue};
+    use sorrel_data::CurationCommand;
     use sorrel_io::janus::{Alternative, Component, Event, GenerativeProvider};
     use sorrel_render::{build_janus_trace, JanusTrace, JanusTraceRequest};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -458,7 +472,7 @@ pub(crate) mod janus {
         cmr: bool,
         gpu: bool,
         layers: Layers,
-        preview: Option<(i64, usize)>,
+        preview: Option<(i64, u32)>,
     }
 
     pub(super) struct Frame {
@@ -537,23 +551,44 @@ pub(crate) mod janus {
         job: Option<Job<(), Queue>>,
         queue: Option<Queue>,
         selected: Option<Selection>,
+        head: Option<u64>,
+        requested: Option<JanusAction>,
+        editor: Option<Editor>,
+        note_unit: Option<i32>,
+        rescue: Rescue,
+        pending: Vec<CurationCommand>,
         error: Option<String>,
     }
 
     impl State {
-        pub(crate) fn toolbar(&mut self, ui: &mut Ui, cfg: &mut TracePreproc) {
-            let mut cmr = cfg.has_cmr();
+        fn keys(&mut self, ui: &Ui, cfg: &mut TracePreproc) {
+            // Only the focused Janus note editor may consume Apply Note while typing.
+            if crate::settings::text_input_active(ui.ctx()) {
+                return;
+            }
             for action in crate::settings::consume(ui.ctx(), Scope::Janus) {
                 if let Action::Janus(action) = action {
-                    let flag = match action {
-                        JanusAction::Cmr => &mut cmr,
-                        JanusAction::Model => &mut self.layers.model,
-                        JanusAction::Footprints => &mut self.layers.footprints,
-                        JanusAction::Residual => &mut self.layers.residual,
-                    };
-                    *flag = !*flag;
+                    match action {
+                        JanusAction::Cmr => *cfg = TracePreproc::from_flags(None, !cfg.has_cmr()),
+                        JanusAction::Model => self.layers.model = !self.layers.model,
+                        JanusAction::Footprints => self.layers.footprints = !self.layers.footprints,
+                        JanusAction::Residual => self.layers.residual = !self.layers.residual,
+                        edit => self.requested = Some(edit),
+                    }
                 }
             }
+        }
+
+        pub(crate) fn toolbar<P: DataProvider>(
+            &mut self,
+            ui: &mut Ui,
+            cfg: &mut TracePreproc,
+            session: &Session<P>,
+            focused: Option<ClusterId>,
+            window: (u64, u32),
+        ) {
+            self.keys(ui, cfg);
+            let mut cmr = cfg.has_cmr();
             let theme = Theme::from_ui(ui);
             ui.horizontal_wrapped(|ui| {
                 let hint = |id| crate::settings::hint(ui.ctx(), id);
@@ -574,6 +609,13 @@ pub(crate) mod janus {
                 }
                 if let Some(selected) = &mut self.selected {
                     selected.preview_controls(ui);
+                    if !self.open && selected.preview().is_some() {
+                        selected.commit_button(ui, &mut self.requested);
+                    }
+                }
+                self.pending_badge(ui);
+                if self.can_rescue() {
+                    self.rescue.controls(ui, session, focused, window, &mut self.requested);
                 }
             });
             *cfg = TracePreproc::from_flags(None, cmr);
@@ -598,7 +640,7 @@ pub(crate) mod janus {
                 cmr,
                 gpu: gpu.is_some(),
                 layers: self.layers,
-                preview: preview.map(|(i, alt)| (alt.component_id, i)),
+                preview: preview.map(|alt| (alt.component_id, alt.alt_idx)),
             };
             if self.frame.as_ref().is_none_or(|(k, _)| *k != key) || self.shanks != shanks {
                 self.shanks.clear();
@@ -612,7 +654,7 @@ pub(crate) mod janus {
                         cmr,
                         shanks,
                         gpu,
-                        preview: preview.map(|(_, alt)| alt),
+                        preview,
                         model: self.layers.model,
                         residual: self.layers.residual,
                         footprints: self.layers.footprints,
@@ -629,16 +671,28 @@ pub(crate) mod janus {
             self.job = None;
         }
 
+        #[cfg(test)]
+        pub(crate) fn settle_test_job(&self) {
+            if let Some(job) = &self.job {
+                job.settle_test_job();
+            }
+        }
+
         pub(crate) fn side_panel<P: DataProvider>(
             &mut self,
             ui: &mut Ui,
-            model: &dyn GenerativeProvider,
+            session: &Session<P>,
             jobs: &JobCtx<Session<P>>,
+            window: (u64, u32),
+            focused: Option<ClusterId>,
+            cfg: &mut TracePreproc,
         ) -> Option<(u64, u32)> {
             if !self.open {
                 self.cancel();
                 return None;
             }
+            self.keys(ui, cfg);
+            let model = session.provider.generative().unwrap();
             egui::Panel::right(ui.id().with("janus-components"))
                 .default_size(340.0)
                 .size_range(260.0..=560.0)
@@ -650,6 +704,9 @@ pub(crate) mod janus {
                             self.open = false;
                         }
                     });
+                    if self.notes(ui, session, window, focused) {
+                        return None;
+                    }
                     if self.queue.is_none() {
                         let job = self.job.get_or_insert_with(|| {
                             Job::spawn(
@@ -685,17 +742,8 @@ pub(crate) mod janus {
                     let clicked = self.queue.as_mut().unwrap().ui(ui, selected);
                     let mut jump = None;
                     if let Some(id) = clicked {
-                        match Selection::load(model, id) {
-                            Ok(s) => {
-                                jump = Some(s.window);
-                                self.selected = Some(s);
-                                self.error = None;
-                            }
-                            Err(e) => {
-                                self.error = Some(format!("Component {id}: {e:#}"));
-                                self.selected = None;
-                            }
-                        }
+                        self.select(model, id);
+                        jump = self.selected.as_ref().map(|s| s.window);
                     }
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -706,11 +754,13 @@ pub(crate) mod janus {
                         egui::ScrollArea::vertical()
                             .id_salt(("evidence", s.component.component_id))
                             .show(ui, |ui| {
+                                s.actions(ui, session, &mut self.requested, &mut self.editor);
                                 if s.details(ui) {
                                     self.layers.model = true;
                                     self.layers.residual = true;
                                     jump = Some(s.window);
                                 }
+                                s.promotion(ui, session, &self.pending, &mut self.requested);
                             });
                     } else {
                         ui.weak("Select a component to jump to its span and inspect the evidence.");
@@ -721,11 +771,25 @@ pub(crate) mod janus {
         }
     }
 
+    fn active_events<'a>(
+        model: &'a dyn GenerativeProvider,
+        component: &Component,
+    ) -> anyhow::Result<impl Iterator<Item = Event> + 'a> {
+        let id = component.component_id;
+        let bounds = component.event_bounds();
+        Ok(model
+            .event_rows(component.segment_id, bounds.start, bounds.end)?
+            .filter_map(move |row| model.event_for_spike(row))
+            .filter(move |event| event.component_id == id))
+    }
+
     struct Selection {
         component: Component,
         span: (u64, u64),
         window: (u64, u32),
-        preview: Option<usize>,
+        preview: Option<u32>,
+        active: Vec<(Event, bool)>,
+        seed: Option<(i64, i32)>,
     }
 
     impl Selection {
@@ -739,22 +803,34 @@ pub(crate) mod janus {
             let first = component.t_start.saturating_sub(pad);
             let stop = component.t_stop.saturating_add(pad).min(segment.n_samples);
             let offset = segment.start_sample;
+            let active = active_events(model, &component)?
+                .map(|event| (event, true))
+                .collect();
+            let seed = component
+                .rejected
+                .iter()
+                .find(|seed| seed.is_abstention(&component.status))
+                .map(|r| (r.seed_id, r.unit_idx as i32));
             Ok(Self {
                 span: (offset + component.t_start, offset + component.t_stop),
                 window: (offset + first, u32::try_from(stop - first)?),
                 component,
                 preview: None,
+                active,
+                seed,
             })
         }
 
-        fn preview(&self) -> Option<(usize, &Alternative)> {
-            let i = self.preview?;
-            let alt = &self.component.alternatives[i];
-            alt.replayable.then_some((i, alt))
+        fn preview(&self) -> Option<&Alternative> {
+            let idx = self.preview?;
+            self.component
+                .alternatives
+                .iter()
+                .find(|alt| alt.alt_idx == idx && alt.replayable)
         }
 
         fn preview_controls(&mut self, ui: &mut Ui) {
-            if let Some((_, alt)) = self.preview() {
+            if let Some(alt) = self.preview() {
                 let label = format!("Preview #{} · alt {}", alt.component_id, alt.alt_idx);
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(label);
@@ -782,7 +858,7 @@ pub(crate) mod janus {
                 ui.weak("No alternative evidence available.");
             }
             let mut previewed = false;
-            for (i, alt) in c.alternatives.iter().enumerate() {
+            for alt in &c.alternatives {
                 ui.separator();
                 let fitted = if Some(alt.alt_idx) == c.selected_alternative_idx {
                     " · fitted"
@@ -795,7 +871,7 @@ pub(crate) mod janus {
                         .add_enabled(alt.replayable, egui::Button::new("Preview"))
                         .clicked()
                     {
-                        self.preview = Some(i);
+                        self.preview = Some(alt.alt_idx);
                         previewed = true;
                     }
                 });
@@ -831,6 +907,17 @@ pub(crate) mod janus {
                 ui.weak("No rejections recorded.");
             }
             for seed in &c.rejected {
+                if c.rejected.len() > 1
+                    && seed.is_abstention(&c.status)
+                    && ui
+                        .radio(
+                            self.seed.is_some_and(|(id, _)| id == seed.seed_id),
+                            format!("Select seed {}", seed.seed_id),
+                        )
+                        .clicked()
+                {
+                    self.seed = Some((seed.seed_id, seed.unit_idx as i32));
+                }
                 ui.label(format!(
                     "Seed {} · {}\nsingleton_loss_delta: {}\nUnit {} · template {} · tick {}\nOffset {} · relative amplitude {}",
                     seed.seed_id, seed.reason, evidence(seed.singleton_loss_delta),
@@ -934,10 +1021,8 @@ pub(crate) mod janus {
 
         fn row(model: &dyn GenerativeProvider, id: i64) -> anyhow::Result<Row> {
             let c = model.component(id)?;
-            let cross_group = model
-                .event_rows(c.segment_id, c.t_start, c.t_stop)?
-                .filter_map(|row| model.event_for_spike(row))
-                .any(|e| e.component_id == id && e.flags & Event::CROSS_GROUP_CANDIDATE != 0);
+            let cross_group =
+                active_events(model, &c)?.any(|e| e.flags & Event::CROSS_GROUP_CANDIDATE != 0);
             Ok(Row {
                 id,
                 status: c.status,
@@ -1080,6 +1165,39 @@ pub(crate) mod janus {
             h.run_ok();
             h.get_by_label("Preview #1 · alt 0");
             h.get_by_label("Clear preview");
+        }
+
+        #[test]
+        fn commit_uses_the_wire_index_and_requires_replayable_scored_evidence() {
+            use super::{CurationCommand, JanusAction, State};
+            let (_dir, session) = janus_session();
+            let mut selected = Selection::load(&session.provider, 1).unwrap();
+            selected.component.alternatives[0].alt_idx = 41;
+            selected.component.alternatives[0].events.clear();
+            selected.preview = Some(41);
+            let mut state = State {
+                open: true,
+                selected: Some(selected),
+                ..Default::default()
+            };
+            for (replayable, score) in [(true, None), (false, Some(0.0)), (true, Some(0.0))] {
+                let alt = &mut state.selected.as_mut().unwrap().component.alternatives[0];
+                alt.replayable = replayable;
+                alt.score = score;
+                state.requested = Some(JanusAction::CommitAlternative);
+                let cmd = state.take_command(&session);
+                if replayable && score.is_some() {
+                    assert!(matches!(
+                        cmd,
+                        Some(CurationCommand::SelectAlternative {
+                            component_id: 1,
+                            alt_idx: 41,
+                        })
+                    ));
+                } else {
+                    assert!(cmd.is_none());
+                }
+            }
         }
     }
 }

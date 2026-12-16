@@ -3183,7 +3183,7 @@ fn all_signed_range(all: &AllResult, chans: &[usize], snips: bool) -> (f32, f32)
 
 #[cfg(test)]
 #[path = "../../sorrel-io/tests/support/janus.rs"]
-mod janus_fixture;
+pub(crate) mod janus_fixture;
 
 #[cfg(test)]
 pub(crate) fn janus_session() -> (tempfile::TempDir, Session<sorrel_io::JanusBundleProvider>) {

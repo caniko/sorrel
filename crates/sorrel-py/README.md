@@ -22,14 +22,27 @@ winget.
 
 ## Build from source
 
+Use an active Python virtual environment with a Rust toolchain available.
+From the repository root, for an editable install:
+
 ```sh
 cd crates/sorrel-py
-maturin develop --release
+python -m pip install "maturin>=1.4,<2"
+maturin develop --release --locked
 ```
 
-This compiles the Rust extension into the active environment; the GUI
-launcher then needs a `sorrel` binary on PATH (`cargo install --path
-crates/sorrel`). The release wheels are built by `nix/wheel.nix` instead.
+`python -m pip install -e .` also works from `crates/sorrel-py`. Python
+edits take effect on import; rebuild after changing Rust. To build and
+install a standalone extension wheel instead, from the same directory:
+
+```sh
+maturin build --release --locked --out dist
+python -m pip install --no-index --find-links dist --force-reinstall sorrel-ephys==0.5.1
+```
+
+Neither local build needs a GUI for in-process sessions. To use the launcher,
+put `sorrel` on PATH (`cargo install --path ../sorrel` from here). Release
+wheels built by `nix/wheel.nix` also include the GUI binary.
 
 ## Use
 
@@ -48,6 +61,88 @@ To resume curation later:
 
 ```python
 sorting_curated = se.read_phy("/path/to/the/exported/phy/dir")
+```
+
+## Janus v1 bundles
+
+`sorrel.open_bundle(path) -> sorrel.BundleSession` accepts a bundle directory
+as a string or path-like object. The native session opens the model and
+replays `curation_journal.jsonl` in process. No GUI, Janus installation,
+SpikeInterface or NumPy required. `sorrel.Session.open` remains the API for
+Phy and SortingAnalyzer directories.
+
+```python
+import sorrel
+
+b = sorrel.open_bundle("run/bundle")
+print(b.suggest()["generative"][:5])
+e = b.events()[0]
+version = b.template_versions()[e["template_version_idx"]]
+knots = b.templates()[version["template_version_idx"]]
+
+b.apply_command("LabelUnit", unit_idx=e["unit_idx"], label="good")
+b.apply_command("set_note", {"target_kind": "event", "target_id": e["event_id"],
+                             "text": "Check overlap"}, author="Ari")
+b.undo()
+b.redo()
+path = b.save_journal()
+```
+
+Reads return Python snapshots, not writable views of the mapped files:
+
+| Method                       | Result                                                                                                                                                                                              |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `events()`                   | Active event dicts ordered by `(segment_id, sample_index, event_id)`. Ticks are segment-local; `component_id == -1` means isolated. Use signed integer `event_id`, not position or time, for edits. |
+| `template_versions()`        | Version dicts with `template_version_idx`, fitted `unit_idx`, `unit_id`, `template_version` and `origin`.                                                                                           |
+| `templates()`                | Nested float lists `[template_version_idx][knot][channel]` from `templates.npy`, not rendered waveforms. All versions are retained.                                                                 |
+| `components()`               | Component dicts with segment-local bounds, status, current `selected_alternative_idx`, alternatives and rejected seeds.                                                                             |
+| `alternatives(component_id)` | Alternative dicts with `alt_idx`, score, replayability and fitted events. `alt_idx` is not a list position.                                                                                         |
+| `suggest()`                  | `{"generative": [...]}` ranked by descending score; each row has `kind`, `score`, `segment_id` and `evidence`.                                                                                      |
+| `labels()`                   | `dict[int, str]` keyed by external `unit_idx`, including sparse split IDs.                                                                                                                          |
+| `notes()`                    | Standalone and applied notes. A materialized note and its journal record share one entry by `seq`, with provenance in `journal`. Equal text at different sequences stays separate.                  |
+| `journal()`                  | Applied v1 records, including the loaded history, in sequence order.                                                                                                                                |
+| `pending_requests()`         | Physical records on that same path. Requests never synthesize, replace or delete fitted events.                                                                                                     |
+
+`apply_command(kind, payload=None, *, author=None, **kwargs)` accepts a
+payload dict, keyword fields or both without duplicate keys. `author`
+defaults to `"curator"`. Use the names below or their snake_case forms
+(`select_alternative`, etc.); `label`, `merge` and `split` also work.
+Pass Python integers for IDs, including values outside the exact range of
+double precision. Invalid commands raise `ValueError` without applying an edit.
+
+| Kind                 | Payload fields                                                                                                                                                   |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LabelUnit`          | `unit_idx`, `label` (`good`, `mua`, `noise`, `unsorted`)                                                                                                         |
+| `MergeUnits`         | `source_unit_idxs`, `target_unit_idx` (existing target retained)                                                                                                 |
+| `SplitUnit`          | `source_unit_idx`, `event_ids` (distinct active members), `new_unit_idx` (unused nonnegative signed 32-bit ID)                                                   |
+| `SelectAlternative`  | `component_id`, `alt_idx` (scored and replayable, including scored silence)                                                                                      |
+| `ResolveDuplicate`   | `component_id`, `keep_event_ids`, `drop_event_ids`, `mode` (`single_unit` keeps one, `superposition` keeps at least two); partition the active component exactly |
+| `SetNote`            | `target_kind` (`unit`, `component`, `event`), `target_id`, `text`                                                                                                |
+| `PromoteAbstention`  | `component_id`, `rejected_seed_id`, `target_unit_idx`                                                                                                            |
+| `RequestRescueSpike` | `segment_id`, local `sample_index`, `channel_hint` (integer or `None`), `target_unit_idx`                                                                        |
+| `RequestDeleteEvent` | `event_id`                                                                                                                                                       |
+| `ApplyRefitPatch`    | `refit_id`, `component_id` (integer or `None`), `replaced_event_ids`, `new_events`, `new_residual_l2`, `patch_sha256`                                            |
+
+Each `new_events` entry needs integer `event_id`, `segment_id`, local
+`sample_index`, `unit_idx` and `template_version_idx`, plus numeric
+`fractional_offset` and `amplitude_rel`. `component_id` and `flags` are
+optional on these entries.
+
+The last four are physical requests. `apply_command`, `undo()` and `redo()`
+return the integer version of the resulting state. Opening, editing and
+closing do not write. `save_journal() -> str` returns the absolute path to
+`curation_journal.jsonl` and appends only the unsaved applied records, also
+mirroring new notes into `notes.jsonl`. Each JSONL record has `seq`
+(strictly increasing unsigned 64-bit integer), `timestamp_utc` (UTC with
+`T` and a zero offset or `Z`), `author`, `class` (`topological` or
+`physical`), canonical `kind` and `payload`. Undo/redo are not records.
+Saving cannot rewrite a saved prefix or overwrite concurrent sidecar edits.
+
+Run the isolated tests after installing the extension, from `crates/sorrel-py`:
+
+```sh
+python -m pip install pytest
+python -m pytest python/tests/test_bundle.py
 ```
 
 ## NWB and NeuroConv

@@ -26,7 +26,7 @@ impl Scope {
             Self::Waveforms => "Waveforms (hovered)",
             Self::Ccg => "CCG (hovered)",
             Self::Submit => "Dialogs and text commands",
-            Self::Janus => "Janus (Trace visible)",
+            Self::Janus => "Janus (Trace or Components)",
         }
     }
 
@@ -71,6 +71,12 @@ pub enum JanusAction {
     Model,
     Footprints,
     Residual,
+    CommitAlternative,
+    PromoteSeed,
+    KeepSingle,
+    KeepSuperposition,
+    Rescue,
+    ApplyNote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -652,6 +658,48 @@ pub const COMMANDS: &[Command] = &[
         Action::Janus(JanusAction::Residual),
         "D"
     ),
+    command!(
+        "janus.commit_alternative",
+        "Commit previewed alternative",
+        Janus,
+        Action::Janus(JanusAction::CommitAlternative),
+        "Shift+C"
+    ),
+    command!(
+        "janus.promote_seed",
+        "Promote selected rejected seed",
+        Janus,
+        Action::Janus(JanusAction::PromoteSeed),
+        "Shift+P"
+    ),
+    command!(
+        "janus.keep_single",
+        "Resolve duplicate: keep single",
+        Janus,
+        Action::Janus(JanusAction::KeepSingle),
+        "Shift+S"
+    ),
+    command!(
+        "janus.keep_superposition",
+        "Resolve duplicate: keep superposition",
+        Janus,
+        Action::Janus(JanusAction::KeepSuperposition),
+        "Shift+D"
+    ),
+    command!(
+        "janus.rescue",
+        "Mark rescue spike at residual cursor",
+        Janus,
+        Action::Janus(JanusAction::Rescue),
+        "Alt+R"
+    ),
+    command!(
+        "janus.apply_note",
+        "Apply Janus note",
+        Janus,
+        Action::Janus(JanusAction::ApplyNote),
+        "Primary+Enter"
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -905,6 +953,8 @@ impl Keymap {
                                         || scope == Scope::Submit
                                         || c.action == Action::Intent(Intent::Cancel)
                                         || c.action == Action::Fullscreen
+                                        || (c.action == Action::Janus(JanusAction::ApplyNote)
+                                            && (b.primary || b.ctrl))
                                         || (!matches!(
                                             scope,
                                             Scope::Waveforms | Scope::Ccg | Scope::Janus
@@ -1034,5 +1084,12 @@ mod tests {
             map.actions(&[event(Key::S, primary)], Scope::Recording, true),
             [Action::Intent(Intent::Save)]
         );
+        assert_eq!(
+            map.actions(&[event(Key::Enter, primary)], Scope::Janus, true),
+            [Action::Janus(JanusAction::ApplyNote)]
+        );
+        assert!(map
+            .actions(&[event(Key::C, Modifiers::SHIFT)], Scope::Janus, true)
+            .is_empty());
     }
 }

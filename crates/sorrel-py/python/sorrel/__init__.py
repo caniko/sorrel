@@ -10,6 +10,11 @@ In-process (no window), for notebooks and pipelines::
     s.set_label(3, "good"); s.merge([4, 5], 6) # journaled, undoable
     s.save()                                   # phy files + curation.json
 
+    b = sorrel.open_bundle("my_run/bundle")   # Janus v1, no GUI
+    b.events()                                 # current fit, in wire order
+    b.apply_command("LabelUnit", unit_idx=0, label="good")
+    b.save_journal()                           # v1 JSONL journal and note mirrors
+
 GUI (subprocess, blocks until the window closes; with a sorrel window
 already open, the dataset becomes a new tab there and the call returns)::
 
@@ -36,12 +41,14 @@ from . import _native
 
 __version__ = _native.version()
 __all__ = [
+    "BundleSession",
     "Session",
     "export_phy",
     "inspect_phy",
     "launch",
     "open",
     "open_analyzer",
+    "open_bundle",
     "open_phy",
     "read_curation",
 ]
@@ -171,6 +178,79 @@ class Session:
         Needs the native module built with the default ``phy-export``
         feature. Returns the directory."""
         return self._n.export_phy(os.fspath(out_dir), copy_raw)
+
+
+class BundleSession:
+    """A Janus v1 bundle and its in-memory edits. Use :func:`open_bundle`."""
+
+    def __init__(self, path: str | os.PathLike):
+        self._n = _native.BundleSession.open(os.fspath(path))
+
+    def events(self) -> list[dict[str, Any]]:
+        """Active fits in (segment_id, sample_index, event_id) order."""
+        return json.loads(self._n.events_json())
+
+    def template_versions(self) -> list[dict[str, Any]]:
+        return json.loads(self._n.template_versions_json())
+
+    def templates(self) -> list[list[list[float]]]:
+        """Fitted spline coefficients indexed by version, knot, channel."""
+        return self._n.templates()
+
+    def components(self) -> list[dict[str, Any]]:
+        """Component evidence, including the current selected_alternative_idx."""
+        return json.loads(self._n.components_json())
+
+    def alternatives(self, component_id: int) -> list[dict[str, Any]]:
+        return json.loads(self._n.alternatives_json(component_id))
+
+    def notes(self) -> list[dict[str, Any]]:
+        return json.loads(self._n.notes_json())
+
+    def suggest(self) -> dict[str, list[dict[str, Any]]]:
+        return {"generative": json.loads(self._n.suggest_json())}
+
+    def journal(self) -> list[dict[str, Any]]:
+        """Applied v1 records, including the journal read at open."""
+        return json.loads(self._n.journal_json())
+
+    def labels(self) -> dict[int, str]:
+        """Labels keyed by external unit_idx, including sparse split IDs."""
+        return self._n.labels()
+
+    def pending_requests(self) -> list[dict[str, Any]]:
+        """Physical records on the applied path. These do not change the fit."""
+        return json.loads(self._n.pending_requests_json())
+
+    def apply_command(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        author: str | None = None,
+        **kwargs: Any,
+    ) -> int:
+        """Apply one v1 command in memory; return the new state version."""
+        if payload is None:
+            payload = kwargs
+        elif kwargs:
+            payload = dict(**payload, **kwargs)
+        return self._n.apply_command(kind, json.dumps(payload, allow_nan=False), author)
+
+    def undo(self) -> int:
+        return self._n.undo()
+
+    def redo(self) -> int:
+        return self._n.redo()
+
+    def save_journal(self) -> str:
+        """Save the applied records and return the path to curation_journal.jsonl."""
+        return self._n.save_journal()
+
+
+def open_bundle(path: str | os.PathLike) -> BundleSession:
+    """Open and replay a Janus bundle in process, without writing any files."""
+    return BundleSession(path)
 
 
 def read_curation(path: str | os.PathLike) -> dict[str, Any] | list[dict[str, Any]]:

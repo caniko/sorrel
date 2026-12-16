@@ -183,6 +183,11 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         let Some(cmd) = build(&s)? else {
             return Ok(None);
         };
+        let undone = if matches!(cmd, CurationCommand::Undo) {
+            s.head()
+        } else {
+            None
+        };
         let (desc, mut clusters) = match &cmd {
             CurationCommand::Undo => crossed(["undid", "undo"], s.history_commands().last()),
             CurationCommand::Redo => crossed(["redid", "redo"], s.redo_commands().last()),
@@ -195,10 +200,20 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         };
         let (n_before, before) = (s.n_clusters(), s.version());
         s.dispatch_as(actor.clone(), cmd)?;
-        // Splits allocate ids at the tail; an undone split frees them again,
-        // so report the ids between the before and after counts either way.
-        let (lo, hi) = (n_before.min(s.n_clusters()), n_before.max(s.n_clusters()));
-        clusters.extend((lo..hi).map(ClusterId));
+        // Unit indices on the wire may be sparse; host events always name
+        // the dense clusters that existed on the crossed branch.
+        if let Some(ids) = undone
+            .or(s.head())
+            .and_then(|id| s.bundle_node_clusters(id))
+        {
+            clusters.clear();
+            if s.version() != before {
+                clusters.extend_from_slice(ids);
+            }
+        } else {
+            let (lo, hi) = (n_before.min(s.n_clusters()), n_before.max(s.n_clusters()));
+            clusters.extend((lo..hi).map(ClusterId));
+        }
         let mut ev = HostEvent {
             node: s.head(),
             actor,
@@ -223,7 +238,11 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         let mut s = self.write();
         let (n_before, old) = (s.n_clusters(), s.head());
         // Ids the old branch's splits allocated, before it is unwound.
-        let left = s.applied_commands();
+        let left = s
+            .provider
+            .generative()
+            .is_none()
+            .then(|| s.applied_commands());
         s.checkout(node)?;
         // Nodes on the way up from the old head and on the way down to the
         // new one, below their common ancestor.
@@ -242,28 +261,32 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
             .zip(to.iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        let mut clusters: Vec<ClusterId> = from[..from.len() - common]
+        let mut clusters = Vec::new();
+        for &id in from[..from.len() - common]
             .iter()
             .chain(&to[..to.len() - common])
-            .filter_map(|&n| s.node(n))
-            .flat_map(|(.., cmd)| cmd.clusters())
-            .collect();
+        {
+            if let Some(ids) = s.bundle_node_clusters(id) {
+                clusters.extend_from_slice(ids);
+            } else if let Some((.., cmd)) = s.node(id) {
+                clusters.extend(cmd.clusters());
+            }
+        }
         // Splits allocate ids at the tail (and an undone one frees them).
         let (lo, hi) = (n_before.min(s.n_clusters()), n_before.max(s.n_clusters()));
         clusters.extend((lo..hi).map(ClusterId));
         // Sibling branches can allocate the same id for different spikes,
         // leaving the count (so the range above) unchanged: name the child
         // of every crossed split.
-        let (entered, left) = (
-            s.applied_commands(),
-            &left[left.len() - (from.len() - common)..],
-        );
-        clusters.extend(
-            entered[entered.len() - (to.len() - common)..]
-                .iter()
-                .chain(left)
-                .flat_map(split_children),
-        );
+        if let Some(left) = left {
+            let entered = s.applied_commands();
+            clusters.extend(
+                entered[entered.len() - (to.len() - common)..]
+                    .iter()
+                    .chain(&left[left.len() - (from.len() - common)..])
+                    .flat_map(split_children),
+            );
+        }
         clusters.sort_unstable();
         clusters.dedup();
         let ev = HostEvent {

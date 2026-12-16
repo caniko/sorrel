@@ -54,9 +54,8 @@ where
     write_curation(session, root, label_str)
 }
 
-/// Save like Ctrl-S: a phy directory the provider reads back (`seal`) is
-/// saved with [`save_and_seal`]; any other target gets [`save_to_phy`] and
-/// the head is marked saved in memory only.
+/// Save like Ctrl-S: append Janus edits to the opened bundle, seal a phy
+/// directory the provider reads back, or export other providers to phy.
 pub fn save_session<P, F>(
     session: &mut Session<P>,
     dir: &Path,
@@ -67,6 +66,9 @@ where
     P: DataProvider + ApplyPhyLabel,
     F: Fn(&P::Label) -> &'static str,
 {
+    if session.provider.generative().is_some() {
+        return session.save_bundle_journal();
+    }
     if seal {
         save_and_seal(session, dir, label_str)
     } else {

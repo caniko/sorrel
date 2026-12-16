@@ -743,9 +743,15 @@ pub trait DataProvider: Send + Sync + 'static {
     /// `Vec<Self::Label>` indexed by [`ClusterId`].
     type Label: Copy + Debug + Default + Send + Sync + 'static;
 
-    /// Immutable fitted model, if the backend carries one.
+    /// Active generative model, if the backend carries one.
     #[cfg(feature = "native-io")]
     fn generative(&self) -> Option<&dyn crate::GenerativeProvider> {
+        None
+    }
+
+    /// Session edits affect only the in-memory Janus model, not the seed buckets.
+    #[cfg(feature = "native-io")]
+    fn janus_mut(&mut self) -> Option<&mut crate::JanusBundleProvider> {
         None
     }
 

@@ -1,8 +1,9 @@
-//! Read-only Janus bundles. The continuous trace concatenates segments, but all model
-//! windows, event ticks and component bounds are segment-local and half-open.
+//! Janus bundles with an in-memory curation overlay. The continuous trace concatenates
+//! segments. Model windows and component bounds are segment-local and half-open.
 
 mod mapped;
 mod model;
+mod overlay;
 mod provider;
 mod wire;
 
@@ -20,11 +21,24 @@ pub use wire::{
 
 pub const SCHEMA: &str = "janus-bundle/v1";
 
+impl Component {
+    /// Half-open local span of the original evidence and all alternative centers.
+    /// Neighboring components can overlap it; filter active rows by component ID.
+    pub fn event_bounds(&self) -> Range<u64> {
+        let mut bounds = self.t_start..self.t_stop;
+        for event in self.alternatives.iter().flat_map(|alt| &alt.events) {
+            bounds.start = bounds.start.min(event.sample_index);
+            bounds.end = bounds.end.max(event.sample_index + 1);
+        }
+        bounds
+    }
+}
+
 /// One clipped event contribution. `cluster` is the current assignment for a spike
-/// or the fitted unit for a replacement. `samples` borrows a time-major f64 µV buffer.
+/// or the preview event's unit. `samples` borrows a time-major f64 µV buffer.
 #[derive(Debug)]
 pub struct Footprint<'a> {
-    /// Original global spike row, absent for preview events.
+    /// Current global spike row, absent for preview events.
     pub spike_row: Option<usize>,
     pub cluster: ClusterId,
     pub event: Event,
@@ -32,9 +46,9 @@ pub struct Footprint<'a> {
     pub samples: &'a [f64],
 }
 
-/// Fitted-model capability returned by [`DataProvider::generative`]. Model outputs
-/// are time-major `[samples, channels]` in µV. `None` includes all original units;
-/// `Some(&[])` includes none. Curation never changes the baseline or its provenance.
+/// Active model returned by [`DataProvider::generative`]. Model outputs are time-major
+/// `[samples, channels]` in µV. `None` includes all current units; `Some(&[])` includes
+/// none. Curation never changes the mapped baseline or its provenance.
 pub trait GenerativeProvider: Send + Sync {
     fn manifest(&self) -> &Manifest;
     fn segments(&self) -> &[Segment];
@@ -53,9 +67,9 @@ pub trait GenerativeProvider: Send + Sync {
     }
     fn notes(&self) -> &[Note];
     fn n_events(&self) -> usize;
-    /// Row in the on-disk (segment, sample, event_id) order.
+    /// Active row in wire (segment, sample, event_id) order.
     fn event(&self, wire_row: usize) -> Option<Event>;
-    /// Original global spike row in Sorrel's (time, cluster, local row) order.
+    /// Current global spike row in (time, fitted unit, event_id) order.
     fn event_for_spike(&self, spike_row: usize) -> Option<Event>;
     /// Rows with centers in the window, without the render halo. Valid in both orders.
     fn event_rows(&self, segment_id: u32, t_start: u64, t_stop: u64) -> Result<Range<usize>>;
@@ -81,7 +95,7 @@ pub trait GenerativeProvider: Send + Sync {
         alternative: &Alternative,
     ) -> Result<Vec<f64>>;
     /// Render intersecting events using `ClusterIndex::spike_clusters()` for current
-    /// assignments. Preview events replace only their component and use fitted units.
+    /// assignments. Preview events replace only their component and use their own units.
     fn visit_footprints(
         &self,
         segment_id: u32,
@@ -91,7 +105,7 @@ pub trait GenerativeProvider: Send + Sync {
         preview: Option<&Alternative>,
         visit: &mut dyn FnMut(Footprint<'_>),
     ) -> Result<()>;
-    /// Compute ‖V − M‖₂ for comparison to `invariants().residual_l2_by_segment`.
+    /// Compute active ‖V − M‖₂. Only the baseline is covered by the manifest invariants.
     /// Explicit, bounded-memory pass over one recording; never run by `open`.
     fn residual_l2(&self, segment_id: u32) -> Result<f64>;
 }
@@ -106,6 +120,7 @@ pub struct JanusBundleProvider {
     columns: Columns,
     /// Empty for the identity permutation.
     wire_by_spike: Vec<u32>,
+    overlay: overlay::Overlay,
     components: Components,
     notes: Vec<Note>,
     units: Vec<provider::Unit>,
@@ -145,9 +160,13 @@ impl JanusBundleProvider {
         &self.coefficients[start..start + stride]
     }
 
-    fn spike_event(&self, row: usize) -> Event {
-        let wire = self.wire_by_spike.get(row).map_or(row, |&i| i as usize);
-        self.columns.event(wire)
+    /// Borrow the version's time-major `[knots, channels]` coefficients, not voltage samples.
+    pub fn template_coefficients(&self, template_version_idx: u32) -> Result<&[f32]> {
+        ensure!(
+            (template_version_idx as usize) < self.versions.len(),
+            "no template version {template_version_idx}"
+        );
+        Ok(self.knots(template_version_idx))
     }
 
     fn add_event(&self, out: &mut [f64], start: u64, event: Event) {
@@ -168,16 +187,16 @@ impl JanusBundleProvider {
         segment: u32,
         ticks: &Range<u64>,
         preview: Option<&Alternative>,
-        original: impl Fn(usize) -> Event,
+        event_at: impl Fn(usize) -> Event,
         mut visit: impl FnMut(Option<usize>, Event),
     ) {
         if ticks.is_empty() {
             return;
         }
         let centers = self.spline().centers(ticks.start, ticks.end);
-        let rows = self.columns.timeline().rows(segment, centers.clone());
+        let rows = self.active_rows(segment, centers.clone());
         for row in rows {
-            let event = original(row);
+            let event = event_at(row);
             if preview.is_none_or(|alt| alt.component_id != event.component_id) {
                 visit(Some(row), event);
             }
@@ -203,7 +222,7 @@ impl JanusBundleProvider {
             segment,
             &ticks,
             preview,
-            |row| self.columns.event(row),
+            |row| self.wire_event(row),
             |_, event| {
                 if units.is_none_or(|ids| ids.contains(&event.unit_idx)) {
                     self.add_event(out, ticks.start, event);
@@ -233,7 +252,7 @@ impl JanusBundleProvider {
                 "alternative outside segment {segment}"
             );
             for event in &alt.events {
-                event.validate(seg, &self.versions)?;
+                event.validate_active(seg, &self.versions)?;
                 ensure!(event.component_id == alt.component_id, "wrong component");
             }
         }
@@ -273,11 +292,11 @@ impl GenerativeProvider for JanusBundleProvider {
     }
 
     fn n_events(&self) -> usize {
-        self.columns.len()
+        self.overlay.len(self.columns.len())
     }
 
     fn event(&self, wire_row: usize) -> Option<Event> {
-        (wire_row < self.n_events()).then(|| self.columns.event(wire_row))
+        (wire_row < self.n_events()).then(|| self.wire_event(wire_row))
     }
 
     fn event_for_spike(&self, spike_row: usize) -> Option<Event> {
@@ -286,7 +305,7 @@ impl GenerativeProvider for JanusBundleProvider {
 
     fn event_rows(&self, segment_id: u32, t_start: u64, t_stop: u64) -> Result<Range<usize>> {
         self.window(segment_id, t_start, t_stop)?;
-        Ok(self.columns.timeline().rows(segment_id, t_start..t_stop))
+        Ok(self.active_rows(segment_id, t_start..t_stop))
     }
 
     fn n_components(&self) -> usize {
@@ -294,23 +313,22 @@ impl GenerativeProvider for JanusBundleProvider {
     }
 
     fn component(&self, component_id: i64) -> Result<Component> {
-        let c = self.components.read(component_id)?;
+        let mut c = self.components.read(component_id)?;
         let seg = self.window(c.segment_id, c.t_start, c.t_stop)?;
         for alt in &c.alternatives {
             for event in &alt.events {
                 event.validate(seg, &self.versions)?;
             }
         }
+        if let Some(&selected) = self.overlay.selected.get(&component_id) {
+            c.selected_alternative_idx = selected;
+        }
         Ok(c)
     }
 
     fn render_template(&self, template_version_idx: u32) -> Result<Vec<f64>> {
-        ensure!(
-            (template_version_idx as usize) < self.versions.len(),
-            "no template version {template_version_idx}"
-        );
+        let knots = self.template_coefficients(template_version_idx)?;
         let spline = self.spline();
-        let knots = self.knots(template_version_idx);
         let mut out = vec![0.; knots.len()];
         spline.add(&mut out, 0, knots, spline.pre as u64, 0.0, 1.0);
         Ok(out)

@@ -505,6 +505,31 @@ impl ClusterIndex {
         self.similar_templates = provider.similar_templates().to_vec();
     }
 
+    /// Component replacement can change both spike count and ordering. Never
+    /// rebucket the provider's immutable fitted arrays over the active rows.
+    #[cfg(feature = "native")]
+    pub(crate) fn rebuild_janus(
+        &mut self,
+        model: &dyn sorrel_io::GenerativeProvider,
+        cluster: impl Fn(u32) -> ClusterId,
+    ) {
+        self.spike_times.clear();
+        self.spike_clusters.clear();
+        self.spike_amplitudes.clear();
+        self.spike_templates.clear();
+        let segments = model.segments();
+        for row in 0..model.n_events() {
+            let event = model.event_for_spike(row).expect("active Janus row");
+            let start = segments[event.segment_id as usize].start_sample;
+            self.spike_times
+                .push(SampleIndex(start + event.sample_index));
+            self.spike_clusters.push(cluster(event.unit_idx));
+            self.spike_amplitudes.push(event.amplitude_rel as f32);
+            self.spike_templates.push(event.template_version_idx);
+        }
+        self.rebuild_all_buckets();
+    }
+
     /// Janus stores spline coefficients, not voltage samples. Use the same
     /// zero-shift, unit-amplitude rendering as the generative views.
     #[cfg(feature = "native")]
@@ -635,15 +660,10 @@ impl ClusterIndex {
         let pre_source = self.snapshot(source);
         let pre_new = self.snapshot(new_cluster);
 
-        // Translate local indices to global spike indices via the source's
-        // bucket. (Local i -> global = position of the i-th spike of the
-        // source in the global arrays. Easiest path: rebuild a small mapping
-        // by walking the global arrays once.)
-        let global_idx: Vec<u32> = self.global_indices_for(source);
-
+        // The snapshot already holds the local-to-global row map.
         // Reassign the chosen spikes.
         for &li in local_idx {
-            if let Some(&gi) = global_idx.get(li as usize) {
+            if let Some(&gi) = pre_source.global_indices.get(li as usize) {
                 self.spike_clusters[gi as usize] = new_cluster;
             }
         }
@@ -681,7 +701,7 @@ impl ClusterIndex {
     fn snapshot(&self, c: ClusterId) -> ClusterSnapshot {
         ClusterSnapshot {
             cluster: c,
-            global_indices: self.global_indices_for(c),
+            global_indices: self.global_indices(c).to_vec(),
             times: self.times_per_cluster[c.idx()].clone(),
             amps: self
                 .amps_per_cluster
@@ -715,11 +735,6 @@ impl ClusterIndex {
         self.amps_per_cluster[c] = snap.amps;
         self.templates_per_cluster[c] = snap.templates;
         self.indices_per_cluster[c] = snap.global_indices;
-    }
-
-    /// Sorted list of global spike indices currently belonging to `cluster`.
-    fn global_indices_for(&self, cluster: ClusterId) -> Vec<u32> {
-        self.global_indices(cluster).to_vec()
     }
 
     /// Rebuild the cached bucket for `cluster` from the global per-spike
@@ -937,28 +952,23 @@ impl ClusterIndex {
 
     /// Rebuild every bucket in one pass over the global arrays.
     fn rebuild_all_buckets(&mut self) {
-        let k = self.times_per_cluster.len();
-        let mut times = vec![Vec::new(); k];
-        let mut amps: Vec<Vec<f32>> = vec![Vec::new(); k];
-        let mut templates: Vec<Vec<u32>> = vec![Vec::new(); k];
-        let mut indices: Vec<Vec<u32>> = vec![Vec::new(); k];
+        self.times_per_cluster.iter_mut().for_each(Vec::clear);
+        self.amps_per_cluster.iter_mut().for_each(Vec::clear);
+        self.templates_per_cluster.iter_mut().for_each(Vec::clear);
+        self.indices_per_cluster.iter_mut().for_each(Vec::clear);
         let has_amps = !self.spike_amplitudes.is_empty();
         let has_templates = !self.spike_templates.is_empty();
         for (i, c) in self.spike_clusters.iter().enumerate() {
             let c = c.idx();
-            times[c].push(self.spike_times[i]);
-            indices[c].push(i as u32);
+            self.times_per_cluster[c].push(self.spike_times[i]);
+            self.indices_per_cluster[c].push(i as u32);
             if has_amps {
-                amps[c].push(self.spike_amplitudes[i]);
+                self.amps_per_cluster[c].push(self.spike_amplitudes[i]);
             }
             if has_templates {
-                templates[c].push(self.spike_templates[i]);
+                self.templates_per_cluster[c].push(self.spike_templates[i]);
             }
         }
-        self.times_per_cluster = times;
-        self.amps_per_cluster = amps;
-        self.templates_per_cluster = templates;
-        self.indices_per_cluster = indices;
     }
 }
 

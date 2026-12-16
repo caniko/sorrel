@@ -9,6 +9,9 @@ pub mod blind;
 #[cfg(feature = "native")]
 pub mod brief;
 #[cfg(feature = "native")]
+#[path = "journal/bundle.rs"]
+pub mod bundle;
+#[cfg(feature = "native")]
 pub mod cache;
 pub mod cluster_index;
 pub mod command;
@@ -78,6 +81,8 @@ pub use brief::{quantise, render_brief, BriefOpts, Flag, FLAGS};
 pub use cache::correlograms::{acg_or_compute, ccg_or_compute};
 pub use cluster_index::{ClusterIndex, MergeRecord, SplitRecord};
 pub use command::{describe_command, Actor, CurationCommand, Method, PhyLabelOp, UnitOrigin};
+#[cfg(feature = "native")]
+pub use command::{CommandClass, DuplicateMode, GenerativeEvent, NoteTarget};
 #[cfg(feature = "native")]
 pub use curation_json::write_curation_json;
 #[cfg(feature = "dev")]

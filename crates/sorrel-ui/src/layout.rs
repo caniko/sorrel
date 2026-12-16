@@ -580,6 +580,10 @@ pub fn window_shortcuts(ctx: &egui::Context) {
 pub enum ViewAction {
     /// Seek the trace window to this sample (Raster click).
     Seek(u64),
+    Janus {
+        expected_version: u64,
+        command: sorrel_data::CurationCommand,
+    },
     /// Lasso and k-means keep the hits in the original cluster; a threshold moves them out.
     Split {
         expected_version: u64,
@@ -781,7 +785,13 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
                 .cache
                 .janus
                 .get_or_insert_with(Default::default)
-                .toolbar(ui, self.trace.cfg);
+                .toolbar(
+                    ui,
+                    self.trace.cfg,
+                    session,
+                    self.focused_cluster,
+                    (*self.trace.window_start, *self.trace.window_len),
+                );
         }
         ui.horizontal(|ui| {
             let window_ms = *self.trace.window_len as f32 * 1000.0 / sr;

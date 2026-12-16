@@ -153,6 +153,7 @@ impl JanusBundleProvider {
             coefficients,
             columns,
             wire_by_spike,
+            overlay: Default::default(),
             components,
             notes: read_notes(root)?,
             units,
@@ -199,6 +200,10 @@ impl DataProvider for JanusBundleProvider {
     type Label = PhyLabel;
 
     fn generative(&self) -> Option<&dyn GenerativeProvider> {
+        Some(self)
+    }
+
+    fn janus_mut(&mut self) -> Option<&mut JanusBundleProvider> {
         Some(self)
     }
 

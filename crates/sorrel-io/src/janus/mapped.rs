@@ -169,6 +169,17 @@ impl Columns {
         self.timeline().spike_order(&self.unit_idx)
     }
 
+    pub fn units(&self) -> &[i32] {
+        &self.unit_idx
+    }
+
+    pub fn identities(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.event_id
+            .iter()
+            .copied()
+            .zip(self.component_id.iter().copied())
+    }
+
     pub fn event(&self, row: usize) -> Event {
         Event {
             event_id: self.event_id[row],

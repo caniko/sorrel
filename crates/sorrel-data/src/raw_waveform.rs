@@ -200,7 +200,7 @@ pub fn measure<P: DataProvider>(session: &Session<P>, c: ClusterId) -> Result<Ra
 
 #[cfg(all(test, feature = "native"))]
 #[path = "../../sorrel-io/tests/support/janus.rs"]
-mod janus_fixture;
+pub(crate) mod janus_fixture;
 
 #[cfg(all(test, feature = "native"))]
 pub(crate) fn janus_session() -> (tempfile::TempDir, Session<sorrel_io::JanusBundleProvider>) {

@@ -86,8 +86,17 @@ fn slot(node: Option<u64>) -> usize {
 /// captures the *prior* state of any cell that the forward op overwrote.
 #[derive(Debug)]
 enum InverseOp<L: Copy> {
-    /// No-op (note in V1; emitted for unrecognised stub variants too).
+    /// Deferred physical requests and annotations outside the cluster table.
     None,
+    #[cfg(feature = "native")]
+    Component {
+        id: i64,
+        events: Vec<sorrel_io::janus::Event>,
+        selected: Option<u32>,
+    },
+    /// Janus moves assignments only, not the units' annotations.
+    #[cfg(feature = "native")]
+    JanusMerge(MergeRecord),
     Relabel {
         cluster: ClusterId,
         prev: L,
@@ -130,6 +139,17 @@ enum InverseOp<L: Copy> {
         /// Tags of the Auto clusters that gained `tuned`, before the add.
         prev_tags: Vec<(ClusterId, Vec<String>)>,
     },
+}
+
+impl<L: Copy> InverseOp<L> {
+    fn merge_record(&self) -> Option<&MergeRecord> {
+        match self {
+            Self::Merge { record, .. } => Some(record),
+            #[cfg(feature = "native")]
+            Self::JanusMerge(record) => Some(record),
+            _ => None,
+        }
+    }
 }
 
 /// One edit in the action tree. Node ids are indices into `Session::nodes`.
@@ -204,6 +224,8 @@ pub struct Session<P: DataProvider> {
     /// Exposure overrides for curated units with distinct observation windows.
     unit_spans: HashMap<ClusterId, SessionSpan>,
     journal: Journal,
+    #[cfg(feature = "native")]
+    bundle: Option<Box<janus::BundleState>>,
     /// The action tree; state at a node = provider (the root) + the path.
     nodes: Vec<Node<P::Label>>,
     head: Option<u64>,
@@ -277,6 +299,8 @@ impl<P: DataProvider> Session<P> {
             cluster_index,
             unit_spans: HashMap::new(),
             journal,
+            #[cfg(feature = "native")]
+            bundle: None,
             nodes: Vec::new(),
             head: None,
             last_child: vec![None],
@@ -319,6 +343,9 @@ impl<P: DataProvider> Session<P> {
     where
         P: HasAmplitudes,
     {
+        if self.bundle.is_some() {
+            return; // already seeded in active spike order
+        }
         let Some(dataset_dir) = self.cache_dataset_dir() else {
             self.cluster_index.seed_amplitudes(&self.provider);
             return;
@@ -560,6 +587,10 @@ impl<P: DataProvider> Session<P> {
     where
         P: HasSpikeTemplates,
     {
+        #[cfg(feature = "native")]
+        if self.bundle.is_some() {
+            return; // the provider's buckets are the fitted baseline
+        }
         self.cluster_index.seed_templates(&self.provider);
     }
 
@@ -577,12 +608,6 @@ impl<P: DataProvider> Session<P> {
         P: HasTemplateWaveforms,
     {
         self.cluster_index.seed_template_waveforms(&self.provider);
-    }
-
-    #[cfg(feature = "native")]
-    pub(crate) fn seed_janus_waveforms(&mut self) -> Result<()> {
-        let model = self.provider.generative().expect("Janus model");
-        self.cluster_index.seed_janus_waveforms(model)
     }
 
     /// True when template waveforms have been seeded.
@@ -935,6 +960,10 @@ impl<P: DataProvider> Session<P> {
     /// `sorrel auto` stay tag-free). Retags go first so a merge unions, and
     /// a split child inherits, the cleaned set.
     pub fn with_human_review(&self, cmd: CurationCommand) -> CurationCommand {
+        #[cfg(feature = "native")]
+        if self.bundle.is_some() {
+            return cmd;
+        }
         let children: &[CurationCommand] = match &cmd {
             CurationCommand::Batch { children } => children,
             CurationCommand::Undo | CurationCommand::Redo => return cmd,
@@ -978,6 +1007,10 @@ impl<P: DataProvider> Session<P> {
     /// `cmd` (or each child of a `Batch`) as an agent edit: the touched
     /// clusters first gain `src:agent`, in the same undoable batch.
     pub fn with_agent_source(&self, cmd: CurationCommand) -> CurationCommand {
+        #[cfg(feature = "native")]
+        if self.bundle.is_some() {
+            return cmd;
+        }
         let kids: &[CurationCommand] = match &cmd {
             CurationCommand::Batch { children } => children,
             other => std::slice::from_ref(other),
@@ -1179,6 +1212,20 @@ impl<P: DataProvider> Session<P> {
             .collect()
     }
 
+    // A component replacement can shift unrelated global indices. A snapshot
+    // from before that change is meaningful again only after undoing it.
+    fn current_inverse(&self, node: u64) -> Option<&InverseOp<P::Label>> {
+        #[cfg(feature = "native")]
+        if self
+            .bundle
+            .as_ref()
+            .is_some_and(|b| node < b.rows_from(self.head))
+        {
+            return None;
+        }
+        self.nodes.get(node as usize)?.inverse.as_ref()
+    }
+
     /// The clusters `node` changed, each with the global spike indices it held
     /// just before the node was applied: a merge's sources and target, a
     /// split's source, a batch's children (the first state seen per cluster).
@@ -1199,9 +1246,6 @@ impl<P: DataProvider> Session<P> {
                 }
             };
             match inv {
-                InverseOp::Merge { record, .. } => {
-                    record.memberships().for_each(|(c, g)| push(c, g));
-                }
                 InverseOp::Split { record, .. } => {
                     let (c, g) = record.pre_source_membership();
                     push(c, g);
@@ -1212,10 +1256,14 @@ impl<P: DataProvider> Session<P> {
                 InverseOp::Batch { inverses } => {
                     inverses.iter().for_each(|k| collect(k, out, born));
                 }
-                _ => {}
+                _ => {
+                    if let Some(record) = inv.merge_record() {
+                        record.memberships().for_each(|(c, g)| push(c, g));
+                    }
+                }
             }
         }
-        let inv = self.nodes.get(node as usize)?.inverse.as_ref()?;
+        let inv = self.current_inverse(node)?;
         let mut out = Vec::new();
         collect(inv, &mut out, &mut Vec::new());
         (!out.is_empty()).then_some(out)
@@ -1226,19 +1274,20 @@ impl<P: DataProvider> Session<P> {
     /// for the clusters as they were before the merge. `None` when no merge
     /// on the path targets it.
     pub fn last_merge_into(&self, cluster: ClusterId) -> Option<u64> {
-        fn hits(cmd: &CurationCommand, c: ClusterId) -> bool {
-            match cmd {
-                CurationCommand::Merge { sources, target } => {
-                    *target == c && sources.iter().any(|s| s != target)
-                }
-                CurationCommand::Batch { children } => children.iter().any(|k| hits(k, c)),
-                _ => false,
+        fn hits<L: Copy>(inv: &InverseOp<L>, c: ClusterId) -> bool {
+            match inv {
+                InverseOp::Batch { inverses } => inverses.iter().any(|k| hits(k, c)),
+                _ => inv.merge_record().is_some_and(|record| {
+                    let mut memberships = record.memberships();
+                    memberships.next().is_some_and(|(target, _)| target == c)
+                        && memberships.next().is_some()
+                }),
             }
         }
-        self.path(self.head)
-            .into_iter()
-            .rev()
-            .find(|&n| hits(&self.nodes[n as usize].cmd, cluster))
+        self.path(self.head).into_iter().rev().find(|&n| {
+            self.current_inverse(n)
+                .is_some_and(|inv| hits(inv, cluster))
+        })
     }
 
     /// The clusters as they were just before the *last* merge into `cluster`
@@ -1251,20 +1300,17 @@ impl<P: DataProvider> Session<P> {
         node: u64,
         cluster: ClusterId,
     ) -> Option<Vec<(ClusterId, Vec<u32>)>> {
-        fn last<L: Copy>(
-            inv: &InverseOp<L>,
-            c: ClusterId,
-        ) -> Option<&crate::cluster_index::MergeRecord> {
+        fn last<L: Copy>(inv: &InverseOp<L>, c: ClusterId) -> Option<&MergeRecord> {
             match inv {
-                // The record's first snapshot is the target's.
-                InverseOp::Merge { record, .. } => {
+                InverseOp::Batch { inverses } => inverses.iter().rev().find_map(|k| last(k, c)),
+                _ => {
+                    // The record's first snapshot is the target's.
+                    let record = inv.merge_record()?;
                     (record.memberships().next()?.0 == c).then_some(record)
                 }
-                InverseOp::Batch { inverses } => inverses.iter().rev().find_map(|k| last(k, c)),
-                _ => None,
             }
         }
-        let inv = self.nodes.get(node as usize)?.inverse.as_ref()?;
+        let inv = self.current_inverse(node)?;
         let record = last(inv, cluster)?;
         Some(record.memberships().map(|(c, g)| (c, g.to_vec())).collect())
     }
@@ -1274,15 +1320,12 @@ impl<P: DataProvider> Session<P> {
     pub fn has_pre_edit(&self, node: u64) -> bool {
         fn moves<L: Copy>(inv: &InverseOp<L>) -> bool {
             match inv {
-                InverseOp::Merge { .. } | InverseOp::Split { .. } => true,
+                InverseOp::Split { .. } => true,
                 InverseOp::Batch { inverses } => inverses.iter().any(moves),
-                _ => false,
+                _ => inv.merge_record().is_some(),
             }
         }
-        self.nodes
-            .get(node as usize)
-            .and_then(|n| n.inverse.as_ref())
-            .is_some_and(moves)
+        self.current_inverse(node).is_some_and(moves)
     }
 
     /// Node ids from the root down to `node` (empty for the root).
@@ -1335,7 +1378,7 @@ impl<P: DataProvider> Session<P> {
                         bail!("journal node {id} has parent {parent:?} outside the tree");
                     }
                     last_node = Some((id, self.last_child[slot(parent)]));
-                    self.push_node(rec);
+                    self.push_node(rec, None);
                     target = Some(id);
                 }
                 Record::Head { node } => {
@@ -1374,11 +1417,11 @@ impl<P: DataProvider> Session<P> {
 
     /// Add a node record to the tree (not applied) and make it its parent's
     /// most recent child.
-    fn push_node(&mut self, rec: Record) {
+    fn push_node(&mut self, rec: Record, bundle_key: Option<u64>) {
         let Record::Node { id, parent, .. } = rec else {
             unreachable!("push_node takes nodes")
         };
-        let key = record_hash(self.key(parent), &rec);
+        let key = bundle_key.unwrap_or_else(|| record_hash(self.key(parent), &rec));
         let Record::Node {
             actor, ts_ms, cmd, ..
         } = rec
@@ -1425,6 +1468,10 @@ impl<P: DataProvider> Session<P> {
                 .expect("nodes on the head path hold inverses");
             self.head = node.parent;
             self.apply_inverse(inv);
+            #[cfg(feature = "native")]
+            if let Some(bundle) = &mut self.bundle {
+                bundle.rewind(n);
+            }
         }
         for &n in &to[common..] {
             // Taken out for the apply, so a large payload is never cloned.
@@ -1433,9 +1480,28 @@ impl<P: DataProvider> Session<P> {
             let node = &mut self.nodes[n as usize];
             node.cmd = cmd;
             node.inverse = Some(applied?);
+            #[cfg(feature = "native")]
+            if let Some(bundle) = &mut self.bundle {
+                bundle.restore(n);
+            }
             self.head = Some(n);
         }
         self.visit(target);
+        Ok(())
+    }
+
+    fn ensure_editable(&self) -> Result<()>
+    where
+        P: ApplyPhyLabel,
+    {
+        #[cfg(feature = "native")]
+        if self.bundle.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !P::READ_ONLY,
+            "read-only session; open and seed the Janus bundle first"
+        );
         Ok(())
     }
 
@@ -1446,7 +1512,7 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
-        anyhow::ensure!(!P::READ_ONLY, "Janus bundles are read-only");
+        self.ensure_editable()?;
         if self.record_sink.is_some() {
             bail!("history jumps aren't available on a remote guest yet");
         }
@@ -1506,8 +1572,8 @@ impl<P: DataProvider> Session<P> {
         self.dispatch_as(Actor::Human, cmd)
     }
 
-    /// Durably journal then apply. The fsync happens *before* the in-memory
-    /// state changes, satisfying the crash-safety contract.
+    /// Durably journal then apply on disk-backed sessions. Janus edits are
+    /// staged in memory and published only by an explicit bundle save.
     ///
     /// A forward command becomes a new child of the head (a new branch when
     /// the head already has children). `Undo` checks out the parent and
@@ -1517,7 +1583,7 @@ impl<P: DataProvider> Session<P> {
     where
         P: ApplyPhyLabel,
     {
-        anyhow::ensure!(!P::READ_ONLY, "Janus bundles are read-only");
+        self.ensure_editable()?;
         match cmd {
             CurationCommand::Undo => {
                 let Some(h) = self.head else { return Ok(()) };
@@ -1531,6 +1597,10 @@ impl<P: DataProvider> Session<P> {
                 return self.move_head(Some(c), Some(&cmd));
             }
             _ => {}
+        }
+        #[cfg(feature = "native")]
+        if self.bundle.is_some() {
+            return self.dispatch_bundle(actor, cmd, None);
         }
         // Fail closed before anything reaches the journal.
         self.check_gate(&cmd)?;
@@ -1555,7 +1625,7 @@ impl<P: DataProvider> Session<P> {
             sink(cmd);
         }
         let redo_target = self.last_child[slot(self.head)];
-        self.push_node(rec);
+        self.push_node(rec, None);
         let cmd = std::mem::replace(&mut self.nodes[id as usize].cmd, CurationCommand::Undo);
         let applied = self.apply_forward(&cmd);
         self.nodes[id as usize].cmd = cmd;
@@ -1628,6 +1698,8 @@ impl<P: DataProvider> Session<P> {
                 }
                 Ok(InverseOp::Batch { inverses })
             }
+            #[cfg(feature = "native")]
+            other if other.is_bundle_command() => self.apply_bundle_step(other, None),
             other => Ok(self.apply_simple(other)),
         }
     }
@@ -1734,6 +1806,10 @@ impl<P: DataProvider> Session<P> {
             }
             CurationCommand::Batch { children } => {
                 children.iter().try_for_each(|c| self.check_ids_in(c, st))
+            }
+            #[cfg(feature = "native")]
+            cmd if cmd.is_bundle_command() => {
+                bail!("Janus commands require a seeded bundle session")
             }
             _ => Ok(()),
         }
@@ -1879,16 +1955,32 @@ impl<P: DataProvider> Session<P> {
                 debug_assert!(false, "Undo/Redo handled by caller, not apply_forward");
                 InverseOp::None
             }
+            #[cfg(feature = "native")]
+            _ => unreachable!("Janus commands handled by apply_forward"),
         }
     }
 
     fn apply_inverse(&mut self, inv: InverseOp<P::Label>) {
         match inv {
             InverseOp::None => {}
+            #[cfg(feature = "native")]
+            InverseOp::Component {
+                id,
+                events,
+                selected,
+            } => {
+                self.replace_janus_component(id, &events, selected)
+                    .expect("the preceding active component was valid");
+            }
             InverseOp::Relabel { cluster, prev } => {
                 if let Some(slot) = self.labels.get_mut(cluster.idx()) {
                     *slot = prev;
                 }
+            }
+            #[cfg(feature = "native")]
+            InverseOp::JanusMerge(record) => {
+                self.sync_merge(&record, None);
+                self.cluster_index.unmerge(record);
             }
             InverseOp::Merge {
                 labels,
@@ -1918,6 +2010,10 @@ impl<P: DataProvider> Session<P> {
                 parent_tags,
             } => {
                 let child = record.new_cluster;
+                #[cfg(feature = "native")]
+                if self.bundle.is_some() {
+                    self.undo_bundle_split(record.source, child);
+                }
                 self.unit_spans.remove(&child);
                 self.swap_tags(child, Vec::new());
                 set_slot(&mut self.origins, child, UnitOrigin::Auto);
@@ -2076,11 +2172,8 @@ fn collect_affected_clusters(cmd: &CurationCommand, out: &mut Vec<ClusterId>) {
                 collect_affected_clusters(child, out);
             }
         }
-        // Tags never touch spikes, so no cache depends on them.
-        CurationCommand::Tag { .. }
-        | CurationCommand::Undo
-        | CurationCommand::Redo
-        | CurationCommand::AddSpikes(_) => {}
+        // Tags never touch spikes. Bundle commands never use a disk cache.
+        _ => {}
     }
 }
 
@@ -2095,9 +2188,851 @@ const _: fn() = || {
     assert_send_sync::<Session<sorrel_io::KilosortProvider>>();
 };
 
+#[cfg(feature = "native")]
+mod janus {
+    use super::*;
+    use crate::bundle::{BundleJournal, BundleRecord};
+    use crate::{DuplicateMode, NoteTarget};
+    use anyhow::{ensure, Context};
+    use sorrel_io::janus::{Event, Note};
+    use sorrel_io::{GenerativeProvider, JanusBundleProvider};
+    use std::collections::{BTreeSet, HashSet};
+
+    #[derive(Default)]
+    struct Applied {
+        records: Vec<BundleRecord>,
+        notes: Vec<Note>,
+    }
+
+    // A matched standalone note moves from its original slot to journal order.
+    // Keep only the inactive version here (standalone on-path, merged off-path).
+    struct PairedNote {
+        index: usize,
+        inactive: Note,
+    }
+
+    // A tree node can represent several wire records. Keep exactly one copy
+    // of their envelopes on the active path or parked at the undone node.
+    struct BundleNode {
+        record_start: usize,
+        note_start: usize,
+        paired: Option<Box<PairedNote>>,
+        rows_from: u64,
+        parked: Option<Box<Applied>>,
+        touched: Vec<ClusterId>,
+    }
+
+    impl BundleNode {
+        fn apply_pair(&mut self, notes: &mut [Note]) {
+            if let Some(pair) = &mut self.paired {
+                std::mem::swap(&mut notes[pair.index], &mut pair.inactive);
+                notes[pair.index..].rotate_left(1);
+            }
+        }
+    }
+
+    pub(super) struct BundleState {
+        journal: BundleJournal,
+        active: Applied,
+        nodes: Vec<BundleNode>,
+        // Reserved even when paired: undo and alternate branches must still skip them.
+        standalone: BTreeSet<u64>,
+        // Fitted units are dense. Only split units need a translation table.
+        fitted: u32,
+        split_units: Vec<i32>,
+        split_clusters: HashMap<i32, ClusterId>,
+    }
+
+    impl BundleState {
+        fn cluster(&self, unit: i32) -> Option<ClusterId> {
+            if (unit as u32) < self.fitted {
+                Some(ClusterId(unit as u32))
+            } else {
+                self.split_clusters.get(&unit).copied()
+            }
+        }
+
+        fn unit(&self, cluster: ClusterId) -> Option<i32> {
+            if cluster.0 < self.fitted {
+                Some(cluster.0 as i32)
+            } else {
+                self.split_units
+                    .get((cluster.0 - self.fitted) as usize)
+                    .copied()
+            }
+        }
+
+        fn next_seq(&self) -> Result<u64> {
+            self.active
+                .records
+                .last()
+                .map_or(0, |r| r.seq)
+                .max(self.standalone.last().copied().unwrap_or(0))
+                .checked_add(1)
+                .context("Janus journal sequence exhausted")
+        }
+
+        pub(super) fn rows_from(&self, head: Option<u64>) -> u64 {
+            head.map_or(0, |id| self.nodes[id as usize].rows_from)
+        }
+
+        fn pair_note(
+            &self,
+            record: &BundleRecord,
+            note: &mut Option<Note>,
+        ) -> Result<Option<Box<PairedNote>>> {
+            let seq = record.seq;
+            if !self.standalone.contains(&seq) {
+                return Ok(None);
+            }
+            let journal = note
+                .take()
+                .with_context(|| format!("note at seq {seq} conflicts with {}", record.kind))?;
+            let (index, mirror) = self
+                .active
+                .notes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.seq == Some(seq))
+                .expect("an increasing sequence cannot already be paired");
+            let inactive = journal.with_mirror(mirror)?;
+            Ok(Some(Box::new(PairedNote { index, inactive })))
+        }
+
+        pub(super) fn rewind(&mut self, id: u64) {
+            let node = &mut self.nodes[id as usize];
+            node.parked = Some(Box::new(Applied {
+                records: self.active.records.split_off(node.record_start),
+                notes: self.active.notes.split_off(node.note_start),
+            }));
+            if let Some(pair) = &mut node.paired {
+                self.active.notes[pair.index..].rotate_right(1);
+                std::mem::swap(&mut self.active.notes[pair.index], &mut pair.inactive);
+            }
+        }
+
+        pub(super) fn restore(&mut self, id: u64) {
+            let node = &mut self.nodes[id as usize];
+            let parked = node.parked.take().expect("off-path node");
+            node.apply_pair(&mut self.active.notes);
+            self.active.records.extend(parked.records);
+            self.active.notes.extend(parked.notes);
+        }
+    }
+
+    impl Session<JanusBundleProvider> {
+        pub(crate) fn seed_bundle(&mut self) -> Result<()> {
+            ensure!(self.bundle.is_none(), "Janus session already seeded");
+            let journal = self.journal.open_bundle_log()?;
+            let count = journal.records().len();
+            self.cluster_index.seed_janus_waveforms(&self.provider)?;
+            self.cluster_index.rebuild_janus(&self.provider, ClusterId);
+
+            let mut active = Applied {
+                records: Vec::with_capacity(count),
+                notes: Vec::with_capacity(self.provider.notes().len()),
+            };
+            let mut standalone = BTreeSet::new();
+            let mut mirrors = HashMap::new();
+            for note in self.provider.notes() {
+                if let Some(seq) = note.seq {
+                    // Standalone notes can also carry a journal envelope.
+                    // Only a matching entry in this sidecar makes a mirror.
+                    if journal
+                        .records()
+                        .binary_search_by_key(&seq, |r| r.seq)
+                        .is_ok()
+                    {
+                        mirrors.insert(seq, note.clone());
+                        continue;
+                    }
+                    standalone.insert(seq);
+                }
+                active.notes.push(note.clone());
+            }
+            self.bundle = Some(Box::new(BundleState {
+                journal,
+                active,
+                nodes: Vec::with_capacity(count),
+                standalone,
+                fitted: self.provider.n_clusters(),
+                split_units: Vec::new(),
+                split_clusters: HashMap::new(),
+            }));
+            let result = (|| {
+                for i in 0..count {
+                    let record = self.bundle.as_ref().unwrap().journal.records()[i].clone();
+                    let seq = record.seq;
+                    let note = if record.kind == "SetNote" {
+                        Some(
+                            mirrors
+                                .remove(&seq)
+                                .context("Janus notes changed during open")?,
+                        )
+                    } else {
+                        None
+                    };
+                    self.import_bundle_record(record, note)
+                        .with_context(|| format!("replaying Janus journal seq {seq}"))?;
+                }
+                ensure!(mirrors.is_empty(), "Janus journal changed during open");
+                Ok(())
+            })();
+            if let Err(e) = result {
+                // A failed load must not expose a writable partial history.
+                self.move_to(None)?;
+                self.nodes.clear();
+                self.last_child = vec![None];
+                self.bundle = None;
+                self.journal = Journal::bundle(
+                    self.journal.bundle_root().unwrap(),
+                    self.journal.baseline(),
+                    self.provider.n_clusters(),
+                )?;
+                return Err(e);
+            }
+            self.mark_saved();
+            Ok(())
+        }
+    }
+
+    impl<P: DataProvider> Session<P> {
+        /// Flattened v1 path, including the applied portion of the loaded journal.
+        pub fn bundle_records(&self) -> &[BundleRecord] {
+            self.bundle.as_ref().map_or(&[], |b| &b.active.records)
+        }
+
+        /// Standalone notes followed by applied SetNote records, without mirrors.
+        pub fn bundle_notes(&self) -> &[Note] {
+            self.bundle.as_ref().map_or(&[], |b| &b.active.notes)
+        }
+
+        pub fn janus_unit_idx(&self, cluster: ClusterId) -> Option<i32> {
+            self.bundle.as_ref()?.unit(cluster)
+        }
+
+        pub fn janus_cluster(&self, unit_idx: i32) -> Option<ClusterId> {
+            self.bundle.as_ref()?.cluster(unit_idx)
+        }
+
+        pub(crate) fn bundle_node_clusters(&self, node: u64) -> Option<&[ClusterId]> {
+            Some(&self.bundle.as_ref()?.nodes.get(node as usize)?.touched)
+        }
+
+        pub fn save_bundle_journal(&mut self) -> Result<()> {
+            let bundle = self.bundle.as_mut().context("not a seeded Janus session")?;
+            bundle.journal.save(&bundle.active.records)?;
+            self.mark_saved();
+            Ok(())
+        }
+
+        fn model(&self) -> &dyn GenerativeProvider {
+            self.provider.generative().expect("seeded Janus provider")
+        }
+
+        fn cluster_for_unit(&self, unit: i32) -> Result<ClusterId> {
+            self.janus_cluster(unit)
+                .with_context(|| format!("unknown Janus unit {unit}"))
+        }
+
+        fn active_event(&self, id: i64) -> Result<Event> {
+            let model = self.model();
+            (0..model.n_events())
+                .filter_map(|row| model.event(row))
+                .find(|e| e.event_id == id)
+                .with_context(|| format!("no active Janus event {id}"))
+        }
+
+        // Merge and split never reorder spike rows. The inverse uses the same
+        // membership snapshots, after any later replacements have been undone.
+        pub(super) fn sync_merge(&mut self, record: &MergeRecord, target: Option<i32>) {
+            let bundle = self.bundle.as_ref().unwrap();
+            let model = self.provider.janus_mut().unwrap();
+            for (source, rows) in record.memberships().skip(1) {
+                let unit = target.unwrap_or_else(|| bundle.unit(source).unwrap());
+                for &row in rows {
+                    model.set_spike_unit(row as usize, unit as u32);
+                }
+            }
+        }
+
+        fn assign_split(&mut self, child: ClusterId, unit: i32) {
+            let model = self.provider.janus_mut().unwrap();
+            for &row in self.cluster_index.global_indices(child) {
+                model.set_spike_unit(row as usize, unit as u32);
+            }
+        }
+
+        pub(super) fn undo_bundle_split(&mut self, source: ClusterId, child: ClusterId) {
+            let bundle = self.bundle.as_mut().unwrap();
+            let unit = bundle.split_units.pop().unwrap();
+            bundle.split_clusters.remove(&unit);
+            self.assign_split(child, self.janus_unit_idx(source).unwrap());
+        }
+
+        pub(super) fn replace_janus_component(
+            &mut self,
+            id: i64,
+            events: &[Event],
+            selected: Option<u32>,
+        ) -> Result<()> {
+            let model = self.provider.janus_mut().unwrap();
+            model.replace_component(id, events, selected)?;
+            let bundle = self.bundle.as_ref().unwrap();
+            self.cluster_index
+                .rebuild_janus(model, |unit| bundle.cluster(unit as i32).unwrap());
+            Ok(())
+        }
+    }
+
+    impl<P: ApplyPhyLabel> Session<P> {
+        /// Import without reissuing the author's sequence number or timestamp.
+        pub fn apply_bundle_record(&mut self, record: BundleRecord) -> Result<()> {
+            ensure!(self.bundle.is_some(), "not a seeded Janus session");
+            self.import_bundle_record(record, None)
+        }
+
+        fn import_bundle_record(
+            &mut self,
+            mut record: BundleRecord,
+            mirror: Option<Note>,
+        ) -> Result<()> {
+            let bundle = self.bundle.as_ref().unwrap();
+            ensure!(
+                bundle
+                    .active
+                    .records
+                    .last()
+                    .is_none_or(|r| r.seq < record.seq),
+                "Janus seq {} must increase",
+                record.seq
+            );
+            let note = if let Some(note) = mirror {
+                ensure!(
+                    record.payload["target_kind"] == note.target_kind
+                        && record.payload["target_id"] == note.target_id
+                        && record.payload["text"] == note.text,
+                    "Janus note changed during open at seq {}",
+                    record.seq
+                );
+                Some(note)
+            } else {
+                record.note()?
+            };
+            let cmd = if let Some(name) = record.payload["target_id"]
+                .as_str()
+                .filter(|_| record.kind == "SetNote" && record.payload["target_kind"] == "unit")
+            {
+                // Decode with the fitted index, but retain the producer's name
+                // in the original record and materialized note.
+                let version = self
+                    .model()
+                    .template_versions()
+                    .iter()
+                    .find(|v| v.unit_id == name)
+                    .with_context(|| format!("unknown Janus unit_id {name:?}"))?;
+                let original =
+                    std::mem::replace(&mut record.payload["target_id"], version.unit_idx.into());
+                let cmd = record.command()?;
+                record.payload["target_id"] = original;
+                cmd
+            } else {
+                record.command()?
+            };
+            let actor = if record.author == "curator" {
+                Actor::Human
+            } else {
+                Actor::Remote {
+                    peer: record.author.clone(),
+                }
+            };
+            self.dispatch_bundle(actor, cmd, Some((record, note)))
+        }
+
+        // Resolve local indices immediately before each child, not against
+        // the pre-batch buckets. A wire split, unlike a GUI split, may move all.
+        fn normalize_bundle(&self, cmd: &mut CurationCommand) -> Result<()> {
+            use CurationCommand::*;
+            let unit = |c: ClusterId| {
+                self.janus_unit_idx(c)
+                    .with_context(|| format!("unknown cluster {}", c.0))
+            };
+            *cmd = match cmd {
+                Relabel { cluster, op } => LabelUnit {
+                    unit_idx: unit(*cluster)?,
+                    label: *op,
+                },
+                Merge { sources, target } => MergeUnits {
+                    source_unit_idxs: sources.iter().copied().map(unit).collect::<Result<_>>()?,
+                    target_unit_idx: unit(*target)?,
+                },
+                Split {
+                    cluster, spike_idx, ..
+                } => {
+                    let source_unit_idx = unit(*cluster)?;
+                    let rows = self.cluster_index.global_indices(*cluster);
+                    ensure!(
+                        !spike_idx.is_empty() && spike_idx.len() < rows.len(),
+                        "a GUI split must move some but not all spikes"
+                    );
+                    let model = self.model();
+                    let mut event_ids = Vec::with_capacity(spike_idx.len());
+                    for &idx in spike_idx.iter() {
+                        let &row = rows
+                            .get(idx as usize)
+                            .context("split index outside cluster")?;
+                        let event = model
+                            .event_for_spike(row as usize)
+                            .context("missing spike row")?;
+                        ensure!(
+                            event.unit_idx as i32 == source_unit_idx,
+                            "misaligned Janus row"
+                        );
+                        event_ids.push(event.event_id);
+                    }
+                    let new_unit_idx = (self.provider.n_clusters() as i32..=i32::MAX)
+                        .find(|&id| self.janus_cluster(id).is_none())
+                        .context("no free Janus unit_idx")?;
+                    SplitUnit {
+                        source_unit_idx,
+                        event_ids,
+                        new_unit_idx,
+                    }
+                }
+                Note { cluster, text } => SetNote {
+                    target: NoteTarget::Unit(unit(*cluster)?),
+                    text: std::mem::take(text),
+                },
+                other if other.is_bundle_command() => return Ok(()),
+                _ => bail!("unsupported command in Janus journal"),
+            };
+            Ok(())
+        }
+
+        pub(super) fn dispatch_bundle(
+            &mut self,
+            actor: Actor,
+            mut cmd: CurationCommand,
+            mut incoming: Option<(BundleRecord, Option<Note>)>,
+        ) -> Result<()> {
+            let bundle = self.bundle.as_ref().unwrap();
+            let mut node = BundleNode {
+                record_start: bundle.active.records.len(),
+                note_start: bundle.active.notes.len(),
+                paired: None,
+                rows_from: bundle.rows_from(self.head),
+                parked: None,
+                touched: Vec::new(),
+            };
+            let id = self.nodes.len() as u64;
+            let mut key = self.version();
+            let ts_ms = match &incoming {
+                Some((record, _)) => record
+                    .timestamp_utc
+                    .parse::<jiff::Timestamp>()?
+                    .as_millisecond()
+                    .max(0) as u64,
+                None => self.fixed_clock_ms.unwrap_or_else(now_ms),
+            };
+            let mut undo = match &cmd {
+                CurationCommand::Batch { children } => InverseOp::Batch {
+                    inverses: Vec::with_capacity(children.len()),
+                },
+                _ => InverseOp::None,
+            };
+            let result: Result<Record> = (|| {
+                let author = match &actor {
+                    Actor::Human => "curator",
+                    Actor::Agent { client } => client,
+                    Actor::Algo { name } => name,
+                    Actor::Remote { peer } => peer,
+                };
+                let steps = match &mut cmd {
+                    CurationCommand::Batch { children } => children.as_mut_slice(),
+                    other => std::slice::from_mut(other),
+                };
+                ensure!(!steps.is_empty(), "empty Janus batch");
+                for step in steps {
+                    self.normalize_bundle(step)?;
+                    let bundle = self.bundle.as_ref().unwrap();
+                    let (record, note) = match incoming.take() {
+                        Some((record, mut note)) => {
+                            node.paired = bundle.pair_note(&record, &mut note)?;
+                            (record, note)
+                        }
+                        None => {
+                            let record = BundleRecord::new(bundle.next_seq()?, author, step)?;
+                            let mut note = record.note()?;
+                            if let Some(note) = &mut note {
+                                note.extra
+                                    .insert("author".into(), record.author.clone().into());
+                                note.extra.insert(
+                                    "timestamp_utc".into(),
+                                    record.timestamp_utc.clone().into(),
+                                );
+                            }
+                            (record, note)
+                        }
+                    };
+                    let inverse = self.apply_bundle_step(step, Some(&mut node.touched))?;
+                    if matches!(inverse, InverseOp::Component { .. }) {
+                        node.rows_from = id + 1;
+                    }
+                    if let InverseOp::Batch { inverses } = &mut undo {
+                        inverses.push(inverse);
+                    } else {
+                        undo = inverse;
+                    }
+                    key = record_hash(key, &record);
+                    let active = &mut self.bundle.as_mut().unwrap().active;
+                    active.records.push(record);
+                    active.notes.extend(note);
+                }
+                let rec = Record::Node {
+                    id,
+                    parent: self.head,
+                    actor,
+                    ts_ms,
+                    cmd,
+                };
+                self.journal.append(&rec)?;
+                Ok(rec)
+            })();
+            let rec = match result {
+                Ok(rec) => rec,
+                Err(e) => {
+                    self.apply_inverse(undo);
+                    let active = &mut self.bundle.as_mut().unwrap().active;
+                    active.records.truncate(node.record_start);
+                    active.notes.truncate(node.note_start);
+                    return Err(e);
+                }
+            };
+            node.touched.sort_unstable();
+            node.touched.dedup();
+            let bundle = self.bundle.as_mut().unwrap();
+            node.apply_pair(&mut bundle.active.notes);
+            bundle.nodes.push(node);
+            self.push_node(rec, Some(key));
+            self.nodes[id as usize].inverse = Some(undo);
+            self.head = Some(id);
+            Ok(())
+        }
+
+        fn check_tick(&self, segment: u32, sample: i64) -> Result<()> {
+            let segment = self
+                .model()
+                .segments()
+                .get(segment as usize)
+                .with_context(|| format!("unknown Janus segment {segment}"))?;
+            ensure!(
+                sample >= 0 && (sample as u64) < segment.n_samples,
+                "sample {sample} outside segment {}",
+                segment.segment_id
+            );
+            Ok(())
+        }
+
+        pub(super) fn apply_bundle_step(
+            &mut self,
+            cmd: &CurationCommand,
+            mut touched: Option<&mut Vec<ClusterId>>,
+        ) -> Result<InverseOp<P::Label>> {
+            use CurationCommand::*;
+            ensure!(
+                self.bundle.is_some(),
+                "Janus commands require a seeded bundle session"
+            );
+            let mut touch = |c| {
+                if let Some(ids) = &mut touched {
+                    ids.push(c);
+                }
+            };
+            match cmd {
+                LabelUnit { unit_idx, label } => {
+                    let cluster = self.cluster_for_unit(*unit_idx)?;
+                    touch(cluster);
+                    Ok(self.apply_simple(&Relabel {
+                        cluster,
+                        op: *label,
+                    }))
+                }
+                MergeUnits {
+                    source_unit_idxs,
+                    target_unit_idx,
+                } => {
+                    let target = self.cluster_for_unit(*target_unit_idx)?;
+                    let mut unique = HashSet::with_capacity(source_unit_idxs.len());
+                    let mut sources = Vec::with_capacity(source_unit_idxs.len());
+                    for &unit in source_unit_idxs {
+                        ensure!(unique.insert(unit), "repeated merge source {unit}");
+                        let source = self.cluster_for_unit(unit)?;
+                        if source != target {
+                            sources.push(source);
+                            touch(source);
+                        }
+                    }
+                    ensure!(
+                        !sources.is_empty(),
+                        "merge needs a source other than its target"
+                    );
+                    touch(target);
+                    let record = self.cluster_index.merge(&sources, target);
+                    self.sync_merge(&record, Some(*target_unit_idx));
+                    Ok(InverseOp::JanusMerge(record))
+                }
+                SplitUnit {
+                    source_unit_idx,
+                    event_ids,
+                    new_unit_idx,
+                } => {
+                    let cluster = self.cluster_for_unit(*source_unit_idx)?;
+                    ensure!(
+                        *new_unit_idx >= 0 && self.janus_cluster(*new_unit_idx).is_none(),
+                        "new Janus unit {new_unit_idx} must be unused and nonnegative"
+                    );
+                    let mut pending: HashSet<_> = event_ids.iter().copied().collect();
+                    ensure!(
+                        !pending.is_empty() && pending.len() == event_ids.len(),
+                        "split needs distinct event IDs"
+                    );
+                    let model = self.model();
+                    let mut spike_idx = Vec::with_capacity(event_ids.len());
+                    for (i, &row) in self
+                        .cluster_index
+                        .global_indices(cluster)
+                        .iter()
+                        .enumerate()
+                    {
+                        let event = model
+                            .event_for_spike(row as usize)
+                            .context("missing spike row")?;
+                        ensure!(
+                            event.unit_idx as i32 == *source_unit_idx,
+                            "misaligned Janus row"
+                        );
+                        if pending.remove(&event.event_id) {
+                            spike_idx.push(i as u32);
+                            if pending.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    ensure!(
+                        pending.is_empty(),
+                        "split event not in active unit {source_unit_idx}"
+                    );
+                    let child = ClusterId(self.n_clusters());
+                    touch(cluster);
+                    touch(child);
+                    let inverse = self.apply_simple(&Split {
+                        cluster,
+                        spike_idx,
+                        new_cluster: child,
+                        by: Method::Manual,
+                    });
+                    let bundle = self.bundle.as_mut().unwrap();
+                    bundle.split_units.push(*new_unit_idx);
+                    bundle.split_clusters.insert(*new_unit_idx, child);
+                    self.assign_split(child, *new_unit_idx);
+                    Ok(inverse)
+                }
+                SelectAlternative { component_id, .. } | ResolveDuplicate { component_id, .. } => {
+                    let id = *component_id;
+                    let model = self.model();
+                    let component = model.component(id)?;
+                    let selected = component.selected_alternative_idx;
+                    // The active component, not the originally selected trial,
+                    // includes any intervening splits, merges and resolutions.
+                    let events: Vec<_> = (0..model.n_events())
+                        .filter_map(|row| model.event(row))
+                        .filter(|e| e.component_id == id)
+                        .collect();
+                    ensure!(
+                        events.iter().all(|e| e.segment_id == component.segment_id),
+                        "active component {id} spans multiple segments"
+                    );
+                    let (next, choice) = match cmd {
+                        SelectAlternative { alt_idx, .. } => {
+                            let alt = component
+                                .alternatives
+                                .into_iter()
+                                .find(|a| a.alt_idx as usize == *alt_idx)
+                                .with_context(|| {
+                                    format!("component {id} has no alternative {alt_idx}")
+                                })?;
+                            ensure!(alt.replayable && alt.score.is_some(),
+                                "component {id} alternative {alt_idx} must be replayable and scored");
+                            (alt.events, Some(alt.alt_idx))
+                        }
+                        ResolveDuplicate {
+                            keep_event_ids,
+                            drop_event_ids,
+                            mode,
+                            ..
+                        } => {
+                            let n = keep_event_ids.len();
+                            ensure!(
+                                match mode {
+                                    DuplicateMode::SingleUnit => n == 1,
+                                    DuplicateMode::Superposition => n >= 2,
+                                },
+                                "invalid number of kept events for {mode:?}"
+                            );
+                            let mut ids: HashSet<_> = events.iter().map(|e| e.event_id).collect();
+                            ensure!(
+                                keep_event_ids
+                                    .iter()
+                                    .chain(drop_event_ids)
+                                    .all(|id| ids.remove(id))
+                                    && ids.is_empty(),
+                                "keep and drop must partition active component {id} exactly"
+                            );
+                            ids.extend(keep_event_ids.iter().copied());
+                            let kept = events
+                                .iter()
+                                .filter(|e| ids.contains(&e.event_id))
+                                .copied()
+                                .collect();
+                            (kept, None)
+                        }
+                        _ => unreachable!(),
+                    };
+                    for e in events.iter().chain(&next) {
+                        touch(self.cluster_for_unit(e.unit_idx as i32)?);
+                    }
+                    self.replace_janus_component(id, &next, choice)?;
+                    Ok(InverseOp::Component {
+                        id,
+                        events,
+                        selected,
+                    })
+                }
+                SetNote { target, text } => {
+                    match *target {
+                        NoteTarget::Unit(unit) => {
+                            let cluster = self.cluster_for_unit(unit)?;
+                            touch(cluster);
+                            return Ok(InverseOp::Note {
+                                cluster,
+                                prev: set_slot(&mut self.notes, cluster, text.clone()),
+                            });
+                        }
+                        NoteTarget::Component(id) => {
+                            self.model().component(id)?;
+                        }
+                        NoteTarget::Event(id) => {
+                            touch(self.cluster_for_unit(self.active_event(id)?.unit_idx as i32)?);
+                        }
+                    }
+                    Ok(InverseOp::None)
+                }
+                // Physical commands are requests for a producer. Validate their
+                // references here; they cannot create or remove fitted events.
+                PromoteAbstention {
+                    component_id,
+                    rejected_seed_id,
+                    target_unit_idx,
+                } => {
+                    let component = self.model().component(*component_id)?;
+                    ensure!(
+                        component.rejected.iter().any(|r| {
+                            r.seed_id == *rejected_seed_id && r.is_abstention(&component.status)
+                        }),
+                        "no abstention for seed {rejected_seed_id} in component {component_id}"
+                    );
+                    touch(self.cluster_for_unit(*target_unit_idx)?);
+                    Ok(InverseOp::None)
+                }
+                RequestRescueSpike {
+                    segment_id,
+                    sample_index,
+                    channel_hint,
+                    target_unit_idx,
+                } => {
+                    self.check_tick(*segment_id, *sample_index)?;
+                    ensure!(
+                        channel_hint.is_none_or(|ch| ch < self.provider.n_channels()),
+                        "channel hint outside recording"
+                    );
+                    touch(self.cluster_for_unit(*target_unit_idx)?);
+                    Ok(InverseOp::None)
+                }
+                RequestDeleteEvent { event_id } => {
+                    touch(self.cluster_for_unit(self.active_event(*event_id)?.unit_idx as i32)?);
+                    Ok(InverseOp::None)
+                }
+                ApplyRefitPatch {
+                    component_id,
+                    replaced_event_ids,
+                    new_events,
+                    new_residual_l2,
+                    ..
+                } => {
+                    let model = self.model();
+                    let component = component_id.map(|id| model.component(id)).transpose()?;
+                    ensure!(*new_residual_l2 >= 0., "negative residual norm");
+                    let mut replaced: HashSet<_> = replaced_event_ids.iter().copied().collect();
+                    ensure!(
+                        replaced.len() == replaced_event_ids.len(),
+                        "repeated replaced event"
+                    );
+                    let mut new_ids = HashSet::with_capacity(new_events.len());
+                    for e in new_events {
+                        ensure!(
+                            new_ids.insert(e.event_id),
+                            "repeated patch event {}",
+                            e.event_id
+                        );
+                        self.check_tick(e.segment_id, e.sample_index)?;
+                        touch(self.cluster_for_unit(e.unit_idx)?);
+                        ensure!(
+                            (e.template_version_idx as usize) < model.template_versions().len(),
+                            "unknown Janus template version {}",
+                            e.template_version_idx
+                        );
+                        if let Some(c) = &component {
+                            ensure!(
+                                e.segment_id == c.segment_id
+                                    && e.component_id.is_none_or(|id| id == c.component_id),
+                                "patch event outside refit component"
+                            );
+                        } else if let Some(id) = e.component_id.filter(|&id| id != -1) {
+                            ensure!(
+                                model.component(id)?.segment_id == e.segment_id,
+                                "patch event outside component segment"
+                            );
+                        }
+                    }
+                    for row in 0..model.n_events() {
+                        let event = model.event(row).unwrap();
+                        if replaced.remove(&event.event_id) {
+                            ensure!(
+                                component_id.is_none_or(|id| id == event.component_id),
+                                "replaced event outside refit component"
+                            );
+                            touch(self.cluster_for_unit(event.unit_idx as i32)?);
+                        } else {
+                            ensure!(
+                                !new_ids.contains(&event.event_id),
+                                "patch event {} already active",
+                                event.event_id
+                            );
+                        }
+                    }
+                    ensure!(replaced.is_empty(), "unknown replaced event");
+                    Ok(InverseOp::None)
+                }
+                _ => bail!("expected a Janus command"),
+            }
+        }
+    }
+}
+
 /// Backends that map `PhyLabelOp` -> their associated `Label`.
 pub trait ApplyPhyLabel: DataProvider {
-    /// Whether this backend supports inspection but not curation.
+    /// The source cannot be curated in place. Seeded Janus sessions edit
+    /// an overlay, never the fitted data or a phy journal.
     const READ_ONLY: bool = false;
 
     fn label_from_op(op: PhyLabelOp) -> Self::Label;
