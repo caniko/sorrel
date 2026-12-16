@@ -45,6 +45,7 @@ pub mod proposers;
 pub mod qc_export;
 pub mod quality_ext;
 pub mod raw_waveform;
+pub mod recluster;
 mod refractory;
 #[cfg(feature = "native")]
 pub mod rehome;

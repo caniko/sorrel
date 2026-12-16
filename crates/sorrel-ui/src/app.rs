@@ -267,6 +267,8 @@ pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
     spike_reorder: bool,
     trace_image: crate::trace_image::TraceImageCache,
     spike_attrs: crate::spike_attr_view::SpikeAttrState,
+    sort: crate::sort_view::SortView,
+    recluster: Option<crate::sort_view::ReclusterBackend<P>>,
     /// phy v2.1 merge mode: the selection from before entry while the
     /// staged clusters (the best part) collect similar candidates.
     merge_mode: Option<SelectionSet>,
@@ -446,6 +448,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             spike_reorder: false,
             trace_image: Default::default(),
             spike_attrs: Default::default(),
+            sort: Default::default(),
+            recluster: None,
             merge_mode: None,
             scheme: Default::default(),
             scheme_colours: None,
@@ -911,6 +915,14 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         self.phy_export = Some(f);
     }
 
+    pub fn with_recluster(mut self) -> Self
+    where
+        P: DataProvider<Label = sorrel_io::PhyLabel> + sorrel_io::HasGeometry,
+    {
+        self.recluster = Some(crate::sort_view::ReclusterBackend::new());
+        self
+    }
+
     /// Enable advisory local sorter runs in the Re-home panel.
     pub fn with_rerun_executor(mut self, executor: RerunExecutor) -> Self {
         self.rehome.rerun.set_executor(executor);
@@ -1013,6 +1025,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         self.amplitude_state.cancel();
         self.template_features.cancel();
         self.spike_attrs.cancel();
+        self.sort.cancel_native_jobs();
     }
 
     /// The similar list the Space wizard steps through: the Similar
@@ -2437,7 +2450,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                         crate::settings::open(ui.ctx());
                     }
                     ui.menu_button("View", |ui| {
-                        let closed = layout::missing_panes(&self.tree);
+                        let closed = self.closed_curation_panes();
                         if closed.is_empty() {
                             ui.weak("all views are open");
                         }
@@ -2606,6 +2619,63 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     Err(e) => self.error = Some(format!("checkout failed: {e}")),
                 }
             }
+            ViewAction::PreviewRecluster {
+                brush,
+                select_sources,
+            } => {
+                if read(&self.session).version() == brush.version {
+                    if select_sources {
+                        let clusters = brush.spikes.iter().map(|(cluster, _)| *cluster).collect();
+                        self.apply_suggest_action(SuggestAction::Select(clusters));
+                    }
+                    self.brushes.spikes = Some(brush);
+                }
+            }
+            ViewAction::ApplyRecluster if self.pending_confirm.is_none() => self.apply_recluster(),
+            ViewAction::ApplyRecluster => {}
+        }
+    }
+
+    fn closed_curation_panes(&self) -> Vec<Pane> {
+        let mut closed = layout::missing_panes(&self.tree);
+        if self.recluster.is_none() {
+            closed.retain(|pane| *pane != Pane::Sort);
+        }
+        closed
+    }
+
+    fn apply_recluster(&mut self) {
+        let Some(commit) = self.recluster.as_ref().map(|backend| backend.commit) else {
+            return;
+        };
+        self.cancel_jobs();
+        let Some((plan, choice)) = self.sort.choice(self.selection.as_slice()) else {
+            return;
+        };
+        match commit(&self.host, Actor::Human, plan, &choice) {
+            Ok(summary) => {
+                let clusters = summary
+                    .new_clusters
+                    .iter()
+                    .map(|&(_, cluster)| cluster)
+                    .collect();
+                self.apply_suggest_action(SuggestAction::Select(clusters));
+                self.drop_missing_clusters();
+                self.brushes.sync(read(&self.session).version());
+                if self.brushes.spikes.as_ref().is_some_and(|brush| {
+                    brush.source == crate::brush::BrushSource::ReclusterCandidate
+                }) {
+                    self.brushes.spikes = None;
+                }
+                let status = format!(
+                    "Applied: {} new units · {} residual spikes",
+                    summary.new_clusters.len(),
+                    summary.residual_spikes,
+                );
+                self.status = toast(status.clone());
+                self.sort.committed(status);
+            }
+            Err(error) => self.sort.commit_error(error),
         }
     }
 
@@ -2874,7 +2944,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         // side effects as actions, applied once the read lock is gone.
         let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
         let proposals = self.host.proposals();
-        let closed = layout::missing_panes(&self.tree);
+        let closed = self.closed_curation_panes();
         let active_tabs = layout::active_tabs(&self.tree);
         let jobs = JobCtx {
             session: Arc::clone(&self.session),
@@ -2971,6 +3041,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 template_grid: &mut self.template_grid,
                 trace_image: &mut self.trace_image,
                 spike_attrs: &mut self.spike_attrs,
+                sort: &mut self.sort,
+                recluster: self.recluster.as_ref(),
                 colours,
                 colours_gen: *colours_gen,
                 scheme_delta: 0,

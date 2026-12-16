@@ -28,6 +28,7 @@ pub mod shell;
 pub mod shortcuts;
 pub mod similarity_view;
 pub mod snippets;
+mod sort_view;
 pub mod spike_attr_view;
 pub mod template_feature_view;
 pub mod template_grid;

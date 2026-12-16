@@ -452,7 +452,10 @@ mod tests {
             back.views.ccg.window_ms, 50.0,
             "absent fields take phy defaults"
         );
-        assert!(crate::layout::missing_panes(back.tree.as_ref().unwrap()).is_empty());
+        assert_eq!(
+            crate::layout::missing_panes(back.tree.as_ref().unwrap()),
+            [crate::layout::Pane::Sort],
+        );
 
         std::fs::write(UiPrefs::path(dir.path()), b"{ not json").unwrap();
         let fallback = UiPrefs::load(dir.path());

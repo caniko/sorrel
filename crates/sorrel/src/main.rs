@@ -2555,6 +2555,7 @@ where
 {
     // Seeding and replay run on a worker behind the loading screen.
     let mut app = SorrelApp::with_loader(session, phy_label_str, seed)
+        .with_recluster()
         .with_rerun_executor(std::sync::Arc::new(|plan, cancel| {
             rerun::execute_bounded_rerun(plan, &rerun::RerunExecConfig::default(), cancel)
         }))
