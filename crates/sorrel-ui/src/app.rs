@@ -215,6 +215,7 @@ pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
     target_points: usize,
     error: Option<String>,
     janus: bool,
+    refit_config: sorrel_io::RefitConfig,
     /// Host state (prefs, screenshots) and classical save target. A Janus
     /// save publishes the bundle journal, not files under this directory.
     save_dir: Option<PathBuf>,
@@ -364,6 +365,11 @@ enum ConfirmAction {
 }
 
 impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
+    /// Trusted launch override for this Janus tab. An empty config follows Settings.
+    pub fn set_refit_config(&mut self, config: sorrel_io::RefitConfig) {
+        self.refit_config = config;
+    }
+
     /// App over an already seeded and replayed session.
     pub fn new(session: Session<P>, label_str: fn(&P::Label) -> &'static str) -> Self {
         let mut app = Self::build(session, label_str);
@@ -419,6 +425,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             error: None,
             save_dir: None,
             janus,
+            refit_config: Default::default(),
             stored_snippets,
             session_key: None,
             mcp_registry_key: None,
@@ -586,6 +593,10 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     }
 
     pub fn set_session_key(&mut self, key: String) {
+        if self.session_key.as_ref().is_some_and(|old| old != &key) {
+            // Do not carry outstanding replies or manifest consent across datasets.
+            self.trace_cache.janus = None;
+        }
         self.session_key = Some(key);
     }
 
@@ -643,7 +654,14 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         let theirs: Vec<HostEvent> = self
             .host_events
             .try_iter()
-            .filter(|e| e.actor != Actor::Human)
+            .filter(|event| {
+                let local_refit = self
+                    .trace_cache
+                    .janus
+                    .as_mut()
+                    .is_some_and(|state| state.refit.observe_event(event));
+                !local_refit && event.actor != Actor::Human
+            })
             .collect();
         if let Some(ev) = theirs.last() {
             self.status = toast(format!("{}: {}", actor_name(&ev.actor), ev.desc));
@@ -2580,13 +2598,38 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 expected_version,
                 command,
             } => {
-                self.commit_with_follow_if(command, Box::new(|_| Vec::new()), |s| {
+                let check = |s: &Session<P>| {
                     anyhow::ensure!(
                         s.version() == expected_version,
                         "Janus session changed; review the current evidence and retry"
                     );
                     Ok(())
-                });
+                };
+                if matches!(
+                    command,
+                    CurationCommand::PromoteAbstention { .. }
+                        | CurationCommand::RequestRescueSpike { .. }
+                        | CurationCommand::RequestDeleteEvent { .. }
+                ) && self
+                    .trace_cache
+                    .janus
+                    .as_ref()
+                    .is_some_and(|s| s.refit.ready())
+                {
+                    // Record first. A failed prepare, RPC or patch leaves the
+                    // human request undoable and available for a later refit.
+                    self.cancel_jobs();
+                    match self.host.apply_if(Actor::Human, command.clone(), check) {
+                        Ok(event) => {
+                            self.status = toast(event.desc);
+                            let state = self.trace_cache.janus.as_mut().unwrap();
+                            state.refit.physical(event.version, event.seq, command);
+                        }
+                        Err(err) => self.error = Some(format!("Janus edit failed: {err:#}")),
+                    }
+                } else {
+                    self.commit_with_follow_if(command, Box::new(|_| Vec::new()), check);
+                }
             }
             ViewAction::Seek(sample) => {
                 let max = read(&self.session)
@@ -2912,6 +2955,21 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         P: HasGeometry,
         P::Label: PartialEq,
     {
+        if self.janus {
+            let state = self.trace_cache.janus.get_or_insert_with(Default::default);
+            state
+                .refit
+                .configure(ctx, &self.refit_config, &self.session);
+            if let Some(fit) = state.refit.poll() {
+                self.cancel_jobs();
+                let state = self.trace_cache.janus.as_mut().unwrap();
+                let applied = state.refit.apply(&self.host, fit);
+                if applied {
+                    self.drop_missing_clusters();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        }
         // Every view is a tile; views only read the session and queue
         // side effects as actions, applied once the read lock is gone.
         let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
@@ -2938,6 +2996,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 }
                 let state = self.trace_cache.janus.get_or_insert_with(Default::default);
                 state.sync(&session);
+                state.refit.frame_seq = self.host.publication_seq();
                 if let Some(ui) = ui.as_deref_mut() {
                     if let Some(window) = state.side_panel(
                         ui,
@@ -3414,6 +3473,9 @@ where
 
     fn on_exit(&mut self) {
         self.cancel_jobs();
+        if let Some(state) = &mut self.trace_cache.janus {
+            state.refit = Default::default();
+        }
         self.rehome.shutdown();
         self.save_prefs();
         if self.loading.is_none() {

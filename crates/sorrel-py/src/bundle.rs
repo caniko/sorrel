@@ -2,25 +2,31 @@
 
 use super::{dispatch, err, label_str};
 use anyhow::{Context, Result};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use sorrel_data::bundle::decode_command;
-use sorrel_data::{
-    generative, open_janus, seed_janus, Actor, CommandClass, CurationCommand, Session,
+use sorrel_data::{generative, open_janus, seed_janus, Actor, CurationCommand, Session};
+use sorrel_io::{
+    ClusterId, GenerativeProvider, JanusBundleProvider, RefitClient, RefitPatch, RefitWindowRequest,
 };
-use sorrel_io::{ClusterId, GenerativeProvider, JanusBundleProvider};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[pyclass(unsendable)]
 pub(super) struct BundleSession {
     inner: Session<JanusBundleProvider>,
     journal_path: PathBuf,
+    client: Option<RefitClient>,
 }
 
 fn json<T: Serialize + ?Sized>(value: &T) -> PyResult<String> {
     serde_json::to_string(value).map_err(|e| err(e.into()))
+}
+
+fn invalid(e: anyhow::Error) -> PyErr {
+    PyValueError::new_err(format!("{e:#}"))
 }
 
 // Serialize directly from mapped rows: don't materialize another event table
@@ -35,6 +41,27 @@ fn rows_json<T: Serialize>(rows: impl Iterator<Item = Result<T>>) -> Result<Stri
     Ok(String::from_utf8(serializer.into_inner())?)
 }
 
+impl BundleSession {
+    fn request_patch(
+        &mut self,
+        py: Python<'_>,
+        request: &RefitWindowRequest,
+        handler: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<RefitPatch> {
+        if let Some(handler) = handler {
+            let reply = handler.call1((json(request)?,))?;
+            return serde_json::from_str(&reply.extract::<Cow<'_, str>>()?)
+                .context("invalid refit handler patch")
+                .map_err(invalid);
+        }
+        let client = self.client.as_mut().ok_or_else(|| {
+            PyRuntimeError::new_err("attach a refit handler or connect_refit first")
+        })?;
+        py.allow_threads(|| client.refit_window(request))
+            .map_err(err)
+    }
+}
+
 #[pymethods]
 impl BundleSession {
     #[staticmethod]
@@ -45,6 +72,7 @@ impl BundleSession {
         Ok(Self {
             inner,
             journal_path: root.join("curation_journal.jsonl"),
+            client: None,
         })
     }
 
@@ -97,13 +125,7 @@ impl BundleSession {
     }
 
     fn pending_requests_json(&self) -> PyResult<String> {
-        let records = self.inner.bundle_records().iter();
-        rows_json(
-            records
-                .filter(|r| r.class == CommandClass::Physical)
-                .map(Ok),
-        )
-        .map_err(err)
+        json(&self.inner.pending_refits())
     }
 
     fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -116,19 +138,84 @@ impl BundleSession {
         Ok(labels)
     }
 
-    #[pyo3(signature = (kind, payload, author=None))]
+    #[pyo3(signature = (cmd=None, socket=None))]
+    fn connect_refit(
+        &mut self,
+        py: Python<'_>,
+        cmd: Option<&str>,
+        socket: Option<PathBuf>,
+    ) -> PyResult<()> {
+        let mut client = match (cmd, socket) {
+            (Some(cmd), None) => py.allow_threads(|| RefitClient::spawn(cmd)),
+            (None, Some(path)) => py.allow_threads(|| RefitClient::connect_unix(&path)),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "specify exactly one of refit_cmd or refit_socket",
+                ))
+            }
+        }
+        .map_err(err)?;
+        py.allow_threads(|| client.health()).map_err(err)?;
+        self.disconnect_refit(py);
+        self.client = Some(client);
+        Ok(())
+    }
+
+    fn disconnect_refit(&mut self, py: Python<'_>) {
+        // Drop shuts down an owned process but never stops a shared socket server.
+        if let Some(client) = self.client.take() {
+            py.allow_threads(move || drop(client));
+        }
+    }
+
+    #[pyo3(signature = (params, handler=None))]
+    fn refit_window_json(
+        &mut self,
+        py: Python<'_>,
+        params: &str,
+        handler: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        let mut request = serde_json::from_str(params)
+            .context("invalid refit window")
+            .map_err(invalid)?;
+        self.inner.prepare_refit(&mut request).map_err(invalid)?;
+        let patch = self.request_patch(py, &request, handler)?;
+        let reply = json(&patch)?;
+        self.inner
+            .apply_refit(&request, patch, None)
+            .map_err(invalid)?;
+        Ok(reply)
+    }
+
+    #[pyo3(signature = (kind, payload, author=None, handler=None))]
     fn apply_command(
         &mut self,
+        py: Python<'_>,
         kind: &str,
         payload: &str,
         author: Option<String>,
+        handler: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let payload =
             serde_json::from_str(payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let actor = author.map_or(Actor::Human, |peer| Actor::Remote { peer });
-        decode_command(kind, payload)
-            .and_then(|cmd| self.inner.dispatch_as(actor, cmd))
-            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let cmd = decode_command(kind, payload).map_err(invalid)?;
+        if (handler.is_some() || self.client.is_some())
+            && matches!(
+                cmd,
+                CurationCommand::PromoteAbstention { .. }
+                    | CurationCommand::RequestRescueSpike { .. }
+                    | CurationCommand::RequestDeleteEvent { .. }
+            )
+        {
+            let request = self.inner.physical_refit(&cmd).map_err(invalid)?;
+            let patch = self.request_patch(py, &request, handler)?;
+            self.inner
+                .apply_refit(&request, patch, Some((actor, cmd)))
+                .map_err(invalid)?;
+        } else {
+            self.inner.dispatch_as(actor, cmd).map_err(invalid)?;
+        }
         Ok(self.inner.version())
     }
 

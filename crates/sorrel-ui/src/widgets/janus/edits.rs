@@ -2,7 +2,7 @@
 //! version under the host write lock before committing the command.
 
 use super::input::{Cursor, Draft};
-use super::{Action, Event, GenerativeProvider, JanusAction, Queue, Scope, Selection, State};
+use super::{Action, Event, JanusAction, Queue, Scope, Selection, State};
 use crate::theme::Theme;
 use egui::Ui;
 use sorrel_data::{CurationCommand as Cmd, DuplicateMode, NoteTarget, Session};
@@ -44,18 +44,10 @@ fn steps(cmd: &Cmd) -> &[Cmd] {
     }
 }
 
-// Refit patches are deferred records, not acknowledgements of these requests.
-fn is_pending_request(cmd: &Cmd) -> bool {
-    matches!(
-        cmd,
-        Cmd::PromoteAbstention { .. } | Cmd::RequestRescueSpike { .. }
-    )
-}
-
 impl State {
-    pub(super) fn select(&mut self, model: &dyn GenerativeProvider, id: i64) {
+    pub(super) fn select<P: DataProvider>(&mut self, session: &Session<P>, id: i64) {
         self.error = None;
-        self.selected = Selection::load(model, id)
+        self.selected = Selection::load(session, id)
             .map_err(|e| self.error = Some(format!("Component {id}: {e:#}")))
             .ok();
     }
@@ -69,10 +61,9 @@ impl State {
         self.head = new;
         self.cancel();
         self.requested = None;
-        let model = session.provider.generative().unwrap();
         if let Some(s) = &self.selected {
             // Never reuse a preview, checkbox partition or seed from another head.
-            self.select(model, s.component.component_id);
+            self.select(session, s.component.component_id);
         }
         if let Some(editor) = &mut self.editor {
             editor.sync(session);
@@ -93,26 +84,37 @@ impl State {
                     {
                         components.insert(*component_id);
                     }
-                    _ => pending_changed |= is_pending_request(step),
+                    Cmd::ApplyRefitPatch { component_id, .. } => {
+                        pending_changed = true;
+                        if let Some(id) = component_id {
+                            components.insert(*id);
+                        } else {
+                            // A free window can touch more than one component.
+                            self.queue = None;
+                        }
+                    }
+                    Cmd::PromoteAbstention { .. }
+                    | Cmd::RequestRescueSpike { .. }
+                    | Cmd::RequestDeleteEvent { .. } => pending_changed = true,
+                    _ => {}
                 }
             }
         }
         if pending_changed {
             self.pending.clear();
-            self.pending.extend(
-                session
-                    .history_commands()
-                    .flat_map(steps)
-                    .filter(|cmd| is_pending_request(cmd))
-                    .cloned(),
-            );
+            for record in session.pending_refits() {
+                match record.command() {
+                    Ok(cmd) => self.pending.push(cmd),
+                    Err(err) => self.error = Some(format!("Pending refit: {err:#}")),
+                }
+            }
         }
         // Cross-group flags belong to active events, not evidence alternatives.
         if let Some(queue) = &mut self.queue {
             let mut changed = false;
             for id in components {
                 if let Ok(i) = queue.rows.binary_search_by_key(&id, |r| r.id) {
-                    if let Ok(row) = Queue::row(model, id) {
+                    if let Ok(row) = Queue::row(session, id) {
                         changed |= row.cross_group != queue.rows[i].cross_group;
                         queue.rows[i] = row;
                     }
@@ -126,20 +128,37 @@ impl State {
 
     pub(super) fn pending_badge(&self, ui: &mut Ui) {
         if !self.pending.is_empty() {
-            ui.colored_label(
-                Theme::from_ui(ui).warn,
-                format!("rescued_pending_refit ×{}", self.pending.len()),
-            )
-            .on_hover_ui(|ui| {
-                for cmd in &self.pending {
-                    ui.label(sorrel_data::describe_command(cmd));
+            let deletes = self
+                .pending
+                .iter()
+                .filter(|cmd| matches!(cmd, Cmd::RequestDeleteEvent { .. }))
+                .count();
+            for (label, count) in [
+                ("rescued_pending_refit", self.pending.len() - deletes),
+                ("delete_pending_refit", deletes),
+            ] {
+                if count > 0 {
+                    ui.colored_label(Theme::from_ui(ui).warn, format!("{label} ×{count}"))
+                        .on_hover_ui(|ui| {
+                            for cmd in &self.pending {
+                                ui.label(sorrel_data::describe_command(cmd));
+                            }
+                        });
                 }
-            });
+            }
         }
     }
 
     pub(crate) fn take_command<P: DataProvider>(&mut self, session: &Session<P>) -> Option<Cmd> {
         let action = self.requested.take()?;
+        if self.refit.busy()
+            && matches!(
+                action,
+                JanusAction::Rescue | JanusAction::PromoteSeed | JanusAction::DeleteEvent(_)
+            )
+        {
+            return None;
+        }
         if action == JanusAction::Rescue {
             let Cursor { tick, channel } = self.rescue.mark.take()?;
             let segment = session
@@ -165,6 +184,9 @@ impl State {
                     text: editor.draft.text.clone(),
                 }
             });
+        }
+        if let JanusAction::DeleteEvent(event_id) = action {
+            return Some(Cmd::RequestDeleteEvent { event_id });
         }
         self.selected
             .as_ref()?
@@ -194,6 +216,18 @@ impl Selection {
         })
     }
 
+    fn commit_index(&self) -> Result<usize, &'static str> {
+        if self.refit_alternatives {
+            return Err(
+                "Session-only refit alternatives are preview-only. The v1 journal cannot save their evidence.",
+            );
+        }
+        self.preview()
+            .filter(|alt| alt.score.is_some())
+            .map(|alt| alt.alt_idx as usize)
+            .ok_or("Preview a replayable, scored alternative first.")
+    }
+
     fn command<P: DataProvider>(
         &self,
         action: JanusAction,
@@ -202,13 +236,10 @@ impl Selection {
     ) -> Option<Cmd> {
         let component_id = self.component.component_id;
         match action {
-            JanusAction::CommitAlternative => {
-                let alt = self.preview().filter(|alt| alt.score.is_some())?;
-                Some(Cmd::SelectAlternative {
-                    component_id,
-                    alt_idx: alt.alt_idx as usize,
-                })
-            }
+            JanusAction::CommitAlternative => Some(Cmd::SelectAlternative {
+                component_id,
+                alt_idx: self.commit_index().ok()?,
+            }),
             JanusAction::PromoteSeed => {
                 let (rejected_seed_id, target_unit_idx) = self.seed?;
                 session.janus_cluster(target_unit_idx)?;
@@ -254,10 +285,11 @@ impl Selection {
     }
 
     pub(super) fn commit_button(&self, ui: &mut Ui, requested: &mut Option<JanusAction>) {
-        let enabled = self.preview().is_some_and(|alt| alt.score.is_some());
-        if ui
-            .add_enabled(enabled, egui::Button::new("Commit Alternative"))
-            .on_disabled_hover_text("Preview a replayable, scored alternative first.")
+        let commit = self.commit_index();
+        let button = ui.add_enabled(commit.is_ok(), egui::Button::new("Commit Alternative"));
+        if let Err(reason) = commit {
+            button.on_disabled_hover_text(reason);
+        } else if button
             .on_hover_text(crate::settings::hint(ui.ctx(), "janus.commit_alternative"))
             .clicked()
         {
@@ -271,6 +303,7 @@ impl Selection {
         session: &Session<P>,
         requested: &mut Option<JanusAction>,
         editor: &mut Option<Editor>,
+        can_request: bool,
     ) {
         ui.horizontal_wrapped(|ui| {
             self.commit_button(ui, requested);
@@ -304,6 +337,16 @@ impl Selection {
                     .clicked()
                 {
                     *editor = Some(Editor::event(session, event));
+                }
+                if ui
+                    .add_enabled(
+                        can_request,
+                        egui::Button::new(format!("Delete event {}", event.event_id)).small(),
+                    )
+                    .on_hover_text("Request deletion via refit. Offline requests remain pending.")
+                    .clicked()
+                {
+                    *requested = Some(JanusAction::DeleteEvent(event.event_id));
                 }
             });
         }
@@ -676,7 +719,7 @@ impl State {
             }
             // Include isolated events. Trace rows and event_for_spike share tie
             // order; neither the time nor the wire row alone identifies a spike.
-            ui.menu_button("Event note", |ui| {
+            let mut events = |ui: &mut Ui, delete: bool| {
                 let model = session.provider.generative().unwrap();
                 let times = session.cluster_index().all_spike_times();
                 let lo = times.partition_point(|t| t.0 < start);
@@ -693,13 +736,24 @@ impl State {
                         for row in rows {
                             if let Some(event) = model.event_for_spike(lo + row) {
                                 if ui.button(event_label(&event)).clicked() {
-                                    self.editor = Some(Editor::event(session, &event));
+                                    if delete {
+                                        self.requested =
+                                            Some(JanusAction::DeleteEvent(event.event_id));
+                                    } else {
+                                        self.editor = Some(Editor::event(session, &event));
+                                    }
                                     ui.close();
                                 }
                             }
                         }
                     },
                 );
+            };
+            ui.menu_button("Event note", |ui| events(ui, false));
+            ui.add_enabled_ui(!self.refit.busy(), |ui| {
+                ui.menu_button("Delete event", |ui| events(ui, true))
+                    .response
+                    .on_hover_text("Request deletion of an active event in the trace window.");
             });
         });
         false

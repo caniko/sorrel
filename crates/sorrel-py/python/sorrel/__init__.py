@@ -35,7 +35,7 @@ import shutil
 import sysconfig
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from . import _native
 
@@ -185,6 +185,7 @@ class BundleSession:
 
     def __init__(self, path: str | os.PathLike):
         self._n = _native.BundleSession.open(os.fspath(path))
+        self._refit_handler: Callable[[str], str] | None = None
 
     def events(self) -> list[dict[str, Any]]:
         """Active fits in (segment_id, sample_index, event_id) order."""
@@ -219,8 +220,65 @@ class BundleSession:
         return self._n.labels()
 
     def pending_requests(self) -> list[dict[str, Any]]:
-        """Physical records on the applied path. These do not change the fit."""
+        """Applied physical requests still awaiting a refit patch."""
         return json.loads(self._n.pending_requests_json())
+
+    def set_refit_handler(
+        self, fn: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        """Replace the refitter with a synchronous params -> patch callback, or detach."""
+        if fn is not None and not callable(fn):
+            raise TypeError("refit handler must be callable or None")
+        self._n.disconnect_refit()
+        if fn is None:
+            self._refit_handler = None
+            return
+
+        def invoke(params: str) -> str:
+            patch = fn(json.loads(params))
+            if not isinstance(patch, dict):
+                raise TypeError("refit handler must return a patch dict")
+            return json.dumps(patch, allow_nan=False)
+
+        self._refit_handler = invoke
+
+    def connect_refit(
+        self,
+        *,
+        refit_cmd: str | None = None,
+        refit_socket: str | os.PathLike | None = None,
+    ) -> None:
+        """Replace the refitter after a successful command or Unix socket health check."""
+        self._n.connect_refit(
+            refit_cmd, None if refit_socket is None else os.fspath(refit_socket)
+        )
+        self._refit_handler = None
+
+    def refit_window(
+        self,
+        segment_id: int,
+        t_start: int,
+        t_stop: int,
+        *,
+        pinned_events: Sequence[dict[str, int]] = (),
+        forbidden_event_ids: Sequence[int] = (),
+        rescue_hints: Sequence[dict[str, int | None]] = (),
+        active_unit_idxs: Sequence[int] | None = None,
+        component_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Refit [t_start, t_stop) in segment-local samples (max 200 ms).
+
+        Apply the validated patch in memory and return it as a dict.
+        """
+        params = dict(
+            segment_id=segment_id, t_start=t_start, t_stop=t_stop,
+            pinned_events=pinned_events, forbidden_event_ids=forbidden_event_ids,
+            rescue_hints=rescue_hints, active_unit_idxs=active_unit_idxs,
+            component_id=component_id,
+        )
+        return json.loads(self._n.refit_window_json(
+            json.dumps(params, allow_nan=False), self._refit_handler
+        ))
 
     def apply_command(
         self,
@@ -235,7 +293,9 @@ class BundleSession:
             payload = kwargs
         elif kwargs:
             payload = dict(**payload, **kwargs)
-        return self._n.apply_command(kind, json.dumps(payload, allow_nan=False), author)
+        return self._n.apply_command(
+            kind, json.dumps(payload, allow_nan=False), author, self._refit_handler
+        )
 
     def undo(self) -> int:
         return self._n.undo()
@@ -248,9 +308,17 @@ class BundleSession:
         return self._n.save_journal()
 
 
-def open_bundle(path: str | os.PathLike) -> BundleSession:
-    """Open and replay a Janus bundle in process, without writing any files."""
-    return BundleSession(path)
+def open_bundle(
+    path: str | os.PathLike,
+    *,
+    refit_cmd: str | None = None,
+    refit_socket: str | os.PathLike | None = None,
+) -> BundleSession:
+    """Replay a Janus bundle. Only an explicit command or socket starts refit I/O."""
+    session = BundleSession(path)
+    if refit_cmd is not None or refit_socket is not None:
+        session.connect_refit(refit_cmd=refit_cmd, refit_socket=refit_socket)
+    return session
 
 
 def read_curation(path: str | os.PathLike) -> dict[str, Any] | list[dict[str, Any]]:

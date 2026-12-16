@@ -194,6 +194,16 @@ fn malformed_jsonl_never_becomes_a_command() -> Result<()> {
     let mut missing = patch();
     missing.as_object_mut().unwrap().remove("patch_sha256");
     assert!(decode_command("ApplyRefitPatch", missing).is_err());
+    for (field, value) in [
+        ("refit_id", json!(" ")),
+        ("patch_sha256", json!("a".repeat(63))),
+        ("patch_sha256", json!("g".repeat(64))),
+        ("new_residual_l2", json!(-0.25)),
+    ] {
+        let mut invalid = patch();
+        invalid[field] = value;
+        assert!(decode_command("ApplyRefitPatch", invalid).is_err());
+    }
     let mut cmd = decode_command("ApplyRefitPatch", patch())?;
     if let CurationCommand::ApplyRefitPatch { new_events, .. } = &mut cmd {
         new_events[0].amplitude_rel = f64::NAN;

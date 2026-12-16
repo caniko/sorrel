@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sorrel_io::janus::Note;
+use sorrel_io::GenerativeProvider;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -133,15 +134,30 @@ fn decode(kind: &str, payload: &Value) -> Result<CurationCommand> {
 
 fn check_patch(cmd: &CurationCommand) -> Result<()> {
     if let CurationCommand::ApplyRefitPatch {
+        refit_id,
         new_events,
         new_residual_l2,
         patch_sha256,
         ..
     } = cmd
     {
-        ensure!(!patch_sha256.trim().is_empty(), "missing patch_sha256");
+        ensure!(!refit_id.trim().is_empty(), "missing refit_id");
+        ensure!(
+            patch_sha256.len() == 64 && patch_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid patch_sha256"
+        );
+        ensure!(
+            new_events
+                .iter()
+                .map(|e| (e.segment_id, e.sample_index, e.event_id))
+                .is_sorted(),
+            "patch events not in wire order"
+        );
         // serde_json would otherwise serialize a non-finite float as null.
-        ensure!(new_residual_l2.is_finite(), "non-finite new_residual_l2");
+        ensure!(
+            new_residual_l2.is_finite() && *new_residual_l2 >= 0.0,
+            "invalid new_residual_l2"
+        );
         for event in new_events {
             ensure!(
                 event.fractional_offset.is_finite() && event.amplitude_rel.is_finite(),
@@ -396,6 +412,73 @@ pub fn read_records(path: &Path) -> Result<Vec<BundleRecord>> {
         path,
         &fs::read(path).with_context(|| format!("read {}", path.display()))?,
     )
+}
+
+/// Return unresolved requests in validated journal order. V1 patches identify
+/// effects, not request sequences. Without a model, promotions stay pending
+/// because the rejected seed's sample is not in the journal.
+pub fn pending_refits<'a>(
+    records: &'a [BundleRecord],
+    model: Option<&dyn GenerativeProvider>,
+) -> Vec<&'a BundleRecord> {
+    let mut pending = Vec::<&BundleRecord>::new();
+    for record in records {
+        if record.class != CommandClass::Physical {
+            continue;
+        }
+        if record.kind != "ApplyRefitPatch" {
+            pending.push(record);
+            continue;
+        }
+        let patch = &record.payload;
+        let added = patch["new_events"].as_array().unwrap();
+        let removed = patch["replaced_event_ids"].as_array().unwrap();
+        pending.retain(|request| {
+            let p = &request.payload;
+            let satisfied = match request.kind.as_str() {
+                "RequestDeleteEvent" => {
+                    removed.contains(&p["event_id"])
+                        && !added.iter().any(|e| e["event_id"] == p["event_id"])
+                }
+                "RequestRescueSpike" => {
+                    let hint = p["sample_index"].as_i64();
+                    added.iter().any(|e| {
+                        e["segment_id"] == p["segment_id"]
+                            && e["unit_idx"] == p["target_unit_idx"]
+                            && e["sample_index"]
+                                .as_i64()
+                                .zip(hint)
+                                .is_some_and(|(s, h)| (s - h).abs() <= 1)
+                    })
+                }
+                "PromoteAbstention" => model.is_some_and(|model| {
+                    let id = p["component_id"].as_i64().unwrap();
+                    let mut component = None;
+                    added.iter().any(|e| {
+                        let owner = e["component_id"]
+                            .as_i64()
+                            .or_else(|| patch["component_id"].as_i64());
+                        let sample = e["sample_index"].as_u64();
+                        owner == Some(id)
+                            && e["unit_idx"] == p["target_unit_idx"]
+                            && component
+                                .get_or_insert_with(|| model.component(id))
+                                .as_ref()
+                                .is_ok_and(|component| {
+                                    component.rejected.iter().any(|seed| {
+                                        seed.seed_id == p["rejected_seed_id"]
+                                            && sample
+                                                .is_some_and(|s| s.abs_diff(seed.sample_index) <= 1)
+                                    })
+                                })
+                    })
+                }),
+                _ => unreachable!("validated Janus physical request"),
+            };
+            !satisfied
+        });
+    }
+    pending
 }
 
 /// A producer may materialize only part of a note. Values present in both

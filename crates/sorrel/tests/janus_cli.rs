@@ -10,6 +10,7 @@ use std::process::{Command, Output, Stdio};
 mod janus;
 
 const EVENT: i64 = 9_007_199_254_740_993;
+const REPLACEMENT: i64 = -9_007_199_254_740_995;
 const JOURNAL: &str = "data/curation_journal.jsonl";
 const NOTES: &str = "data/notes.jsonl";
 
@@ -62,7 +63,12 @@ fn record(seq: u64, kind: &str, payload: Value) -> Value {
         }
         _ => "topological",
     };
-    json!({"seq":seq, "timestamp_utc":"2026-03-04T05:06:07.125+00:00", "author":"Lin",
+    let author = if kind == "ApplyRefitPatch" {
+        "janus-refit/v1"
+    } else {
+        "Lin"
+    };
+    json!({"seq":seq, "timestamp_utc":"2026-03-04T05:06:07.125+00:00", "author":author,
            "class":class, "kind":kind, "payload":payload})
 }
 
@@ -250,6 +256,45 @@ fn divergent_histories_and_invalid_late_edits_never_persist() {
 }
 
 #[test]
+fn invalid_refit_payloads_never_reach_the_saved_journal() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let original = fs::read(root.join(JOURNAL)).unwrap();
+    let event = |segment, sample, id| {
+        json!({"event_id":id,"unit_idx":0,"template_version_idx":0,"segment_id":segment,
+               "sample_index":sample,"fractional_offset":0.0,"amplitude_rel":1.0})
+    };
+    let patch = record(
+        3,
+        "ApplyRefitPatch",
+        json!({"refit_id":"fit-1","component_id":null,"replaced_event_ids":[EVENT],
+               "new_events":[],"new_residual_l2":0.0,"patch_sha256":"a".repeat(64)}),
+    );
+    let path = root.join("patch.jsonl");
+    let first = event(1, 2000, 10);
+    for (field, invalid) in [
+        ("refit_id", json!("  ")),
+        ("new_residual_l2", json!(-0.1)),
+        ("patch_sha256", json!("a".repeat(63))),
+        ("patch_sha256", json!("g".repeat(64))),
+        ("new_events", json!([first, event(0, 3000, 11)])),
+        ("new_events", json!([first, event(1, 1000, 11)])),
+        ("new_events", json!([first, event(1, 2000, 9)])),
+    ] {
+        let mut bad = patch.clone();
+        bad["payload"][field] = invalid;
+        fs::write(&path, format!("{bad}\n")).unwrap();
+        assert!(fail(root, &["journal", "dump", "patch.jsonl"]).contains("patch.jsonl:1"));
+        assert!(fail(
+            root,
+            &["apply", "data", "--curation", "patch.jsonl", "--save"]
+        )
+        .contains("patch.jsonl:1"));
+    }
+    assert_eq!(fs::read(root.join(JOURNAL)).unwrap(), original);
+}
+
+#[test]
 fn diff_shows_changed_event_ids_components_notes_and_pending_requests() {
     let tmp = fixture();
     let root = tmp.path();
@@ -304,8 +349,8 @@ fn diff_shows_changed_event_ids_components_notes_and_pending_requests() {
             12,
             "ApplyRefitPatch",
             json!({"refit_id":"review-1","component_id":null,"replaced_event_ids":[EVENT],
-            "new_events":[{"event_id":-9_007_199_254_740_995_i64,"unit_idx":0,"template_version_idx":0,
-                "segment_id":0,"sample_index":4096,"fractional_offset":0.0,"amplitude_rel":1.0}],
+            "new_events":[{"event_id":REPLACEMENT,"unit_idx":0,"template_version_idx":0,
+                "segment_id":0,"sample_index":4100,"fractional_offset":0.0,"amplitude_rel":1.0}],
             "new_residual_l2":1.25,"patch_sha256":"a".repeat(64)}),
         ),
     ];
@@ -314,25 +359,38 @@ fn diff_shows_changed_event_ids_components_notes_and_pending_requests() {
         format!("{baseline}{}", jsonl(&edits)),
     )
     .unwrap();
-    run(
+    let applied = run(
         root,
         &["apply", "data", "--curation", "after.jsonl", "--save"],
     );
+    assert_eq!(applied.matches("physical (pending)").count(), 2);
+    assert!(applied.contains("physical  ApplyRefitPatch"));
+    let saved = doc(root, &["journal", "dump", "data", "--json"]);
+    assert_eq!(&saved.as_array().unwrap()[2..], edits);
+    let pending = doc(root, &["call", "data", "pending"]);
+    assert_eq!(pending["pending"], json!(&edits[6..8]));
     let diff = doc(root, &["diff", "base", "data", "--json"]);
     let changes = diff["only_b"].as_array().unwrap();
     assert_eq!(changes.len(), edits.len());
     for (change, edit) in changes.iter().zip(&edits) {
         assert_eq!(change["kind"], edit["kind"]);
         assert_eq!(change["payload"], edit["payload"]);
-        assert_eq!(change["status"] == "pending", edit["class"] == "physical");
+        assert_eq!(
+            change["status"] == "pending",
+            matches!(
+                edit["kind"].as_str(),
+                Some("PromoteAbstention" | "RequestRescueSpike")
+            )
+        );
     }
     let state = &diff["state"];
     assert_eq!(
         state["assignments"],
         json!([
+            {"event_id":REPLACEMENT,"before":null,"after":0},
             {"event_id":101,"before":1,"after":null}, {"event_id":102,"before":0,"after":null},
             {"event_id":302,"before":1,"after":null}, {"event_id":503,"before":1,"after":0},
-            {"event_id":1001,"before":null,"after":0}, {"event_id":EVENT,"before":0,"after":1_500_000_000}
+            {"event_id":1001,"before":null,"after":0}, {"event_id":EVENT,"before":0,"after":null}
         ])
     );
     assert_eq!(
@@ -378,6 +436,45 @@ fn diff_shows_changed_event_ids_components_notes_and_pending_requests() {
         assert!(human.contains(text), "missing {text}: {human}");
     }
     assert!(fail(root, &["diff", "base", "data", "--root", "base"]).contains("event counts differ"));
+    check_reopened_refit(root).unwrap();
+}
+
+fn check_reopened_refit(root: &Path) -> anyhow::Result<()> {
+    // Reopen the CLI-written journal. Undo just the patch, leaving the
+    // earlier split and request intact, then redo the exact same fit.
+    use sorrel_data::CurationCommand;
+    use sorrel_io::{GenerativeProvider, SampleIndex};
+    let mut session = sorrel_data::diff::load_janus(&root.join("data"), None)?;
+    let target = session.janus_cluster(0).unwrap();
+    let split = session.janus_cluster(1_500_000_000).unwrap();
+    let fit = session.provider.reconstruct_window(0, 4090, 4110, None)?;
+    let residual = session.provider.residual_l2(0)?;
+    assert_eq!(session.provider.event(1).unwrap().event_id, REPLACEMENT);
+    assert!(session.spike_times(target).contains(&SampleIndex(4100)));
+    assert!(session.spike_times(split).is_empty());
+    session.dispatch(CurationCommand::Undo)?;
+    assert_eq!(
+        session.pending_refits().last().unwrap().payload["event_id"],
+        EVENT
+    );
+    assert_eq!(session.provider.event(1).unwrap().event_id, EVENT);
+    assert_eq!(session.spike_times(split), [SampleIndex(4096)]);
+    assert!(!session.spike_times(target).contains(&SampleIndex(4100)));
+    assert_ne!(
+        session.provider.reconstruct_window(0, 4090, 4110, None)?,
+        fit
+    );
+    assert_ne!(session.provider.residual_l2(0)?, residual);
+    session.dispatch(CurationCommand::Redo)?;
+    assert_eq!(session.pending_refits().len(), 2);
+    assert_eq!(session.provider.event(1).unwrap().event_id, REPLACEMENT);
+    assert!(session.spike_times(target).contains(&SampleIndex(4100)));
+    assert_eq!(
+        session.provider.reconstruct_window(0, 4090, 4110, None)?,
+        fit
+    );
+    assert_eq!(session.provider.residual_l2(0)?, residual);
+    Ok(())
 }
 
 #[test]

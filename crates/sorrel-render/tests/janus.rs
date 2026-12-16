@@ -361,6 +361,40 @@ fn committed_alternative_becomes_the_live_model_including_halo_and_undo() {
 }
 
 #[test]
+fn refit_preview_uses_dense_split_cluster_for_footprint_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_bundle(dir.path());
+    let mut session = open_janus(dir.path()).unwrap();
+    let mut alt = session
+        .provider
+        .component(0)
+        .unwrap()
+        .alternatives
+        .remove(1);
+    alt.events[0].unit_idx = 70;
+    let req = request(1020, 9);
+    let preview = JanusTraceRequest {
+        preview: Some(&alt),
+        ..req
+    };
+    let unseeded = build_janus_trace(&session, preview).unwrap();
+    assert_eq!(unseeded.footprints[0].0, ClusterId(70));
+
+    seed_janus(&mut session).unwrap();
+    session
+        .dispatch(CurationCommand::SplitUnit {
+            source_unit_idx: 0,
+            event_ids: vec![102],
+            new_unit_idx: 70,
+        })
+        .unwrap();
+    let active = build_janus_trace(&session, req).unwrap();
+    assert_eq!(active.footprints[0].0, ClusterId(2));
+    let trial = build_janus_trace(&session, preview).unwrap();
+    assert_eq!(trial.footprints[0].0, active.footprints[0].0);
+}
+
+#[test]
 fn resolved_pair_keeps_sparse_assignment_and_adjacent_segment_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     fixture::write_bundle(dir.path());

@@ -476,6 +476,24 @@ fn reject_preview(p: &JanusBundleProvider, alt: &Alternative, reason: &str) {
 }
 
 #[test]
+fn janus_refit_config_is_optional_metadata() -> Result<()> {
+    let dir = synthetic();
+    let root = dir.path();
+    assert_eq!(JanusBundleProvider::open(root)?.manifest().refit, None);
+    edit_json(&root.join("manifest.json"), |m| {
+        m["refit"] = json!({"cmd":"missing-refitter --stdio", "socket":"unix:///missing.sock"});
+    })?;
+    let provider = JanusBundleProvider::open(root)?;
+    let config = provider.manifest().refit.as_ref().unwrap();
+    assert_eq!(config.cmd.as_deref(), Some("missing-refitter --stdio"));
+    assert_eq!(
+        config.socket.as_deref(),
+        Some(Path::new("unix:///missing.sock"))
+    );
+    Ok(())
+}
+
+#[test]
 fn janus_minimal_producer_and_non_replayable_evidence() -> Result<()> {
     let dir = synthetic();
     let root = dir.path();

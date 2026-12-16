@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use eframe::egui_wgpu::RenderState;
 use sorrel_data::baseline_hash;
-use sorrel_data::bundle::{read_records, BundleRecord};
+use sorrel_data::bundle::{pending_refits, read_records, BundleRecord};
 use sorrel_data::diff::{diff_janus, load_janus, JanusDiff};
 use sorrel_data::open::is_janus_bundle;
 use sorrel_data::session::ApplyPhyLabel;
@@ -26,7 +26,8 @@ use sorrel_io::kilosort::{read_cluster_group_tsv, KilosortOpenParams, PhyLabel};
 use sorrel_io::open_ephys::OebinMeta;
 use sorrel_io::spikeglx::SpikeGlxMeta;
 use sorrel_io::{
-    DataProvider, Events, HasGeometry, HasQualityMetrics, KilosortProvider, NttProvider, TraceDtype,
+    DataProvider, Events, HasGeometry, HasQualityMetrics, KilosortProvider, NttProvider,
+    RefitConfig, TraceDtype,
 };
 use sorrel_ui::{OpenRequest, Opened, Opener, Shell, SorrelApp, Tab};
 use std::ffi::{OsStr, OsString};
@@ -87,20 +88,24 @@ enum Cmd {
     },
     /// Open DATA_DIR as a tab in the running GUI, starting one (detached) if
     /// none is running
-    Open(OpenArgs),
+    Open(TabCli),
     /// The GUI in the foreground (logs, Ctrl-C). Hands DATA_DIR to a running
     /// GUI unless --standalone
     #[command(mut_arg("root", |a| a.required(false)))]
     Run {
         #[command(flatten)]
-        open: OpenArgs,
+        tab: TabCli,
         /// Always start a separate window: neither forward to a running GUI
         /// nor register as the instance `open` talks to
         #[arg(long)]
         standalone: bool,
         /// Run the session host without a window: MCP clients connect with
         /// `sorrel mcp` and the same dataset path and open options. Stops on Ctrl-C
-        #[arg(long, requires = "root", conflicts_with = "standalone")]
+        #[arg(
+            long,
+            requires = "root",
+            conflicts_with_all = ["standalone", "refit_cmd", "refit_socket"]
+        )]
         headless: bool,
     },
     /// Show the running GUI (tabs), session hosts and the detached GUI's log
@@ -669,11 +674,57 @@ impl OpenArgs {
     }
 }
 
-/// A forwarded `sorrel open`'s arguments, parsed again inside the GUI.
-#[derive(Parser)]
+// GUI-only options travel through `open`, detached `run`, and the instance
+// listener. Keep them out of headless commands and the session identity.
+#[derive(Parser, Debug)]
 struct TabCli {
     #[command(flatten)]
     open: OpenArgs,
+    /// Janus refit server command, e.g. "gensort refit-serve ..."
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        requires = "root",
+        conflicts_with = "refit_socket",
+        value_parser = parse_refit_cmd
+    )]
+    refit_cmd: Option<String>,
+    /// Janus refit Unix socket (PATH or unix://PATH), relative to the caller
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "root",
+        value_parser = parse_refit_socket
+    )]
+    refit_socket: Option<PathBuf>,
+}
+
+fn parse_refit_cmd(s: &str) -> Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("expected a refit server command".into());
+    }
+    Ok(s.into())
+}
+
+fn parse_refit_socket(s: &str) -> Result<PathBuf, String> {
+    let path = s.strip_prefix("unix://").unwrap_or(s);
+    if path.trim().is_empty() || path.contains("://") {
+        return Err("expected a Unix socket path or unix://PATH".into());
+    }
+    Ok(path.into())
+}
+
+impl TabCli {
+    fn validate_refit(&self) -> Result<()> {
+        if self.refit_cmd.is_some() || self.refit_socket.is_some() {
+            anyhow::ensure!(
+                self.open.backend.is_none_or(|b| b == Backend::Janus)
+                    && is_janus_bundle(self.open.root()),
+                "--refit-cmd and --refit-socket require a Janus bundle"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn parse_backend(s: &str) -> std::result::Result<Backend, String> {
@@ -1373,6 +1424,7 @@ fn file_journal_stem(path: &Path, fallback: &str, backend: sorrel_io::Backend) -
 struct TabBuilder<'a> {
     out: &'a mut Option<Box<dyn Tab>>,
     open: &'a OpenArgs,
+    refit: Option<RefitConfig>,
     rs: Option<&'a RenderState>,
     session_key: Option<String>,
     remote_trials: Option<Events>,
@@ -1396,7 +1448,7 @@ impl SessionVisitor for TabBuilder<'_> {
             session.ensure_export_path(&ctx.save_dir)?;
         }
         let events = load_events(self.open, ctx.nwb_start_time, self.remote_trials)?;
-        *self.out = Some(Box::new(build_tab(
+        let mut app = build_tab(
             session,
             seed,
             ctx,
@@ -1404,7 +1456,11 @@ impl SessionVisitor for TabBuilder<'_> {
             self.rs,
             self.session_key,
             remote_registry_key(self.open)?,
-        )));
+        );
+        if let Some(config) = self.refit {
+            app.set_refit_config(config);
+        }
+        *self.out = Some(Box::new(app));
         Ok(())
     }
 }
@@ -1729,8 +1785,8 @@ fn apply_janus<P: ApplyPhyLabel>(
             .with_context(|| format!("{}: seq {seq}", path.display()))?;
     }
     let added = session.bundle_records().len() - start;
-    for record in &session.bundle_records()[start..] {
-        println!("{}", RecordView::new(record));
+    for record in JanusInput::Session(&session).views().skip(start) {
+        println!("{record}");
     }
     let status = if dry_run {
         "dry run; not saved"
@@ -2693,22 +2749,40 @@ struct RecordView<'a> {
     status: Option<&'static str>,
 }
 
-impl<'a> RecordView<'a> {
-    fn new(record: &'a BundleRecord) -> Self {
-        Self {
-            record,
-            status: (record.class == sorrel_data::CommandClass::Physical).then_some("pending"),
+enum JanusInput<'a, P: DataProvider = sorrel_io::JanusBundleProvider> {
+    Session(&'a Session<P>),
+    Detached(&'a [BundleRecord]),
+}
+
+impl<'a, P: DataProvider> JanusInput<'a, P> {
+    fn records(&self) -> &'a [BundleRecord] {
+        match *self {
+            Self::Session(session) => session.bundle_records(),
+            Self::Detached(records) => records,
         }
+    }
+
+    // Resolve against the whole history before filtering the diff or apply suffix.
+    fn views(&self) -> impl Iterator<Item = RecordView<'a>> {
+        let pending = match *self {
+            Self::Session(session) => session.pending_refits(),
+            Self::Detached(records) => pending_refits(records, None),
+        };
+        let mut pending = pending.into_iter().peekable();
+        self.records().iter().map(move |record| RecordView {
+            record,
+            status: pending.next_if(|r| r.seq == record.seq).map(|_| "pending"),
+        })
     }
 }
 
 impl std::fmt::Display for RecordView<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let r = self.record;
-        let class = if self.status.is_some() {
-            "physical (pending)"
-        } else {
-            "topological"
+        let class = match r.class {
+            sorrel_data::CommandClass::Topological => "topological",
+            sorrel_data::CommandClass::Physical if self.status.is_some() => "physical (pending)",
+            sorrel_data::CommandClass::Physical => "physical",
         };
         write!(
             f,
@@ -2735,7 +2809,12 @@ fn janus_root(path: &Path) -> Option<&Path> {
 fn diff_janus_inputs(a: &Path, b: &Path, root: Option<&Path>, json: bool) -> Result<()> {
     let (a_root, b_root) = (janus_root(a), janus_root(b));
     let Some(baseline) = root.or(a_root).or(b_root) else {
-        return print_janus_diff(&read_records(a)?, &read_records(b)?, None, json);
+        return print_janus_diff(
+            JanusInput::Detached(&read_records(a)?),
+            JanusInput::Detached(&read_records(b)?),
+            None,
+            json,
+        );
     };
     let load = |path: &Path, bundle: Option<&Path>| match bundle {
         Some(dir) if root.is_none() => load_janus(dir, None),
@@ -2744,8 +2823,8 @@ fn diff_janus_inputs(a: &Path, b: &Path, root: Option<&Path>, json: bool) -> Res
     let a = load(a, a_root)?;
     let b = load(b, b_root)?;
     print_janus_diff(
-        a.bundle_records(),
-        b.bundle_records(),
+        JanusInput::Session(&a),
+        JanusInput::Session(&b),
         Some(diff_janus(&a, &b)?),
         json,
     )
@@ -2753,22 +2832,22 @@ fn diff_janus_inputs(a: &Path, b: &Path, root: Option<&Path>, json: bool) -> Res
 
 // Both inputs are strictly ordered. A changed envelope at the same sequence
 // number appears on both sides, including author- or timestamp-only changes.
-fn only_in<'a>(records: &'a [BundleRecord], mut other: &[BundleRecord]) -> Vec<RecordView<'a>> {
+fn only_in<'a>(input: &JanusInput<'a>, mut other: &[BundleRecord]) -> Vec<RecordView<'a>> {
     let mut changes = Vec::new();
-    for record in records {
-        while other.first().is_some_and(|r| r.seq < record.seq) {
+    for view in input.views() {
+        while other.first().is_some_and(|r| r.seq < view.record.seq) {
             other = &other[1..];
         }
-        if other.first() != Some(record) {
-            changes.push(RecordView::new(record));
+        if other.first() != Some(view.record) {
+            changes.push(view);
         }
     }
     changes
 }
 
 fn print_janus_diff(
-    a: &[BundleRecord],
-    b: &[BundleRecord],
+    a: JanusInput<'_>,
+    b: JanusInput<'_>,
     state: Option<JanusDiff<'_>>,
     json: bool,
 ) -> Result<()> {
@@ -2779,8 +2858,8 @@ fn print_janus_diff(
         state: Option<JanusDiff<'a>>,
     }
     let diff = Comparison {
-        only_a: only_in(a, b),
-        only_b: only_in(b, a),
+        only_a: only_in(&a, b.records()),
+        only_b: only_in(&b, a.records()),
         state,
     };
     if json {
@@ -2840,19 +2919,19 @@ fn journal_dump(path: &Path, json: bool) -> Result<()> {
     let root = janus_root(path);
     if root.is_some() || is_jsonl(path) {
         let (session, detached);
-        let records = if let Some(dir) = root {
+        let input = if let Some(dir) = root {
             session = load_janus(dir, None)?;
-            session.bundle_records()
+            JanusInput::Session(&session)
         } else {
             detached = read_records(path)?;
-            detached.as_slice()
+            JanusInput::Detached(&detached)
         };
         if json {
-            serde_json::to_writer_pretty(std::io::stdout().lock(), records)?;
+            serde_json::to_writer_pretty(std::io::stdout().lock(), input.records())?;
             println!();
         } else {
-            for record in records {
-                println!("{}", RecordView::new(record));
+            for record in input.views() {
+                println!("{record}");
             }
         }
         return Ok(());
@@ -3049,19 +3128,24 @@ fn tab_target<'a>(
     Ok(None)
 }
 
-fn parse_tab_request(req: &OpenRequest) -> Result<OpenArgs> {
+fn parse_tab_request(req: &OpenRequest) -> Result<(OpenArgs, Option<RefitConfig>)> {
     let args =
         std::iter::once(OsStr::new("sorrel")).chain(req.args.iter().map(OsString::as_os_str));
-    let mut open = TabCli::try_parse_from(args)?.open;
-    open.rebase(&req.cwd);
-    Ok(open)
+    let mut tab = TabCli::try_parse_from(args)?;
+    tab.open.rebase(&req.cwd);
+    tab.validate_refit()?;
+    let refit = (tab.refit_cmd.is_some() || tab.refit_socket.is_some()).then(|| RefitConfig {
+        cmd: tab.refit_cmd,
+        socket: tab.refit_socket.map(|path| req.cwd.join(path)),
+    });
+    Ok((tab.open, refit))
 }
 
 /// The shell's opener: a forwarded `sorrel open`'s args become a tab, or the
 /// index of the tab that already shows the dataset.
 fn tab_opener() -> Opener {
     Box::new(|req, open_tabs, rs, refractory| {
-        let open = parse_tab_request(req)?;
+        let (open, refit) = parse_tab_request(req)?;
         // Recents keep the user's locator, without any signed query.
         let display = if is_remote(open.root()) {
             PathBuf::from(open.root().to_str().unwrap().split('?').next().unwrap())
@@ -3073,6 +3157,10 @@ fn tab_opener() -> Opener {
             .map(|tab| (tab.dataset(), tab.session_key()));
         let key = session_key(&open)?;
         if let Some(i) = tab_target(&open, key.as_deref(), tabs)? {
+            anyhow::ensure!(
+                refit.is_none(),
+                "Close the existing tab before changing its Janus refit server"
+            );
             if open.refractory.overrides().into_iter().any(|flag| flag) {
                 let configured = open.refractory.configure_host(|request| {
                     sorrel_data::serve::call_once_for_session(
@@ -3094,6 +3182,7 @@ fn tab_opener() -> Opener {
                 remote_trials: None,
                 out: &mut tab,
                 open: &open,
+                refit,
                 rs,
                 session_key: key,
             },
@@ -3243,7 +3332,8 @@ fn run_bare() -> Result<()> {
     start_gui(&["run".into()], None)
 }
 
-fn require_exists(open: &OpenArgs) -> Result<()> {
+fn require_exists(tab: &TabCli) -> Result<()> {
+    let open = &tab.open;
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
     open.nwb_params()?;
     anyhow::ensure!(
@@ -3251,12 +3341,12 @@ fn require_exists(open: &OpenArgs) -> Result<()> {
         "{} does not exist",
         sorrel_io::fsutil::display_path(open.root())
     );
-    Ok(())
+    tab.validate_refit()
 }
 
 /// `sorrel open`: a tab in the running GUI, else a new detached GUI.
-fn run_open(open: &OpenArgs) -> Result<()> {
-    require_exists(open)?;
+fn run_open(tab: &TabCli) -> Result<()> {
+    require_exists(tab)?;
     let req = open_request()?;
     let msg = "opened in the running sorrel window";
     if forward(&InstanceRequest::Open {
@@ -3271,15 +3361,15 @@ fn run_open(open: &OpenArgs) -> Result<()> {
 }
 
 /// `sorrel run`: the GUI in the foreground.
-fn run_gui(open: &OpenArgs, standalone: bool) -> Result<()> {
-    let first = match open.root {
+fn run_gui(tab: &TabCli, standalone: bool) -> Result<()> {
+    let first = match tab.open.root {
         Some(_) => {
-            require_exists(open)?;
+            require_exists(tab)?;
             Some(open_request()?)
         }
         None => {
             anyhow::ensure!(
-                !open.refractory.overrides().into_iter().any(|flag| flag),
+                !tab.open.refractory.overrides().into_iter().any(|flag| flag),
                 "Refractory launch flags require a dataset"
             );
             None
@@ -3707,14 +3797,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         None => run_bare(),
-        Some(Cmd::Open(open)) => run_open(&open),
+        Some(Cmd::Open(tab)) => run_open(&tab),
         Some(Cmd::Run {
-            open,
+            tab,
             standalone,
             headless,
         }) => match headless {
-            true => with_session(&open, Headless(&open, session_key(&open)?)),
-            false => run_gui(&open, standalone),
+            true => with_session(&tab.open, Headless(&tab.open, session_key(&tab.open)?)),
+            false => run_gui(&tab, standalone),
         },
         Some(Cmd::Status { dir, json }) => run_status(dir.as_deref(), json),
         Some(Cmd::Call {
@@ -4216,7 +4306,7 @@ mod tests {
 
         match parse(&["run"]).unwrap().cmd {
             Some(Cmd::Run {
-                open,
+                tab: TabCli { open, .. },
                 standalone: false,
                 headless: false,
             }) => {
@@ -4229,7 +4319,7 @@ mod tests {
             .cmd
         {
             Some(Cmd::Run {
-                open,
+                tab: TabCli { open, .. },
                 standalone: true,
                 ..
             }) => {
@@ -4246,7 +4336,7 @@ mod tests {
         );
 
         match parse(&["open", "/x", "--sample-rate", "3e4"]).unwrap().cmd {
-            Some(Cmd::Open(open)) => {
+            Some(Cmd::Open(TabCli { open, .. })) => {
                 assert_eq!(open.root(), Path::new("/x"));
                 assert_eq!(open.sample_rate, Some(30000.0));
             }
@@ -4256,6 +4346,74 @@ mod tests {
         assert!(parse(&["/x"]).is_err(), "`sorrel <DIR>` is gone");
         assert!(parse(&["--headless", "/x"]).is_err());
         assert!(parse(&["serve", "/x"]).is_err());
+    }
+
+    #[test]
+    fn refit_options_are_exclusive_and_gui_only() {
+        for entry in ["open", "run"] {
+            let err = parse(&[
+                entry,
+                "data",
+                "--refit-cmd",
+                "gensort",
+                "--refit-socket",
+                "s",
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(parse(&[entry, "data", "--refit-cmd", "  "]).is_err());
+            assert!(parse(&[entry, "data", "--refit-socket", "unix://"]).is_err());
+            assert!(parse(&[entry, "data", "--refit-socket", "tcp://host"]).is_err());
+        }
+        for flag in ["--refit-cmd", "--refit-socket"] {
+            assert!(parse(&["run", flag, "server"]).is_err());
+            assert!(parse(&["run", "data", "--headless", flag, "server"]).is_err());
+            assert!(parse(&["suggest", "data", flag, "server"]).is_err());
+        }
+    }
+
+    #[test]
+    fn refit_options_survive_detach_and_instance_forwarding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        let root = cwd.join("data");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"schema":"janus-bundle/v1","refit":{"cmd":"untrusted"}}"#,
+        )?;
+        let forwarded = |options: &[&str]| -> Result<Option<RefitConfig>> {
+            let args = ["data"].into_iter().chain(options.iter().copied());
+            for entry in ["open", "run"] {
+                Cli::try_parse_from(["sorrel", entry].into_iter().chain(args.clone()))?;
+            }
+            let req = OpenRequest {
+                cwd: cwd.into(),
+                args: args.map(OsString::from).collect(),
+            };
+            let (open, refit) = parse_tab_request(&req)?;
+            assert_eq!(open.root(), root);
+            Ok(refit)
+        };
+        assert_eq!(forwarded(&[])?, None);
+        let cmd = "gensort refit-serve --name 'my session'";
+        assert_eq!(
+            forwarded(&["--refit-cmd", cmd])?,
+            Some(RefitConfig {
+                cmd: Some(cmd.into()),
+                socket: None,
+            })
+        );
+        let socket = cwd.join("run/server.sock");
+        let uri = format!("unix://{}", socket.display());
+        for arg in ["run/server.sock", "unix://run/server.sock", &uri] {
+            let config = forwarded(&["--refit-socket", arg])?.unwrap();
+            assert_eq!(config.cmd, None);
+            assert_eq!(config.socket.as_deref(), Some(socket.as_path()));
+        }
+        std::fs::remove_file(root.join("manifest.json"))?;
+        assert!(forwarded(&["--refit-cmd", cmd]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -4352,7 +4510,9 @@ mod tests {
             Some(Cmd::ExportPhy { copy_raw: true, .. })
         ));
         match parse(&["open", "/x", "--events", "e.csv"]).unwrap().cmd {
-            Some(Cmd::Open(open)) => assert_eq!(open.events, Some(PathBuf::from("e.csv"))),
+            Some(Cmd::Open(TabCli { open, .. })) => {
+                assert_eq!(open.events, Some(PathBuf::from("e.csv")))
+            }
             other => panic!("unexpected {other:?}"),
         }
         assert!(parse(&["open", "/x", "--dtype", "int7"]).is_err());
@@ -4821,7 +4981,8 @@ mod tests {
         };
         let received = OpenRequest { cwd, args };
         assert_eq!(received, req);
-        let parsed = parse_tab_request(&received)?;
+        let (parsed, refit) = parse_tab_request(&received)?;
+        assert!(refit.is_none());
         assert_eq!(parsed.root(), open.root());
         assert!(parsed.discard_journal);
         Ok(())
@@ -5084,7 +5245,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../release/fixtures/nwb/units_only.nwb"
         );
-        let Some(Cmd::Open(open)) = Cli::try_parse_from([
+        let Some(Cmd::Open(TabCli { open, .. })) = Cli::try_parse_from([
             "sorrel",
             "open",
             path,

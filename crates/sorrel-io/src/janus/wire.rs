@@ -20,7 +20,16 @@ pub struct Manifest {
     pub template_window: TemplateWindow,
     #[serde(default)]
     pub capabilities: Value,
+    #[serde(default)]
+    pub refit: Option<RefitConfig>,
     pub invariants: Invariants,
+}
+
+/// Producer suggestions only. Opening a bundle never connects or runs a command.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RefitConfig {
+    pub cmd: Option<String>,
+    pub socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +180,10 @@ impl Event {
             "invalid template version or unit for event {}",
             self.event_id
         );
+        self.validate_fit()
+    }
+
+    pub(super) fn validate_fit(&self) -> Result<()> {
         ensure!(
             self.amplitude_rel.is_finite() && self.fractional_offset.is_finite(),
             "non-finite fit for event {}",

@@ -505,14 +505,15 @@ impl ClusterIndex {
         self.similar_templates = provider.similar_templates().to_vec();
     }
 
-    /// Component replacement can change both spike count and ordering. Never
+    /// An event replacement can change both spike count and ordering. Never
     /// rebucket the provider's immutable fitted arrays over the active rows.
     #[cfg(feature = "native")]
     pub(crate) fn rebuild_janus(
         &mut self,
         model: &dyn sorrel_io::GenerativeProvider,
         cluster: impl Fn(u32) -> ClusterId,
-    ) {
+    ) -> i64 {
+        let mut max_id = -1;
         self.spike_times.clear();
         self.spike_clusters.clear();
         self.spike_amplitudes.clear();
@@ -520,6 +521,7 @@ impl ClusterIndex {
         let segments = model.segments();
         for row in 0..model.n_events() {
             let event = model.event_for_spike(row).expect("active Janus row");
+            max_id = max_id.max(event.event_id);
             let start = segments[event.segment_id as usize].start_sample;
             self.spike_times
                 .push(SampleIndex(start + event.sample_index));
@@ -528,6 +530,7 @@ impl ClusterIndex {
             self.spike_templates.push(event.template_version_idx);
         }
         self.rebuild_all_buckets();
+        max_id
     }
 
     /// Janus stores spline coefficients, not voltage samples. Use the same

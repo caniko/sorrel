@@ -101,7 +101,7 @@ Reads return Python snapshots, not writable views of the mapped files:
 | `labels()`                   | `dict[int, str]` keyed by external `unit_idx`, including sparse split IDs.                                                                                                                          |
 | `notes()`                    | Standalone and applied notes. A materialized note and its journal record share one entry by `seq`, with provenance in `journal`. Equal text at different sequences stays separate.                  |
 | `journal()`                  | Applied v1 records, including the loaded history, in sequence order.                                                                                                                                |
-| `pending_requests()`         | Physical records on that same path. Requests never synthesize, replace or delete fitted events.                                                                                                     |
+| `pending_requests()`         | Applied promote, rescue and delete requests not yet satisfied by a patch.                                                                                                                           |
 
 `apply_command(kind, payload=None, *, author=None, **kwargs)` accepts a
 payload dict, keyword fields or both without duplicate keys. `author`
@@ -128,15 +128,59 @@ Each `new_events` entry needs integer `event_id`, `segment_id`, local
 `fractional_offset` and `amplitude_rel`. `component_id` and `flags` are
 optional on these entries.
 
-The last four are physical requests. `apply_command`, `undo()` and `redo()`
-return the integer version of the resulting state. Opening, editing and
-closing do not write. `save_journal() -> str` returns the absolute path to
+`apply_command`, `undo()` and `redo()` return the integer version of the
+resulting state. Opening, editing and closing do not write the bundle.
+`save_journal() -> str` returns the absolute path to
 `curation_journal.jsonl` and appends only the unsaved applied records, also
 mirroring new notes into `notes.jsonl`. Each JSONL record has `seq`
 (strictly increasing unsigned 64-bit integer), `timestamp_utc` (UTC with
 `T` and a zero offset or `Z`), `author`, `class` (`topological` or
 `physical`), canonical `kind` and `payload`. Undo/redo are not records.
 Saving cannot rewrite a saved prefix or overwrite concurrent sidecar edits.
+
+### Live refits
+
+By default, `PromoteAbstention`, `RequestRescueSpike` and `RequestDeleteEvent`
+record requests without changing fitted events. `ApplyRefitPatch` always
+changes the active fit according to its payload, including during replay.
+Sorrel never runs a command or connects to a socket from the manifest.
+
+Attach a synchronous Python callback, or explicitly choose a trusted
+`janus-refit/v1` command or Unix socket. A successful connection replaces
+the previous refitter. The same `refit_cmd` and `refit_socket` keywords
+work with `open_bundle`; supply only one.
+
+```python
+b = sorrel.open_bundle("run/bundle")
+b.set_refit_handler(my_refitter)  # callable taking a params dict, returning a patch dict
+# Alternatively: b.connect_refit(refit_socket="/tmp/janus.sock")
+# Or:           b.connect_refit(refit_cmd=trusted_command)
+
+patch = b.refit_window(0, 1000, 1200, active_unit_idxs=[0, 1])
+print(patch["residual_l2_before"], patch["residual_l2_after"])
+b.apply_command("request_delete_event", event_id=b.events()[0]["event_id"])
+b.set_refit_handler(None)  # back to offline requests
+b.save_journal()
+```
+
+`refit_window(segment_id, t_start, t_stop, *, pinned_events=(),
+forbidden_event_ids=(), rescue_hints=(), active_unit_idxs=None, component_id=None)`
+uses segment-local samples `[t_start, t_stop)`, at most 200 ms. Pins are
+dicts with `event_id` and `unit_idx`; rescue hints have `sample_index`,
+`unit_idx` and optional `channel_hint`. The callback receives those parameters
+plus `current_events` (active fits including nearby template overlap) and
+`min_next_event_id` (first safe ID for a new fit). Optional fields may be absent.
+Use this snapshot rather than calling back into the session during a refit.
+Return a dict with `refit_id`, `replaced_event_ids`, `new_events`, nonnegative finite
+`residual_l2_before` and `residual_l2_after`, and a 64-digit hexadecimal
+`patch_sha256`. `alternatives` defaults to an empty list.
+
+An explicit window applies one validated patch immediately and returns its
+dict. With a refitter attached, the three request commands automatically
+refit and commit two undoable records: the user's request, then the patch
+by `janus-refit/v1`. Undoing just the patch restores the pending request.
+Callback exceptions, client errors and invalid patches leave the fit and
+history unchanged. Redo and replay never call the refitter.
 
 Run the isolated tests after installing the extension, from `crates/sorrel-py`:
 

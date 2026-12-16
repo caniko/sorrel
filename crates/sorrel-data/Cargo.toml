@@ -33,6 +33,7 @@ default = ["native", "phy-export"]
 native = [
   "sorrel-io/native-io",
   "sorrel-compute/parallel",
+  "serde_json/float_roundtrip",
   "dep:askama",
   "dep:blake3",
   "dep:flate2",

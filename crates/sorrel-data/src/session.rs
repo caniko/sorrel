@@ -94,6 +94,12 @@ enum InverseOp<L: Copy> {
         events: Vec<sorrel_io::janus::Event>,
         selected: Option<u32>,
     },
+    #[cfg(feature = "native")]
+    Refit {
+        added: Vec<i64>,
+        events: Vec<sorrel_io::janus::Event>,
+        selections: Vec<(i64, Option<Option<u32>>)>,
+    },
     /// Janus moves assignments only, not the units' annotations.
     #[cfg(feature = "native")]
     JanusMerge(MergeRecord),
@@ -1212,7 +1218,7 @@ impl<P: DataProvider> Session<P> {
             .collect()
     }
 
-    // A component replacement can shift unrelated global indices. A snapshot
+    // An event replacement can shift unrelated global indices. A snapshot
     // from before that change is meaningful again only after undoing it.
     fn current_inverse(&self, node: u64) -> Option<&InverseOp<P::Label>> {
         #[cfg(feature = "native")]
@@ -1470,7 +1476,7 @@ impl<P: DataProvider> Session<P> {
             self.apply_inverse(inv);
             #[cfg(feature = "native")]
             if let Some(bundle) = &mut self.bundle {
-                bundle.rewind(n);
+                bundle.rewind(n, self.provider.janus_mut().unwrap());
             }
         }
         for &n in &to[common..] {
@@ -1482,7 +1488,7 @@ impl<P: DataProvider> Session<P> {
             node.inverse = Some(applied?);
             #[cfg(feature = "native")]
             if let Some(bundle) = &mut self.bundle {
-                bundle.restore(n);
+                bundle.restore(n, self.provider.janus_mut().unwrap());
             }
             self.head = Some(n);
         }
@@ -1972,6 +1978,21 @@ impl<P: DataProvider> Session<P> {
                 self.replace_janus_component(id, &events, selected)
                     .expect("the preceding active component was valid");
             }
+            #[cfg(feature = "native")]
+            InverseOp::Refit {
+                added,
+                events,
+                selections,
+            } => {
+                let model = self.provider.janus_mut().unwrap();
+                model
+                    .replace_events(None, &added, &events)
+                    .expect("the preceding active fits were valid");
+                for (id, value) in selections {
+                    model.swap_selection(id, value);
+                }
+                self.rebuild_janus();
+            }
             InverseOp::Relabel { cluster, prev } => {
                 if let Some(slot) = self.labels.get_mut(cluster.idx()) {
                     *slot = prev;
@@ -2194,9 +2215,11 @@ mod janus {
     use crate::bundle::{BundleJournal, BundleRecord};
     use crate::{DuplicateMode, NoteTarget};
     use anyhow::{ensure, Context};
-    use sorrel_io::janus::{Event, Note};
+    use sorrel_io::janus::{Alternative, Event, Note};
     use sorrel_io::{GenerativeProvider, JanusBundleProvider};
     use std::collections::{BTreeSet, HashSet};
+
+    mod refit;
 
     #[derive(Default)]
     struct Applied {
@@ -2211,6 +2234,14 @@ mod janus {
         inactive: Note,
     }
 
+    struct RefitEvidence {
+        component_id: i64,
+        alternatives: Option<Vec<Alternative>>,
+        // Nonempty component patches already manage selection in InverseOp::Refit.
+        evidence_only: bool,
+        selection: Option<Option<u32>>,
+    }
+
     // A tree node can represent several wire records. Keep exactly one copy
     // of their envelopes on the active path or parked at the undone node.
     struct BundleNode {
@@ -2220,9 +2251,28 @@ mod janus {
         rows_from: u64,
         parked: Option<Box<Applied>>,
         touched: Vec<ClusterId>,
+        evidence: Option<Box<RefitEvidence>>,
+    }
+
+    struct Staged<L: Copy> {
+        record: Record,
+        node: BundleNode,
+        key: u64,
+        undo: InverseOp<L>,
     }
 
     impl BundleNode {
+        fn swap_evidence(&mut self, model: &mut JanusBundleProvider) {
+            if let Some(evidence) = &mut self.evidence {
+                let id = evidence.component_id;
+                evidence.alternatives =
+                    model.swap_refit_alternatives(id, evidence.alternatives.take());
+                if evidence.evidence_only {
+                    evidence.selection = model.swap_selection(id, evidence.selection);
+                }
+            }
+        }
+
         fn apply_pair(&mut self, notes: &mut [Note]) {
             if let Some(pair) = &mut self.paired {
                 std::mem::swap(&mut notes[pair.index], &mut pair.inactive);
@@ -2241,9 +2291,39 @@ mod janus {
         fitted: u32,
         split_units: Vec<i32>,
         split_clusters: HashMap<i32, ClusterId>,
+        // A high-water mark, not a cursor: branching cannot recycle refit IDs.
+        max_event_id: i64,
+        max_trial_id: std::sync::OnceLock<i64>,
+        refit_bounds: HashMap<i64, std::ops::Range<u64>>,
     }
 
     impl BundleState {
+        fn remember_refit(&mut self, cmd: &CurationCommand) {
+            match cmd {
+                CurationCommand::Batch { children } => {
+                    for child in children {
+                        self.remember_refit(child);
+                    }
+                }
+                CurationCommand::ApplyRefitPatch {
+                    component_id,
+                    new_events,
+                    ..
+                } => {
+                    for e in new_events {
+                        self.max_event_id = self.max_event_id.max(e.event_id);
+                        if let Some(id) = e.component_id.or(*component_id).filter(|&id| id != -1) {
+                            let tick = e.sample_index as u64;
+                            let span = self.refit_bounds.entry(id).or_insert(tick..tick + 1);
+                            span.start = span.start.min(tick);
+                            span.end = span.end.max(tick + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         fn cluster(&self, unit: i32) -> Option<ClusterId> {
             if (unit as u32) < self.fitted {
                 Some(ClusterId(unit as u32))
@@ -2299,8 +2379,9 @@ mod janus {
             Ok(Some(Box::new(PairedNote { index, inactive })))
         }
 
-        pub(super) fn rewind(&mut self, id: u64) {
+        pub(super) fn rewind(&mut self, id: u64, model: &mut JanusBundleProvider) {
             let node = &mut self.nodes[id as usize];
+            node.swap_evidence(model);
             node.parked = Some(Box::new(Applied {
                 records: self.active.records.split_off(node.record_start),
                 notes: self.active.notes.split_off(node.note_start),
@@ -2311,8 +2392,9 @@ mod janus {
             }
         }
 
-        pub(super) fn restore(&mut self, id: u64) {
+        pub(super) fn restore(&mut self, id: u64, model: &mut JanusBundleProvider) {
             let node = &mut self.nodes[id as usize];
+            node.swap_evidence(model);
             let parked = node.parked.take().expect("off-path node");
             node.apply_pair(&mut self.active.notes);
             self.active.records.extend(parked.records);
@@ -2326,7 +2408,7 @@ mod janus {
             let journal = self.journal.open_bundle_log()?;
             let count = journal.records().len();
             self.cluster_index.seed_janus_waveforms(&self.provider)?;
-            self.cluster_index.rebuild_janus(&self.provider, ClusterId);
+            let max_event_id = self.cluster_index.rebuild_janus(&self.provider, ClusterId);
 
             let mut active = Applied {
                 records: Vec::with_capacity(count),
@@ -2358,6 +2440,9 @@ mod janus {
                 fitted: self.provider.n_clusters(),
                 split_units: Vec::new(),
                 split_clusters: HashMap::new(),
+                max_event_id,
+                max_trial_id: std::sync::OnceLock::new(),
+                refit_bounds: HashMap::new(),
             }));
             let result = (|| {
                 for i in 0..count {
@@ -2397,6 +2482,24 @@ mod janus {
     }
 
     impl<P: DataProvider> Session<P> {
+        /// A live fit can move a center outside the original evidence. Bounds
+        /// include inactive edits too; callers filter active rows by owner.
+        pub fn janus_component_bounds(
+            &self,
+            component: &sorrel_io::janus::Component,
+        ) -> std::ops::Range<u64> {
+            let mut bounds = component.event_bounds();
+            if let Some(span) = self
+                .bundle
+                .as_ref()
+                .and_then(|b| b.refit_bounds.get(&component.component_id))
+            {
+                bounds.start = bounds.start.min(span.start);
+                bounds.end = bounds.end.max(span.end);
+            }
+            bounds
+        }
+
         /// Flattened v1 path, including the applied portion of the loaded journal.
         pub fn bundle_records(&self) -> &[BundleRecord] {
             self.bundle.as_ref().map_or(&[], |b| &b.active.records)
@@ -2478,10 +2581,15 @@ mod janus {
         ) -> Result<()> {
             let model = self.provider.janus_mut().unwrap();
             model.replace_component(id, events, selected)?;
+            self.rebuild_janus();
+            Ok(())
+        }
+
+        pub(super) fn rebuild_janus(&mut self) {
             let bundle = self.bundle.as_ref().unwrap();
+            let model = self.provider.generative().unwrap();
             self.cluster_index
                 .rebuild_janus(model, |unit| bundle.cluster(unit as i32).unwrap());
-            Ok(())
         }
     }
 
@@ -2612,9 +2720,34 @@ mod janus {
         pub(super) fn dispatch_bundle(
             &mut self,
             actor: Actor,
+            cmd: CurationCommand,
+            incoming: Option<(BundleRecord, Option<Note>)>,
+        ) -> Result<()> {
+            let edit = self.stage_bundle(actor, cmd, incoming, None)?;
+            if let Err(e) = self.journal.append(&edit.record) {
+                self.rollback_bundle(edit);
+                return Err(e);
+            }
+            self.publish_bundle(edit);
+            Ok(())
+        }
+
+        fn rollback_bundle(&mut self, edit: Staged<P::Label>) {
+            self.apply_inverse(edit.undo);
+            let active = &mut self.bundle.as_mut().unwrap().active;
+            active.records.truncate(edit.node.record_start);
+            active.notes.truncate(edit.node.note_start);
+        }
+
+        // A live request and its response have separate undo points. Stage
+        // them against one active path before changing either history tree.
+        fn stage_bundle(
+            &mut self,
+            actor: Actor,
             mut cmd: CurationCommand,
             mut incoming: Option<(BundleRecord, Option<Note>)>,
-        ) -> Result<()> {
+            request: Option<&Staged<P::Label>>,
+        ) -> Result<Staged<P::Label>> {
             let bundle = self.bundle.as_ref().unwrap();
             let mut node = BundleNode {
                 record_start: bundle.active.records.len(),
@@ -2623,9 +2756,12 @@ mod janus {
                 rows_from: bundle.rows_from(self.head),
                 parked: None,
                 touched: Vec::new(),
+                evidence: None,
             };
-            let id = self.nodes.len() as u64;
-            let mut key = self.version();
+            let next = self.nodes.len() as u64;
+            let id = next + u64::from(request.is_some());
+            let parent = request.map(|_| next).or(self.head);
+            let mut key = request.map_or_else(|| self.version(), |edit| edit.key);
             let ts_ms = match &incoming {
                 Some((record, _)) => record
                     .timestamp_utc
@@ -2675,7 +2811,10 @@ mod janus {
                         }
                     };
                     let inverse = self.apply_bundle_step(step, Some(&mut node.touched))?;
-                    if matches!(inverse, InverseOp::Component { .. }) {
+                    if matches!(
+                        inverse,
+                        InverseOp::Component { .. } | InverseOp::Refit { .. }
+                    ) {
                         node.rows_from = id + 1;
                     }
                     if let InverseOp::Batch { inverses } = &mut undo {
@@ -2688,15 +2827,13 @@ mod janus {
                     active.records.push(record);
                     active.notes.extend(note);
                 }
-                let rec = Record::Node {
+                Ok(Record::Node {
                     id,
-                    parent: self.head,
+                    parent,
                     actor,
                     ts_ms,
                     cmd,
-                };
-                self.journal.append(&rec)?;
-                Ok(rec)
+                })
             })();
             let rec = match result {
                 Ok(rec) => rec,
@@ -2710,13 +2847,31 @@ mod janus {
             };
             node.touched.sort_unstable();
             node.touched.dedup();
+            Ok(Staged {
+                record: rec,
+                node,
+                key,
+                undo,
+            })
+        }
+
+        fn publish_bundle(&mut self, edit: Staged<P::Label>) {
+            let Staged {
+                record,
+                mut node,
+                key,
+                undo,
+            } = edit;
+            let id = self.nodes.len() as u64;
             let bundle = self.bundle.as_mut().unwrap();
+            if let Record::Node { cmd, .. } = &record {
+                bundle.remember_refit(cmd);
+            }
             node.apply_pair(&mut bundle.active.notes);
             bundle.nodes.push(node);
-            self.push_node(rec, Some(key));
+            self.push_node(record, Some(key));
             self.nodes[id as usize].inverse = Some(undo);
             self.head = Some(id);
-            Ok(())
         }
 
         fn check_tick(&self, segment: u32, sample: i64) -> Result<()> {
@@ -2854,6 +3009,16 @@ mod janus {
                     );
                     let (next, choice) = match cmd {
                         SelectAlternative { alt_idx, .. } => {
+                            // SelectAlternative journals only an index. A transient
+                            // trial would refer to different evidence on reopen.
+                            ensure!(
+                                self.provider
+                                    .janus_mut()
+                                    .unwrap()
+                                    .refit_alternatives(id)
+                                    .is_none(),
+                                "session-only refit alternatives are preview-only"
+                            );
                             let alt = component
                                 .alternatives
                                 .into_iter()
@@ -2927,8 +3092,7 @@ mod janus {
                     }
                     Ok(InverseOp::None)
                 }
-                // Physical commands are requests for a producer. Validate their
-                // references here; they cannot create or remove fitted events.
+                // Requests alone are deferred. Only a patch mutates fitted events.
                 PromoteAbstention {
                     component_id,
                     rejected_seed_id,
@@ -2966,62 +3130,45 @@ mod janus {
                     component_id,
                     replaced_event_ids,
                     new_events,
-                    new_residual_l2,
                     ..
                 } => {
-                    let model = self.model();
-                    let component = component_id.map(|id| model.component(id)).transpose()?;
-                    ensure!(*new_residual_l2 >= 0., "negative residual norm");
-                    let mut replaced: HashSet<_> = replaced_event_ids.iter().copied().collect();
-                    ensure!(
-                        replaced.len() == replaced_event_ids.len(),
-                        "repeated replaced event"
-                    );
-                    let mut new_ids = HashSet::with_capacity(new_events.len());
+                    let mut next = Vec::with_capacity(new_events.len());
                     for e in new_events {
-                        ensure!(
-                            new_ids.insert(e.event_id),
-                            "repeated patch event {}",
-                            e.event_id
-                        );
-                        self.check_tick(e.segment_id, e.sample_index)?;
                         touch(self.cluster_for_unit(e.unit_idx)?);
-                        ensure!(
-                            (e.template_version_idx as usize) < model.template_versions().len(),
-                            "unknown Janus template version {}",
-                            e.template_version_idx
-                        );
-                        if let Some(c) = &component {
-                            ensure!(
-                                e.segment_id == c.segment_id
-                                    && e.component_id.is_none_or(|id| id == c.component_id),
-                                "patch event outside refit component"
-                            );
-                        } else if let Some(id) = e.component_id.filter(|&id| id != -1) {
-                            ensure!(
-                                model.component(id)?.segment_id == e.segment_id,
-                                "patch event outside component segment"
-                            );
-                        }
+                        next.push(Event {
+                            event_id: e.event_id,
+                            segment_id: e.segment_id,
+                            sample_index: u64::try_from(e.sample_index)?,
+                            fractional_offset: e.fractional_offset,
+                            amplitude_rel: e.amplitude_rel,
+                            unit_idx: e.unit_idx as u32,
+                            template_version_idx: u32::try_from(e.template_version_idx)?,
+                            component_id: e.component_id.or(*component_id).unwrap_or(-1),
+                            flags: e.flags.unwrap_or_default(),
+                        });
                     }
-                    for row in 0..model.n_events() {
-                        let event = model.event(row).unwrap();
-                        if replaced.remove(&event.event_id) {
-                            ensure!(
-                                component_id.is_none_or(|id| id == event.component_id),
-                                "replaced event outside refit component"
-                            );
-                            touch(self.cluster_for_unit(event.unit_idx as i32)?);
-                        } else {
-                            ensure!(
-                                !new_ids.contains(&event.event_id),
-                                "patch event {} already active",
-                                event.event_id
-                            );
-                        }
+                    let model = self.provider.janus_mut().unwrap();
+                    let events = model.replace_events(*component_id, replaced_event_ids, &next)?;
+                    let bundle = self.bundle.as_ref().unwrap();
+                    for event in &events {
+                        touch(bundle.cluster(event.unit_idx as i32).unwrap());
                     }
-                    ensure!(replaced.is_empty(), "unknown replaced event");
-                    Ok(InverseOp::None)
+                    let changed: BTreeSet<_> = events
+                        .iter()
+                        .chain(&next)
+                        .map(|e| e.component_id)
+                        .filter(|&id| id != -1)
+                        .collect();
+                    let selections = changed
+                        .into_iter()
+                        .map(|id| (id, model.swap_selection(id, Some(None))))
+                        .collect();
+                    self.rebuild_janus();
+                    Ok(InverseOp::Refit {
+                        added: next.iter().map(|e| e.event_id).collect(),
+                        events,
+                        selections,
+                    })
                 }
                 _ => bail!("expected a Janus command"),
             }

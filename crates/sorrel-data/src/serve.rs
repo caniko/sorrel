@@ -657,7 +657,7 @@ fn call_janus_read<P: DataProvider>(
             let c = model.component(id)?;
             // The chosen fit need not match the live partition after duplicate resolution.
             let mut active = Vec::new();
-            let bounds = c.event_bounds();
+            let bounds = session.janus_component_bounds(&c);
             for row in model.event_rows(c.segment_id, bounds.start, bounds.end)? {
                 let e = event(row)?;
                 if e.component_id == id {
@@ -676,14 +676,7 @@ fn call_janus_read<P: DataProvider>(
             text(json!({"total": total, "events": events}))
         }
         "notes" => text(json!({"notes": session.bundle_notes()})),
-        "pending" => {
-            let pending: Vec<_> = session
-                .bundle_records()
-                .iter()
-                .filter(|r| r.class == CommandClass::Physical)
-                .collect();
-            text(json!({"pending": pending}))
-        }
+        "pending" => text(json!({"pending": session.pending_refits()})),
         "suggest" => text(json!({"generative": crate::generative::suggest(session)?})),
         _ => return Err(ToolError::Unknown),
     })
@@ -721,6 +714,8 @@ fn call_janus_edit<P: DataProvider + ApplyPhyLabel, F>(
         _ => return Err(ToolError::Unknown),
     };
     let class = cmd.class();
+    let deferred =
+        class == CommandClass::Physical && !matches!(cmd, CurationCommand::ApplyRefitPatch { .. });
     let event = host
         .apply_built(env.agent(), |_| {
             refuse_if_propose_only(host)?;
@@ -732,7 +727,7 @@ fn call_janus_edit<P: DataProvider + ApplyPhyLabel, F>(
         "change": ev.desc, "clusters": ev.clusters});
     if name == "apply_command" {
         reply["class"] = json!(class);
-        reply["deferred"] = json!(class == CommandClass::Physical);
+        reply["deferred"] = json!(deferred);
     }
     Ok(text(reply))
 }
@@ -3087,18 +3082,18 @@ mod tests {
             ),
         ] {
             let edit = run("apply_command", json!({"kind": kind, "payload": payload}));
-            assert_eq!(edit["deferred"], true, "{kind}");
+            assert_eq!(edit["deferred"], kind != "ApplyRefitPatch", "{kind}");
         }
-        assert_eq!(run("events", json!({})), events);
+        let patched = run("events", json!({}));
+        assert_eq!(patched["events"][7]["event_id"], -ID);
         let pending = run("pending", json!({}));
-        assert_eq!(
-            pending["pending"][3]["payload"]["new_events"][0]["event_id"],
-            -ID
-        );
+        assert_eq!(pending["pending"].as_array().unwrap().len(), 3);
+        assert_eq!(pending["pending"][0]["payload"]["event_id"], ID);
         assert_eq!(std::fs::read(&journal).unwrap(), original);
         assert_eq!(std::fs::read(&notes).unwrap(), original_notes);
         run("save_journal", json!({}));
         run("undo", json!({}));
+        assert_eq!(run("events", json!({})), events);
         let refused = handle_line(&host, &mut env, &call(2, "save_journal", json!({}))).unwrap();
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         let mut reopened = crate::open_janus(dir.path()).unwrap();
@@ -3106,7 +3101,16 @@ mod tests {
         assert_eq!(reopened.bundle_notes().last().unwrap().target_id, ID);
         let patch = &reopened.bundle_records().last().unwrap().payload;
         assert_eq!(patch["new_events"][0]["event_id"], -ID);
-        assert_eq!(reopened.provider.generative().unwrap().n_events(), 8);
+        assert_eq!(
+            reopened
+                .provider
+                .generative()
+                .unwrap()
+                .event(7)
+                .unwrap()
+                .event_id,
+            -ID
+        );
     }
 
     #[test]

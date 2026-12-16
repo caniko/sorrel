@@ -46,7 +46,7 @@ fn open_fixture(dir: TempDir) -> (TempDir, App) {
 }
 
 // Exercise the real read/draw/commit boundary, without creating a GPU surface.
-fn trace(app: &mut App) -> Harness<'_, ()> {
+fn trace_frames(app: &mut App) -> Harness<'_, ()> {
     let mut h = Harness::new_ui(move |ui| {
         let ctx = ui.ctx().clone();
         app.poll_host();
@@ -57,6 +57,11 @@ fn trace(app: &mut App) -> Harness<'_, ()> {
         app.trace_cache.janus.as_ref().unwrap().settle_test_job();
     });
     h.set_size(egui::vec2(1600.0, 1300.0));
+    h
+}
+
+fn trace(app: &mut App) -> Harness<'_, ()> {
+    let mut h = trace_frames(app);
     h.run_ok();
     h
 }
@@ -83,26 +88,6 @@ fn inspect(h: &mut Harness<'_, ()>, row: &str) {
 fn agent() -> Actor {
     Actor::Agent {
         client: "reviewer".into(),
-    }
-}
-
-fn check_deferred_patch(
-    h: &mut Harness<'_, ()>,
-    host: &SessionHost<JanusBundleProvider>,
-    patch: CurationCommand,
-    badge: &str,
-) {
-    let before = host.read().provider.n_events();
-    for cmd in [
-        patch,
-        CurationCommand::Undo,
-        CurationCommand::Redo,
-        CurationCommand::Undo,
-    ] {
-        host.apply(agent(), cmd).unwrap();
-        h.run_ok();
-        h.get_by_label(badge);
-        assert_eq!(host.read().provider.n_events(), before);
     }
 }
 
@@ -276,15 +261,7 @@ fn janus_promotion_is_pending_not_a_spike_and_save_publishes_only_to_the_bundle(
     h.key_press_modifiers(Modifiers::SHIFT, Key::P);
     h.run_ok();
     h.get_by_label("Seed 41 · rescued_pending_refit");
-    let patch = CurationCommand::ApplyRefitPatch {
-        refit_id: "empty-fit".into(),
-        component_id: Some(3),
-        replaced_event_ids: vec![],
-        new_events: vec![],
-        new_residual_l2: 0.0,
-        patch_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
-    };
-    check_deferred_patch(&mut h, &host, patch, "Seed 41 · rescued_pending_refit");
+    assert_eq!(host.read().pending_refits().len(), 1);
     host.apply(agent(), CurationCommand::Undo).unwrap();
     h.run_ok();
     assert!(h.query_by_label_contains("rescued_pending_refit").is_none());
@@ -374,17 +351,7 @@ fn janus_rescue_uses_the_cursor_segment_optional_flipped_channel_and_sparse_unit
     ));
     assert_eq!(host.read().provider.n_events(), 8);
     h.get_by_label("rescued_pending_refit ×2");
-    // Re-submit the fitted row at the requested tick and unit, not a new spike.
-    let fitted = host.read().provider.event_for_spike(6).unwrap();
-    let patch = CurationCommand::ApplyRefitPatch {
-        refit_id: "same-fit".into(),
-        component_id: None,
-        replaced_event_ids: vec![fitted.event_id],
-        new_events: vec![serde_json::from_value(serde_json::to_value(fitted).unwrap()).unwrap()],
-        new_residual_l2: 0.0,
-        patch_sha256: "ab".repeat(32),
-    };
-    check_deferred_patch(&mut h, &host, patch, "rescued_pending_refit ×2");
+    assert_eq!(host.read().pending_refits().len(), 2);
     host.apply(agent(), CurationCommand::Undo).unwrap();
     h.run_ok();
     h.get_by_label("rescued_pending_refit ×1");
@@ -541,4 +508,354 @@ fn janus_isolated_event_note_keeps_large_id_and_stale_action_cannot_commit() {
     });
     assert_eq!(app.host.read().version(), current);
     assert!(app.error.as_deref().unwrap().contains("session changed"));
+}
+
+#[test]
+fn offline_delete_is_deferred_and_window_requires_a_service() {
+    let (_dir, mut app) = fixture();
+    let host = Arc::clone(&app.host);
+    let mut h = trace(&mut app);
+    inspect(&mut h, "#2 · truncated");
+    assert!(h
+        .get_by_label("Refit Window")
+        .accesskit_node()
+        .is_disabled());
+    click(&mut h, "Delete event 501");
+    h.get_by_label("delete_pending_refit ×1");
+    h.get_by_label("Note event 501");
+    assert_eq!(host.read().provider.n_events(), 8);
+    assert!(matches!(
+        host.read().history_commands().last(),
+        Some(CurationCommand::RequestDeleteEvent { event_id: 501 })
+    ));
+}
+
+#[cfg(unix)]
+mod refit {
+    use super::*;
+    use serde_json::{json, Value};
+    use sorrel_io::RefitConfig;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    fn wait(h: &mut Harness<'_, ()>, text: &str) {
+        let start = Instant::now();
+        while h.query_by_label_contains(text).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3), "missing {text}");
+            h.step();
+        }
+    }
+
+    // Keep responses under the test's control so the UI must draw and process
+    // other edits while a real janus-refit/v1 request is outstanding.
+    struct Peer(BufReader<UnixStream>);
+
+    impl Peer {
+        fn accept(listener: &UnixListener, h: &mut Harness<'_, ()>) -> Self {
+            wait(h, "Checking refit service");
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(start.elapsed() < Duration::from_secs(3));
+                        std::thread::yield_now();
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut peer = Self(BufReader::new(socket));
+            let health = peer.read("janus.health");
+            peer.reply(
+                &health,
+                json!({
+                    "protocol": "janus-refit/v1", "bundle_schema": "janus-bundle/v1",
+                    "single_thread_deterministic": true
+                }),
+            );
+            wait(h, "Refit connected");
+            h.run_ok();
+            peer
+        }
+
+        fn read(&mut self, method: &str) -> Value {
+            let mut line = String::new();
+            self.0.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            request
+        }
+
+        fn reply(&mut self, req: &Value, result: Value) {
+            let line = json!({"jsonrpc":"2.0", "id":req["id"], "result":result});
+            writeln!(self.0.get_mut(), "{line}").unwrap();
+        }
+
+        fn request(&mut self, h: &mut Harness<'_, ()>, label: &str) -> Value {
+            h.get_by_label(label).click();
+            wait(h, "Refitting window");
+            assert!(h
+                .get_by_label("Refit Window")
+                .accesskit_node()
+                .is_disabled());
+            self.read("janus.refit_window")
+        }
+
+        fn shutdown(mut self) {
+            let req = self.read("janus.shutdown");
+            self.reply(&req, json!({"ok":true}));
+        }
+    }
+
+    fn socket(dir: &TempDir) -> (UnixListener, RefitConfig) {
+        let path = dir.path().join("refit.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        (
+            listener,
+            RefitConfig {
+                socket: Some(path),
+                cmd: None,
+            },
+        )
+    }
+
+    fn patch() -> Value {
+        json!({
+            "refit_id": "fit-1", "replaced_event_ids": [501], "new_events": [],
+            "residual_l2_before": 5.25, "residual_l2_after": 3.75, "patch_sha256": "ab".repeat(32)
+        })
+    }
+
+    #[test]
+    fn connected_delete_updates_trace_index_delta_and_pending_across_undo() {
+        let (dir, mut app) = fixture();
+        let (listener, cli) = socket(&dir);
+        app.set_refit_config(cli);
+        let host = Arc::clone(&app.host);
+        let mut h = trace_frames(&mut app);
+        crate::settings::shared(&h.ctx)
+            .lock()
+            .unwrap()
+            .settings
+            .refit
+            .cmd = Some("unused-settings-command".into());
+        let mut peer = Peer::accept(&listener, &mut h);
+        inspect(&mut h, "#2 · truncated");
+        let energy = |h: &Harness<'_, ()>| {
+            let node = h.get_by_label_contains("Residual energy:");
+            let n = node.accesskit_node();
+            n.value().or_else(|| n.label()).unwrap().to_owned()
+        };
+        let baseline = energy(&h);
+        let req = peer.request(&mut h, "Delete event 501");
+        assert_eq!(req["params"]["forbidden_event_ids"], json!([501]));
+        assert_eq!(host.read().pending_refits().len(), 1);
+        h.get_by_label("delete_pending_refit ×1");
+        assert_eq!(energy(&h), baseline);
+        peer.reply(&req, patch());
+        wait(&mut h, "Δ L2 = -1.500000");
+        assert_ne!(energy(&h), baseline);
+        assert!(h.query_by_label_contains("delete_pending_refit").is_none());
+        assert!(h.query_by_label("Note event 501").is_none());
+        {
+            let s = host.read();
+            assert_eq!(s.provider.n_events(), 7);
+            assert_eq!(s.cluster_index().all_spike_times().len(), 7);
+            assert!(s.pending_refits().is_empty());
+            assert_eq!(s.bundle_records().last().unwrap().author, "janus-refit/v1");
+        }
+        host.apply(agent(), CurationCommand::Undo).unwrap();
+        h.run_ok();
+        h.get_by_label("delete_pending_refit ×1");
+        assert_eq!(energy(&h), baseline);
+        host.apply(agent(), CurationCommand::Redo).unwrap();
+        h.run_ok();
+        assert!(h.query_by_label_contains("delete_pending_refit").is_none());
+        drop(h);
+        drop(app);
+        peer.shutdown();
+    }
+
+    #[test]
+    fn truncated_window_is_segment_local_and_an_intervening_edit_wins() {
+        let (dir, mut app) = fixture();
+        let (listener, settings) = socket(&dir);
+        let host = Arc::clone(&app.host);
+        let mut h = trace(&mut app);
+        crate::settings::shared(&h.ctx)
+            .lock()
+            .unwrap()
+            .settings
+            .refit = settings;
+        let mut peer = Peer::accept(&listener, &mut h);
+        inspect(&mut h, "#2 · truncated");
+        let req = peer.request(&mut h, "Refit Window");
+        let p = &req["params"];
+        assert_eq!(p["segment_id"], 1);
+        assert_eq!(p["component_id"], 2);
+        assert_eq!(p["t_start"], 0);
+        assert_eq!(p["t_stop"], 9);
+        assert_eq!(p["current_events"][0]["event_id"], 501);
+        assert!(p["min_next_event_id"].as_i64().unwrap() > 9_007_199_254_740_993);
+        let event = host
+            .apply(
+                agent(),
+                CurationCommand::SetNote {
+                    target: NoteTarget::Component(2),
+                    text: "intervening edit".into(),
+                },
+            )
+            .unwrap();
+        peer.reply(&req, patch());
+        wait(&mut h, "ignored stale refit");
+        assert_eq!(host.read().version(), event.version);
+        h.get_by_label("Note event 501");
+        let req = peer.request(&mut h, "Refit Window");
+        crate::settings::shared(&h.ctx)
+            .lock()
+            .unwrap()
+            .settings
+            .refit = Default::default();
+        h.step();
+        peer.reply(&req, patch());
+        peer.shutdown();
+        h.run_ok();
+        assert_eq!(host.read().version(), event.version);
+        assert!(h
+            .get_by_label("Refit Window")
+            .accesskit_node()
+            .is_disabled());
+    }
+
+    #[test]
+    fn rpc_error_keeps_the_promotion_and_retry_does_not_duplicate_it() {
+        let (dir, mut app) = fixture();
+        let (listener, cli) = socket(&dir);
+        app.set_refit_config(cli);
+        let host = Arc::clone(&app.host);
+        let mut h = trace_frames(&mut app);
+        let mut peer = Peer::accept(&listener, &mut h);
+        inspect(&mut h, "#3 · abstained");
+        let req = peer.request(&mut h, "Promote Rejected Seed");
+        let p = &req["params"];
+        assert_eq!(p["rescue_hints"][0]["sample_index"], 2048);
+        assert_eq!(p["rescue_hints"][0]["unit_idx"], 1);
+        let err = json!({"jsonrpc":"2.0", "id":req["id"], "error":{"code":-32000,"message":"fit failed"}});
+        writeln!(peer.0.get_mut(), "{err}").unwrap();
+        wait(&mut h, "fit failed");
+        h.get_by_label("Seed 41 · rescued_pending_refit");
+        assert_eq!(host.read().provider.n_events(), 8);
+        let cmd = host.read().pending_refits()[0].command().unwrap();
+        let before = host.read().history_len();
+        click(&mut h, "Refit pending request");
+        let req = peer.request(&mut h, &describe_command(&cmd));
+        let mut fit = patch();
+        fit["replaced_event_ids"] = json!([]);
+        fit["new_events"] = json!([{
+            "event_id":p["min_next_event_id"], "unit_idx":1, "template_version_idx":1,
+            "segment_id":1, "component_id":3, "sample_index":2048,
+            "fractional_offset":0.0, "amplitude_rel":0.25
+        }]);
+        peer.reply(&req, fit);
+        wait(&mut h, "Δ L2 = -1.500000");
+        assert!(h.query_by_label_contains("rescued_pending_refit").is_none());
+        assert_eq!(host.read().history_len(), before + 1);
+        assert_eq!(host.read().provider.n_events(), 9);
+        drop(h);
+        drop(app);
+        peer.shutdown();
+    }
+
+    #[test]
+    fn changing_dataset_discards_outstanding_reply_even_at_the_same_version() {
+        let (dir, mut app) = fixture();
+        let (listener, cli) = socket(&dir);
+        app.set_session_key("first".into());
+        app.set_refit_config(cli);
+        let before = app.host.read().version();
+        let mut h = trace_frames(&mut app);
+        let mut peer = Peer::accept(&listener, &mut h);
+        inspect(&mut h, "#2 · truncated");
+        let req = peer.request(&mut h, "Refit Window");
+        drop(h);
+        app.set_session_key("second".into());
+        peer.reply(&req, patch());
+        peer.shutdown();
+        app.set_refit_config(Default::default());
+        drop(trace(&mut app));
+        assert_eq!(app.host.read().version(), before);
+        assert_eq!(app.host.read().provider.n_events(), 8);
+    }
+
+    #[test]
+    fn connected_rescue_invalid_patch_preserves_the_request() {
+        let (dir, mut app) = fixture();
+        let (listener, cli) = socket(&dir);
+        app.set_refit_config(cli);
+        app.window_start = 8192 + 4096;
+        app.window_len = 1;
+        let host = Arc::clone(&app.host);
+        let mut h = trace_frames(&mut app);
+        let mut peer = Peer::accept(&listener, &mut h);
+        h.event(egui::Event::PointerMoved(egui::pos2(350.0, 225.0)));
+        h.key_press_modifiers(Modifiers::ALT, Key::R);
+        wait(&mut h, "Refitting window");
+        let req = peer.read("janus.refit_window");
+        assert_eq!(req["params"]["segment_id"], 1);
+        assert_eq!(req["params"]["rescue_hints"][0]["sample_index"], 4096);
+        let version = host.read().version();
+        peer.reply(&req, patch()); // 501 is outside this window.
+        wait(&mut h, "outside refit window");
+        assert_eq!(host.read().version(), version);
+        assert_eq!(host.read().provider.n_events(), 8);
+        h.get_by_label("rescued_pending_refit ×1");
+        drop(h);
+        drop(app);
+        peer.shutdown();
+    }
+
+    #[test]
+    fn manifest_requires_consent_for_both_transports_and_settings_override_it() {
+        for use_socket in [false, true] {
+            let dir = bundle();
+            let (listener, config) = socket(&dir);
+            let path = dir.path().join("manifest.json");
+            let mut manifest: Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["refit"] = if use_socket {
+                json!(config)
+            } else {
+                json!({"cmd": dir.path().join("not-a-command")})
+            };
+            std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let (_dir, mut app) = open_fixture(dir);
+            let mut h = trace(&mut app);
+            click(&mut h, "Components");
+            click(&mut h, "Untrusted refit suggestion");
+            assert!(h
+                .query_by_label_contains("Checking refit service")
+                .is_none());
+            if use_socket {
+                h.get_by_label("Connect to this socket for this tab")
+                    .click();
+            } else {
+                h.get_by_label("Run this command for this tab");
+                crate::settings::shared(&h.ctx)
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .refit = config;
+            }
+            let peer = Peer::accept(&listener, &mut h);
+            assert!(h.query_by_label("Untrusted refit suggestion").is_none());
+            drop(h);
+            drop(app);
+            peer.shutdown();
+        }
+    }
 }

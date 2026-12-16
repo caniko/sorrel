@@ -5,6 +5,7 @@ mod mapped;
 mod model;
 mod overlay;
 mod provider;
+mod refit;
 mod wire;
 
 use crate::{ClusterId, DataProvider};
@@ -14,9 +15,13 @@ use memmap2::Mmap;
 use model::Spline;
 use std::ops::Range;
 
+pub use refit::{
+    GenerativeEvent, PinnedEvent, RefitClient, RefitHealth, RefitPatch, RefitWindowRequest,
+    RescueHint,
+};
 pub use wire::{
-    Alternative, Cmr, Component, Event, Invariants, Manifest, Note, Producer, Rejection, Segment,
-    SpikeBand, TemplateVersion, TemplateWindow, Views,
+    Alternative, Cmr, Component, Event, Invariants, Manifest, Note, Producer, RefitConfig,
+    Rejection, Segment, SpikeBand, TemplateVersion, TemplateWindow, Views,
 };
 
 pub const SCHEMA: &str = "janus-bundle/v1";
@@ -74,8 +79,10 @@ pub trait GenerativeProvider: Send + Sync {
     /// Rows with centers in the window, without the render halo. Valid in both orders.
     fn event_rows(&self, segment_id: u32, t_start: u64, t_stop: u64) -> Result<Range<usize>>;
     fn n_components(&self) -> usize;
-    /// Parses only the indexed JSONL record.
+    /// Reads the indexed JSONL record with current alternatives and selection.
     fn component(&self, component_id: i64) -> Result<Component>;
+    /// Session-only refit alternatives can be previewed but not journaled by index.
+    fn has_refit_alternatives(&self, component_id: i64) -> bool;
     /// Render K nodal samples at zero shift and unit amplitude, not the spline knots.
     fn render_template(&self, template_version_idx: u32) -> Result<Vec<f64>>;
     fn reconstruct_window(
@@ -315,8 +322,13 @@ impl GenerativeProvider for JanusBundleProvider {
     fn component(&self, component_id: i64) -> Result<Component> {
         let mut c = self.components.read(component_id)?;
         let seg = self.window(c.segment_id, c.t_start, c.t_stop)?;
-        for alt in &c.alternatives {
-            for event in &alt.events {
+        if let Some(alternatives) = self.refit_alternatives(component_id) {
+            for event in alternatives.iter().flat_map(|alt| &alt.events) {
+                event.validate_active(seg, &self.versions)?;
+            }
+            alternatives.clone_into(&mut c.alternatives);
+        } else {
+            for event in c.alternatives.iter().flat_map(|alt| &alt.events) {
                 event.validate(seg, &self.versions)?;
             }
         }
@@ -324,6 +336,10 @@ impl GenerativeProvider for JanusBundleProvider {
             c.selected_alternative_idx = selected;
         }
         Ok(c)
+    }
+
+    fn has_refit_alternatives(&self, component_id: i64) -> bool {
+        self.refit_alternatives(component_id).is_some()
     }
 
     fn render_template(&self, template_version_idx: u32) -> Result<Vec<f64>> {

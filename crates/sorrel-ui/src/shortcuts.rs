@@ -76,6 +76,7 @@ pub enum JanusAction {
     KeepSingle,
     KeepSuperposition,
     Rescue,
+    DeleteEvent(i64),
     ApplyNote,
 }
 

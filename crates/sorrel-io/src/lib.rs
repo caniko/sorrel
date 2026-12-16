@@ -53,7 +53,10 @@ pub use extras::{
     HasTemplateWaveforms, QualityMetrics,
 };
 #[cfg(feature = "native-io")]
-pub use janus::{GenerativeProvider, JanusBundleProvider};
+pub use janus::{
+    GenerativeEvent, GenerativeProvider, JanusBundleProvider, PinnedEvent, RefitClient,
+    RefitConfig, RefitHealth, RefitPatch, RefitWindowRequest, RescueHint,
+};
 pub use kilosort::PhyLabel;
 #[cfg(feature = "native-io")]
 pub use kilosort::{KilosortProvider, RootView};

@@ -3,7 +3,9 @@
 import hashlib
 import json
 import re
+import shlex
 import struct
+import sys
 from pathlib import Path
 
 import pytest
@@ -264,16 +266,13 @@ def test_mixed_history_save_and_note_provenance(bundle):
     assert _snapshot(bundle) == saved
 
 
-def test_physical_requests_never_change_events(bundle):
+def test_offline_physical_requests_never_change_events(bundle):
     s = sorrel.open_bundle(bundle)
     original = s.events()
     requests = [
         ("PromoteAbstention", dict(component_id=1, rejected_seed_id=3, target_unit_idx=1)),
         ("RequestRescueSpike", dict(segment_id=1, sample_index=16, channel_hint=None, target_unit_idx=0)),
         ("RequestDeleteEvent", dict(event_id=-BIG)),
-        ("ApplyRefitPatch", dict(refit_id="fit-1", component_id=None, replaced_event_ids=[-BIG],
-                                 new_events=[_event(42, 17, 0)], new_residual_l2=0.25,
-                                 patch_sha256="af" * 32)),
     ]
     for kind, payload in requests:
         s.apply_command(kind, payload)
@@ -286,6 +285,252 @@ def test_physical_requests_never_change_events(bundle):
     reopened = sorrel.open_bundle(bundle)
     assert reopened.pending_requests() == s.journal()[1:]
     assert reopened.events() == original
+
+
+def _patch(replaced, new_events):
+    return dict(refit_id="fit-1", replaced_event_ids=replaced, new_events=new_events,
+                alternatives=[], residual_l2_before=0.5, residual_l2_after=0.25,
+                patch_sha256="af" * 32)
+
+
+def test_manual_patch_changes_events_without_requesting_another_refit(bundle):
+    s = sorrel.open_bundle(bundle)
+    original = s.events()
+    s.set_refit_handler(lambda _: pytest.fail("unexpected refit"))
+    replacement = _event(BIG + 3, 17, 0)
+    s.apply_command("ApplyRefitPatch", refit_id="fit-1", component_id=None,
+                    replaced_event_ids=[-BIG], new_events=[replacement],
+                    new_residual_l2=0.25, patch_sha256="af" * 32)
+    assert s.events() == original[:3] + [replacement] + original[4:]
+    assert s.pending_requests() == []
+    s.undo()
+    assert s.events() == original
+    s.redo()
+    s.save_journal()
+    assert sorrel.open_bundle(bundle).events() == s.events()
+
+
+def test_explicit_refit_uses_active_window_and_commits_only_patch(bundle):
+    s = sorrel.open_bundle(bundle)
+    s.apply_command("select_alternative", component_id=0, alt_idx=1)
+    before = s.events()
+    with pytest.raises(RuntimeError, match="refit"):
+        s.refit_window(0, 7, 9)
+
+    def refit(params):
+        assert (params["segment_id"], params["t_start"], params["t_stop"]) == (0, 7, 9)
+        assert params["current_events"] == before[:3]
+        assert params["min_next_event_id"] > BIG + 2
+        assert params["pinned_events"] == [dict(event_id=1, unit_idx=0)]
+        assert params["forbidden_event_ids"] == [BIG]
+        assert params["rescue_hints"] == [dict(sample_index=8, unit_idx=0, channel_hint=0)]
+        assert params["active_unit_idxs"] == [0, 1]
+        return _patch([BIG], [])
+
+    s.set_refit_handler(refit)
+    patch = s.refit_window(0, 7, 9, pinned_events=[dict(event_id=1, unit_idx=0)],
+                           forbidden_event_ids=[BIG], active_unit_idxs=[0, 1],
+                           rescue_hints=[dict(sample_index=8, unit_idx=0, channel_hint=0)])
+    assert patch == _patch([BIG], [])
+    assert _ids(s.events()) == [2, 1, -BIG, BIG + 2]
+    assert [r["kind"] for r in s.journal()] == ["LabelUnit", "SelectAlternative", "ApplyRefitPatch"]
+    record = s.journal()[-1]
+    assert record["author"] == "janus-refit/v1"
+    assert record["payload"]["new_residual_l2"] == patch["residual_l2_after"]
+    assert s.pending_requests() == []
+    s.undo()
+    assert s.events() == before
+    s.redo()
+    s.save_journal()
+    assert sorrel.open_bundle(bundle).events() == s.events()
+
+
+def test_refit_handler_cannot_drop_or_reassign_pinned_event(bundle):
+    s = sorrel.open_bundle(bundle)
+    original = s.events()
+    pins = [dict(event_id=1, unit_idx=0)]
+    version = s.apply_command("label", unit_idx=1, label="mua")
+    s.undo()
+    for replacement in [[], [_event(1, 8, 1, 0)], [_event(BIG + 3, 8, 0, 0)]]:
+        s.set_refit_handler(lambda _: _patch([1], replacement))
+        with pytest.raises(ValueError, match="pinned event 1"):
+            s.refit_window(0, 7, 9, pinned_events=pins)
+        assert s.events() == original and s.journal() == [LABEL]
+    assert s.redo() == version
+    moved = _event(1, 7, 0, 0)
+    s.set_refit_handler(lambda _: _patch([1], [moved]))
+    s.refit_window(0, 7, 9, pinned_events=pins)
+    assert s.events()[0] == moved
+
+
+def test_refit_window_sample_bounds_and_component(bundle):
+    manifest = bundle / "manifest.json"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), sampling_rate_hz=102)))
+    s = sorrel.open_bundle(bundle)
+    s.set_refit_handler(lambda _: pytest.fail("oversized window reached handler"))
+    with pytest.raises(ValueError, match="200 ms"):
+        s.refit_window(1, 0, 21)
+
+    def delete(params):
+        assert params["component_id"] == 2
+        return _patch([BIG + 2], [])
+
+    s.set_refit_handler(delete)
+    with pytest.raises(ValueError):
+        s.refit_window(1, 0, 16, component_id=2)  # event exactly at t_stop
+    assert s.journal() == [LABEL]
+    s.refit_window(1, 0, 20, component_id=2)
+    assert BIG + 2 not in _ids(s.events()) and -BIG in _ids(s.events())
+    assert s.journal()[-1]["payload"]["component_id"] == 2
+
+
+@pytest.mark.parametrize("kind", ["RequestDeleteEvent", "request_delete_event"])
+def test_automatic_refit_history_and_detach(bundle, kind):
+    s = sorrel.open_bundle(bundle)
+    original = s.events()
+    calls = []
+
+    def delete(params):
+        calls.append(params)
+        assert params["segment_id"] == 0 and params["t_start"] <= 16 < params["t_stop"]
+        assert params["forbidden_event_ids"] == [-BIG]
+        return _patch([-BIG], [])
+
+    s.set_refit_handler(delete)
+    version = s.apply_command(kind, event_id=-BIG, author="Ada")
+    request, patch = s.journal()[1:]
+    assert (request["kind"], request["author"]) == ("RequestDeleteEvent", "Ada")
+    assert (patch["kind"], patch["author"]) == ("ApplyRefitPatch", "janus-refit/v1")
+    assert _ids(s.events()) == [0, 1, BIG, BIG + 2]
+    assert s.pending_requests() == []
+    s.undo()
+    assert s.events() == original and s.pending_requests() == [request]
+    s.undo()
+    assert s.journal() == [LABEL] and s.pending_requests() == []
+    s.redo()
+    assert s.redo() == version and len(calls) == 1
+    s.save_journal()
+    reopened = sorrel.open_bundle(bundle)
+    assert reopened.events() == s.events() and reopened.pending_requests() == []
+    s.set_refit_handler(None)
+    s.apply_command(kind, event_id=BIG)
+    assert s.events() == reopened.events() and s.pending_requests() == [s.journal()[-1]]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kind,payload,segment,tick,component", [
+    ("promote_abstention", dict(component_id=1, rejected_seed_id=3, target_unit_idx=1), 1, 8, 1),
+    ("RequestRescueSpike", dict(segment_id=0, sample_index=24, channel_hint=1,
+                                target_unit_idx=1), 0, 24, -1),
+])
+def test_automatic_rescue_hints(bundle, kind, payload, segment, tick, component):
+    s = sorrel.open_bundle(bundle)
+
+    def rescue(params):
+        assert params["segment_id"] == segment and params["t_start"] <= tick < params["t_stop"]
+        hint, = params["rescue_hints"]
+        assert (hint["sample_index"], hint["unit_idx"]) == (tick, 1)
+        if component == 1:
+            assert params["component_id"] == 1
+        else:
+            assert hint["channel_hint"] == 1
+        event = _event(params["min_next_event_id"], tick, 1, component, segment)
+        return _patch([], [event])
+
+    s.set_refit_handler(rescue)
+    s.apply_command(kind, payload)
+    added, = [e for e in s.events() if e["event_id"] > BIG + 2]
+    assert added == _event(added["event_id"], tick, 1, component, segment)
+    assert s.pending_requests() == []
+    s.save_journal()
+    assert sorrel.open_bundle(bundle).events() == s.events()
+
+
+def test_refit_errors_preserve_redo_and_journal(bundle):
+    s = sorrel.open_bundle(bundle)
+    before = _snapshot(bundle)
+    original = s.events()
+    version = s.apply_command("label", unit_idx=1, label="mua")
+    saved_path = s.journal()
+    s.undo()
+
+    def fail(_):
+        raise LookupError("fit unavailable")
+
+    with pytest.raises(TypeError, match="callable"):
+        s.set_refit_handler(1)
+    for fn, error in [
+        (fail, LookupError),
+        (lambda _: None, TypeError),
+        (lambda _: {}, ValueError),
+        (lambda _: dict(_patch([-BIG], []), patch_sha256="x"), ValueError),
+        (lambda _: dict(_patch([-BIG], []), residual_l2_after=float("nan")), ValueError),
+        (lambda _: _patch([-BIG], [_event(BIG + 3, 16, 0, segment=1)]), ValueError),
+        (lambda _: _patch([-BIG], [_event(BIG + 3, 16, 99)]), ValueError),
+    ]:
+        s.set_refit_handler(fn)
+        with pytest.raises(error):
+            s.apply_command("request_delete_event", event_id=-BIG)
+        with pytest.raises(error):
+            s.refit_window(0, 14, 18)
+        assert s.journal() == [LABEL] and s.pending_requests() == []
+        assert s.events() == original
+    s.set_refit_handler(lambda _: pytest.fail("invalid request reached handler"))
+    for start, stop in [(-1, 1), (12, 12), (0, 33)]:
+        with pytest.raises(ValueError):
+            s.refit_window(0, start, stop)
+    with pytest.raises(ValueError):
+        s.apply_command("RequestDeleteEvent", event_id=2)
+    assert s.redo() == version and s.journal() == saved_path
+    assert _snapshot(bundle) == before
+
+
+def test_refit_client_is_opt_in_and_rpc_error_is_atomic(bundle):
+    server = bundle / "refit server.py"
+    server.write_text("""
+import json, sys
+from pathlib import Path
+Path(__file__).with_suffix(".started").touch()
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    reply = dict(jsonrpc="2.0", id=request["id"])
+    if method == "janus.health":
+        reply["result"] = dict(protocol="janus-refit/v1", bundle_schema="janus-bundle/v1",
+                               single_thread_deterministic=True)
+    elif method == "janus.shutdown":
+        break
+    elif method == "janus.refit_window" and request["params"].get("forbidden_event_ids"):
+        reply["result"] = dict(refit_id="rpc", new_events=[], residual_l2_before=1,
+                               residual_l2_after=0, patch_sha256="aa" * 32,
+                               replaced_event_ids=request["params"]["forbidden_event_ids"])
+    else:
+        reply["error"] = dict(code=-32000, message="cannot rescue")
+    print(json.dumps(reply), flush=True)
+""")
+    cmd = shlex.join([sys.executable, str(server)])
+    manifest = bundle / "manifest.json"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), refit={"cmd": cmd})))
+    s = sorrel.open_bundle(bundle)
+    with pytest.raises(RuntimeError, match="refit"):
+        s.refit_window(0, 14, 18)
+    with pytest.raises(ValueError):
+        s.connect_refit(refit_cmd=cmd, refit_socket=bundle / "missing.sock")
+    with pytest.raises(RuntimeError):
+        s.connect_refit(refit_socket=bundle / "missing.sock")
+    assert not server.with_suffix(".started").exists()
+    s = sorrel.open_bundle(bundle, refit_cmd=cmd)
+    assert s.refit_window(0, 14, 18, forbidden_event_ids=[-BIG])["refit_id"] == "rpc"
+    assert -BIG not in _ids(s.events())
+    s.apply_command("RequestDeleteEvent", event_id=BIG)
+    assert BIG not in _ids(s.events()) and s.pending_requests() == []
+    assert [r["kind"] for r in s.journal()[-2:]] == ["RequestDeleteEvent", "ApplyRefitPatch"]
+    before = s.journal()
+    with pytest.raises(RuntimeError, match="cannot rescue"):
+        s.apply_command("request_rescue_spike", segment_id=0, sample_index=24,
+                        channel_hint=None, target_unit_idx=1)
+    assert s.journal() == before and s.pending_requests() == []
+    s.set_refit_handler(None)
 
 
 @pytest.mark.parametrize("kind,payload", [

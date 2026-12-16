@@ -11,7 +11,8 @@ use sorrel_data::{
     DuplicateMode, GenerativeEvent, Method, NoteTarget, PhyLabelOp, Session, SessionHost,
 };
 use sorrel_io::{
-    janus::Event, ClusterId, GenerativeProvider, JanusBundleProvider, PhyLabel, SampleIndex,
+    janus::Event, ClusterId, GenerativeProvider, JanusBundleProvider, PhyLabel, PinnedEvent,
+    RefitPatch, RefitWindowRequest, SampleIndex,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -712,7 +713,7 @@ fn promotion_requires_a_matching_rejection_and_either_abstention_signal() -> Res
 }
 
 #[test]
-fn physical_commands_are_deferred_and_round_trip_without_changing_the_fit() -> Result<()> {
+fn physical_requests_are_deferred_but_patches_replace_only_named_events() -> Result<()> {
     let dir = fixture();
     let mut s = load(&dir)?;
     let fitted = events(&s);
@@ -738,7 +739,7 @@ fn physical_commands_are_deferred_and_round_trip_without_changing_the_fit() -> R
                 unit_idx: 1,
                 template_version_idx: 1,
                 component_id: Some(0),
-                sample_index: 1024,
+                sample_index: 1040,
                 amplitude_rel: 1.25,
                 ..Default::default()
             }],
@@ -754,16 +755,444 @@ fn physical_commands_are_deferred_and_round_trip_without_changing_the_fit() -> R
         .all(|r| r.class == CommandClass::Physical));
     assert_eq!(records[5].payload["patch_sha256"], "ab".repeat(32));
     assert_eq!(records[5].payload["new_events"][0]["event_id"], -91);
-    assert_eq!(events(&s), fitted);
-    assert!(s.dispatch(note(NoteTarget::Event(-91))).is_err());
+    let patched = events(&s);
+    assert_eq!(patched[0], fitted[1]);
+    assert_eq!(patched[1].event_id, -91);
+    assert_eq!(patched[2..], fitted[2..]);
+    assert_eq!(s.provider.component(0)?.selected_alternative_idx, None);
+    assert_eq!(s.pending_refits(), records[2..5].iter().collect::<Vec<_>>());
+    assert!(s.dispatch(note(NoteTarget::Event(101))).is_err());
+    let baseline = load(&dir)?;
+    let diff = sorrel_data::diff::diff_janus(&baseline, &s)?;
+    assert_eq!(diff.assignments[0].event_id, -91);
+    assert_eq!(diff.assignments[1].event_id, 101);
+    let component = diff.components[0].after.as_ref().unwrap();
+    assert_eq!(component.active_event_ids, [102, -91]);
     s.dispatch(Cmd::Undo)?;
+    assert_eq!(events(&s), fitted);
+    assert_eq!(s.provider.component(0)?.selected_alternative_idx, Some(0));
+    assert_aligned(&s);
     assert_eq!(s.bundle_records(), &records[..2]);
     s.dispatch(Cmd::Redo)?;
+    assert_eq!(events(&s), patched);
     s.save_bundle_journal()?;
     let reopened = load(&dir)?;
     assert_eq!(reopened.bundle_records(), records);
-    assert_eq!(events(&reopened), fitted);
+    assert_eq!(events(&reopened), patched);
+    assert_eq!(reopened.pending_refits(), s.pending_refits());
     assert_aligned(&reopened);
+    Ok(())
+}
+
+fn patch(removed: &[i64], new_events: Vec<GenerativeEvent>) -> RefitPatch {
+    RefitPatch {
+        refit_id: "fit-A".into(),
+        replaced_event_ids: removed.to_vec(),
+        new_events,
+        alternatives: vec![],
+        residual_l2_before: 7.5,
+        residual_l2_after: 2.25,
+        patch_sha256: "f0".repeat(32),
+    }
+}
+
+fn fit(id: i64, segment_id: u32, sample_index: i64) -> GenerativeEvent {
+    GenerativeEvent {
+        event_id: id,
+        segment_id,
+        sample_index,
+        amplitude_rel: 1.0,
+        unit_idx: 1,
+        template_version_idx: 1,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn live_refit_pins_constrain_survivors_and_replacements() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let before = events(&s);
+    let digest = s.journal().digest()?;
+    let mut req = RefitWindowRequest {
+        t_start: 1016,
+        t_stop: 1033,
+        component_id: Some(0),
+        pinned_events: vec![
+            PinnedEvent {
+                event_id: 101,
+                unit_idx: 1,
+            },
+            PinnedEvent {
+                event_id: 102,
+                unit_idx: 0,
+            },
+        ],
+        ..Default::default()
+    };
+    s.prepare_refit(&mut req)?;
+    for bad in [
+        patch(&[102], vec![]),
+        patch(&[102], vec![fit(102, 0, 1025)]),
+    ] {
+        assert!(s.apply_refit(&req, bad, None).is_err());
+    }
+    // Pin 102 to a different unit: keeping its current fit no longer suffices.
+    req.pinned_events[1].unit_idx = 1;
+    s.prepare_refit(&mut req)?;
+    assert!(s.apply_refit(&req, patch(&[], vec![]), None).is_err());
+    assert_eq!(events(&s), before);
+    assert_eq!(s.journal().digest()?, digest);
+    s.apply_refit(&req, patch(&[102], vec![fit(102, 0, 1025)]), None)?;
+    let after = events(&s);
+    assert_eq!(after[0], before[0]);
+    assert_eq!((after[1].event_id, after[1].unit_idx), (102, 1));
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(events(&s), before);
+    Ok(())
+}
+
+#[test]
+fn live_evidence_only_refit_swaps_selection_without_changing_replay() -> Result<()> {
+    for selected in [0, 1] {
+        let dir = fixture();
+        let mut s = load(&dir)?;
+        let mut req = RefitWindowRequest {
+            t_start: 1016,
+            t_stop: 1033,
+            component_id: Some(0),
+            ..Default::default()
+        };
+        if selected == 1 {
+            s.dispatch(select(0, 1))?;
+        }
+        let before = s.provider.component(0)?;
+        assert_eq!(before.selected_alternative_idx, Some(selected));
+        s.prepare_refit(&mut req)?;
+        let mut trial = before.alternatives[0].clone();
+        trial.alt_idx = 7;
+        let mut response = patch(&[], vec![]);
+        response.alternatives.push(trial);
+        s.apply_refit(&req, response, None)?;
+        let live = s.provider.component(0)?;
+        assert_eq!(live.selected_alternative_idx, None);
+        assert_eq!(live.alternatives[0].alt_idx, 7);
+        s.dispatch(Cmd::Undo)?;
+        assert_eq!(json!(s.provider.component(0)?), json!(before));
+        s.dispatch(Cmd::Redo)?;
+        assert_eq!(json!(s.provider.component(0)?), json!(live));
+        s.save_bundle_journal()?;
+        let reopened = load(&dir)?;
+        assert_eq!(json!(reopened.provider.component(0)?), json!(before));
+        assert_eq!(events(&reopened), events(&s));
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_does_not_make_an_allocated_refit_id_available_again() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let delete = Cmd::RequestDeleteEvent { event_id: BIG };
+    let req = s.physical_refit(&delete)?;
+    let id = req.min_next_event_id.unwrap();
+    let before = events(&s);
+    let version = s.version();
+    let response = || patch(&[BIG], vec![fit(id, 0, 4096)]);
+    s.apply_refit(&req, response(), None)?;
+    let allocated = events(&s);
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(s.version(), version);
+    assert_eq!(events(&s), before);
+    let digest = s.journal().digest()?;
+    let request = Some((Actor::Human, delete.clone()));
+    assert!(s.apply_refit(&req, response(), request).is_err());
+    assert_eq!(s.journal().digest()?, digest);
+    assert_eq!(events(&s), before);
+    assert_eq!(s.physical_refit(&delete)?.min_next_event_id, Some(id + 1));
+    s.dispatch(Cmd::Redo)?;
+    assert_eq!(events(&s), allocated);
+    Ok(())
+}
+
+#[test]
+fn live_standalone_refit_is_atomic_and_replays_exactly() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let unrelated = Cmd::RequestDeleteEvent { event_id: 501 };
+    s.dispatch(unrelated)?;
+    s.dispatch(Cmd::MergeUnits {
+        source_unit_idxs: vec![0],
+        target_unit_idx: 1,
+    })?;
+    let merge = s.head().unwrap();
+    let original = events(&s);
+    let y = |s: &Bundle| s.provider.reconstruct_window(0, 4096, 4097, None);
+    let before = y(&s)?;
+    let norm = s.provider.residual_l2(0)?;
+    let delete = Cmd::RequestDeleteEvent { event_id: BIG };
+    let req = s.physical_refit(&delete)?;
+    assert_eq!(req.component_id, None);
+    assert_eq!(req.forbidden_event_ids, [BIG]);
+    assert_eq!(req.current_events.as_deref().unwrap(), &original[2..3]);
+    assert_eq!(req.min_next_event_id, Some(BIG + 1));
+    s.dispatch(label(1))?;
+    s.dispatch(Cmd::Undo)?;
+    let digest = s.journal().digest()?;
+    let records = s.bundle_records().to_vec();
+    let request = || Some((Actor::Human, delete.clone()));
+    let collision = patch(&[BIG], vec![fit(101, 0, 4096)]);
+    assert!(s.apply_refit(&req, collision, request()).is_err());
+    assert_eq!(s.bundle_records(), records);
+    assert_eq!(s.journal().digest()?, digest);
+    assert_eq!(s.head(), Some(merge));
+    assert_eq!(events(&s), original);
+    s.dispatch(Cmd::Redo)?;
+    assert_eq!(s.label(ClusterId(1)), Some(PhyLabel::Good));
+    s.dispatch(Cmd::Undo)?;
+    s.apply_refit(&req, patch(&[BIG], vec![fit(BIG + 1, 0, 4096)]), request())?;
+    let changed = events(&s);
+    assert_eq!(changed[2].component_id, -1);
+    assert_eq!(changed[2].event_id, BIG + 1);
+    assert_eq!(y(&s)?, [-4., -15., -59.]);
+    let after_norm = s.provider.residual_l2(0)?;
+    assert_ne!(after_norm, norm);
+    assert_aligned(&s);
+    assert!(!s.has_pre_edit(merge));
+    let records = s.bundle_records().to_vec();
+    assert_eq!(s.pending_refits(), [&records[2]]);
+    let record = records.last().unwrap();
+    assert_eq!(record.author, "janus-refit/v1");
+    assert_eq!(record.class, CommandClass::Physical);
+    assert_eq!(record.kind, "ApplyRefitPatch");
+    assert_eq!(
+        record.payload,
+        json!({
+            "refit_id": "fit-A", "component_id": null, "replaced_event_ids": [BIG],
+            "new_events": [fit(BIG + 1, 0, 4096)], "new_residual_l2": 2.25,
+            "patch_sha256": "f0".repeat(32)
+        })
+    );
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(s.pending_refits(), [&records[2], &records[4]]);
+    assert_eq!(events(&s), original);
+    assert_eq!(y(&s)?, before);
+    assert_eq!(s.provider.residual_l2(0)?, norm);
+    assert!(s.has_pre_edit(merge));
+    assert_aligned(&s);
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(s.head(), Some(merge));
+    assert_eq!(s.physical_refit(&delete)?.min_next_event_id, Some(BIG + 2));
+    s.dispatch(Cmd::Redo)?;
+    s.dispatch(Cmd::Redo)?;
+    assert_eq!(events(&s), changed);
+    assert_eq!(s.bundle_records(), records);
+    s.save_bundle_journal()?;
+    let reopened = load(&dir)?;
+    assert_eq!(events(&reopened), changed);
+    assert_eq!(reopened.provider.residual_l2(0)?, after_norm);
+    assert_eq!(reopened.bundle_records(), records);
+    assert_eq!(reopened.pending_refits(), [&records[2]]);
+    assert_aligned(&reopened);
+    Ok(())
+}
+
+#[test]
+fn live_rescue_promotion_and_explicit_windows_use_local_active_evidence() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let mut req = RefitWindowRequest {
+        segment_id: 1,
+        t_start: 1,
+        t_stop: 4001,
+        ..Default::default()
+    };
+    s.prepare_refit(&mut req)?;
+    assert_eq!(req.current_events.as_ref().unwrap()[0].event_id, 501);
+    req.t_stop += 1;
+    assert!(s.prepare_refit(&mut req).is_err());
+    req.t_start = 10239;
+    req.t_stop = 10241;
+    assert!(s.prepare_refit(&mut req).is_err());
+    let rescue = Cmd::RequestRescueSpike {
+        segment_id: 1,
+        sample_index: 10239,
+        channel_hint: Some(2),
+        target_unit_idx: 1,
+    };
+    let req = s.physical_refit(&rescue)?;
+    assert_eq!(req.t_stop, 10240);
+    assert_eq!(req.rescue_hints[0].channel_hint, Some(2));
+    s.dispatch(rescue)?;
+    let mut new = fit(BIG + 1, 1, 10239);
+    new.amplitude_rel = 1.2345678901234567;
+    s.apply_refit(&req, patch(&[], vec![new]), None)?;
+    assert!(s.pending_refits().is_empty());
+    assert_eq!(events(&s).last().unwrap().amplitude_rel, 1.2345678901234567);
+    assert_aligned(&s);
+    let promote = Cmd::PromoteAbstention {
+        component_id: 3,
+        rejected_seed_id: 41,
+        target_unit_idx: 1,
+    };
+    let req = s.physical_refit(&promote)?;
+    assert_eq!((req.segment_id, req.component_id), (1, Some(3)));
+    assert_eq!(req.rescue_hints[0].sample_index, 2048);
+    let mut response = patch(&[], vec![fit(BIG + 2, 1, 2048)]);
+    let mut trial = s.provider.component(0)?.alternatives.remove(0);
+    trial.events.clear();
+    response.alternatives.push(trial);
+    s.apply_refit(&req, response, Some((Actor::Human, promote)))?;
+    assert_eq!(events(&s)[6].component_id, 3);
+    assert!(s.pending_refits().is_empty());
+    assert_eq!(s.provider.component(3)?.alternatives[0].segment_id, 1);
+    assert!(s.dispatch(select(3, 0)).is_err());
+    s.dispatch(Cmd::Undo)?;
+    assert!(s.provider.component(3)?.alternatives.is_empty());
+    assert_eq!(s.pending_refits()[0].kind, "PromoteAbstention");
+    s.dispatch(Cmd::Redo)?;
+    assert_eq!(s.provider.component(3)?.alternatives[0].component_id, 3);
+    s.save_bundle_journal()?;
+    let reopened = load(&dir)?;
+    assert_eq!(events(&reopened), events(&s));
+    assert!(reopened.pending_refits().is_empty());
+    assert_aligned(&reopened);
+    Ok(())
+}
+
+#[test]
+fn patched_sparse_units_survive_ties_split_undo_and_replay() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let initial = events(&s);
+    s.dispatch(split(0, &[102], i32::MAX))?;
+    let split_events = events(&s);
+    let mut req = RefitWindowRequest {
+        t_start: 1016,
+        t_stop: 1033,
+        component_id: Some(0),
+        ..Default::default()
+    };
+    s.prepare_refit(&mut req)?;
+    let mut changed = fit(102, 0, 1024);
+    changed.unit_idx = i32::MAX;
+    changed.template_version_idx = 0;
+    s.apply_refit(&req, patch(&[102], vec![fit(-5, 0, 1024), changed]), None)?;
+    let patched = events(&s);
+    assert_eq!(patched[0].event_id, -5);
+    assert_eq!(s.provider.event_for_spike(0).unwrap().event_id, 102);
+    assert_eq!(s.cluster_index().global_indices(ClusterId(2)), [0]);
+    assert_aligned(&s);
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(events(&s), split_events);
+    assert_aligned(&s);
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(events(&s), initial);
+    assert_eq!(s.n_clusters(), 2);
+    s.dispatch(Cmd::Redo)?;
+    s.dispatch(Cmd::Redo)?;
+    assert_eq!(events(&s), patched);
+    s.save_bundle_journal()?;
+    let reopened = load(&dir)?;
+    assert_eq!(events(&reopened), patched);
+    assert_aligned(&reopened);
+    Ok(())
+}
+
+#[test]
+fn bad_patches_and_partial_batches_do_not_mutate_fit_or_history() -> Result<()> {
+    let dir = fixture();
+    let mut s = load(&dir)?;
+    let before = events(&s);
+    let digest = s.journal().digest()?;
+    let base = fit(99, 0, 1024);
+    let cmd = |ids: &[i64], new_events| Cmd::ApplyRefitPatch {
+        refit_id: "test".into(),
+        component_id: None,
+        replaced_event_ids: ids.to_vec(),
+        new_events,
+        new_residual_l2: 0.,
+        patch_sha256: "a1".repeat(32),
+    };
+    for bad in [
+        cmd(&[101, 101], vec![]),
+        cmd(&[1001], vec![]),
+        cmd(&[], vec![base.clone(), base.clone()]),
+        cmd(&[], vec![fit(102, 0, 1024)]),
+        cmd(&[], vec![fit(100, 0, 1024), base.clone()]),
+        cmd(&[], vec![fit(100, 1, 0), base.clone()]),
+        cmd(&[], vec![fit(100, 0, 1025), base.clone()]),
+        cmd(&[], vec![fit(100, 2, 0)]),
+        cmd(&[], vec![fit(100, 0, 8192)]),
+        cmd(
+            &[],
+            vec![GenerativeEvent {
+                component_id: Some(2),
+                ..base.clone()
+            }],
+        ),
+        cmd(
+            &[],
+            vec![GenerativeEvent {
+                unit_idx: -1,
+                ..base.clone()
+            }],
+        ),
+        cmd(
+            &[],
+            vec![GenerativeEvent {
+                template_version_idx: 3,
+                ..base.clone()
+            }],
+        ),
+        cmd(
+            &[],
+            vec![GenerativeEvent {
+                amplitude_rel: f64::NAN,
+                ..base.clone()
+            }],
+        ),
+        cmd(
+            &[],
+            vec![GenerativeEvent {
+                fractional_offset: f64::INFINITY,
+                ..base.clone()
+            }],
+        ),
+        Cmd::batch(vec![cmd(&[101], vec![base.clone()]), cmd(&[], vec![base])]).unwrap(),
+    ] {
+        assert!(s.dispatch(bad).is_err());
+        assert_eq!(events(&s), before);
+        assert_eq!(s.provider.component(0)?.selected_alternative_idx, Some(0));
+        assert_eq!(s.journal().digest()?, digest);
+        assert_aligned(&s);
+    }
+    let mut req = RefitWindowRequest {
+        t_start: 1024,
+        t_stop: 1025,
+        ..Default::default()
+    };
+    s.prepare_refit(&mut req)?;
+    let mut invalid = patch(&[101], vec![]);
+    invalid.patch_sha256 = "z".repeat(64);
+    assert!(s.apply_refit(&req, invalid, None).is_err());
+    assert!(s.apply_refit(&req, patch(&[BIG], vec![]), None).is_err());
+    assert!(s
+        .apply_refit(&req, patch(&[], vec![fit(99, 0, 1025)]), None)
+        .is_err());
+    assert_eq!(s.journal().digest()?, digest);
+    s.apply_refit(&req, patch(&[101], vec![]), None)?;
+    assert_eq!(
+        s.provider.reconstruct_window(0, 1024, 1025, None)?[2],
+        4.58984375
+    );
+    assert!(s.apply_refit(&req, patch(&[102], vec![]), None).is_err());
+    s.dispatch(Cmd::Undo)?;
+    assert_eq!(events(&s), before);
+    assert_eq!(
+        s.provider.reconstruct_window(0, 1024, 1025, None)?[2],
+        -41.921875
+    );
     Ok(())
 }
 

@@ -438,13 +438,14 @@ pub fn trace_view<P: DataProvider>(
 pub(crate) mod janus {
     mod edits;
     mod input;
+    mod refit;
 
     use super::*;
     use crate::jobs::{Job, JobCtx, JobPoll};
     use crate::shortcuts::{Action, JanusAction, Scope};
     use edits::{Editor, Rescue};
     use sorrel_data::CurationCommand;
-    use sorrel_io::janus::{Alternative, Component, Event, GenerativeProvider};
+    use sorrel_io::janus::{Alternative, Component, Event};
     use sorrel_render::{build_janus_trace, JanusTrace, JanusTraceRequest};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -557,6 +558,7 @@ pub(crate) mod janus {
         note_unit: Option<i32>,
         rescue: Rescue,
         pending: Vec<CurationCommand>,
+        pub(crate) refit: refit::Refit,
         error: Option<String>,
     }
 
@@ -614,8 +616,13 @@ pub(crate) mod janus {
                     }
                 }
                 self.pending_badge(ui);
+                if !self.open {
+                    self.refit.status(ui);
+                }
                 if self.can_rescue() {
-                    self.rescue.controls(ui, session, focused, window, &mut self.requested);
+                    ui.add_enabled_ui(!self.refit.busy(), |ui| {
+                        self.rescue.controls(ui, session, focused, window, &mut self.requested);
+                    });
                 }
             });
             *cfg = TracePreproc::from_flags(None, cmr);
@@ -704,17 +711,13 @@ pub(crate) mod janus {
                             self.open = false;
                         }
                     });
+                    self.refit.inspector(ui, session, &self.pending);
                     if self.notes(ui, session, window, focused) {
                         return None;
                     }
                     if self.queue.is_none() {
                         let job = self.job.get_or_insert_with(|| {
-                            Job::spawn(
-                                (),
-                                Arc::clone(&jobs.session),
-                                jobs.repaint(),
-                                |s, cancel| Queue::load(s.provider.generative().unwrap(), cancel),
-                            )
+                            Job::spawn((), Arc::clone(&jobs.session), jobs.repaint(), Queue::load)
                         });
                         match job.poll_result() {
                             JobPoll::Pending => {
@@ -742,7 +745,7 @@ pub(crate) mod janus {
                     let clicked = self.queue.as_mut().unwrap().ui(ui, selected);
                     let mut jump = None;
                     if let Some(id) = clicked {
-                        self.select(model, id);
+                        self.select(session, id);
                         jump = self.selected.as_ref().map(|s| s.window);
                     }
                     if let Some(error) = &self.error {
@@ -754,13 +757,22 @@ pub(crate) mod janus {
                         egui::ScrollArea::vertical()
                             .id_salt(("evidence", s.component.component_id))
                             .show(ui, |ui| {
-                                s.actions(ui, session, &mut self.requested, &mut self.editor);
+                                self.refit.component(ui, session, &s.component);
+                                s.actions(
+                                    ui,
+                                    session,
+                                    &mut self.requested,
+                                    &mut self.editor,
+                                    !self.refit.busy(),
+                                );
                                 if s.details(ui) {
                                     self.layers.model = true;
                                     self.layers.residual = true;
                                     jump = Some(s.window);
                                 }
-                                s.promotion(ui, session, &self.pending, &mut self.requested);
+                                ui.add_enabled_ui(!self.refit.busy(), |ui| {
+                                    s.promotion(ui, session, &self.pending, &mut self.requested);
+                                });
                             });
                     } else {
                         ui.weak("Select a component to jump to its span and inspect the evidence.");
@@ -771,12 +783,13 @@ pub(crate) mod janus {
         }
     }
 
-    fn active_events<'a>(
-        model: &'a dyn GenerativeProvider,
+    fn active_events<'a, P: DataProvider>(
+        session: &'a Session<P>,
         component: &Component,
     ) -> anyhow::Result<impl Iterator<Item = Event> + 'a> {
+        let model = session.provider.generative().unwrap();
         let id = component.component_id;
-        let bounds = component.event_bounds();
+        let bounds = session.janus_component_bounds(component);
         Ok(model
             .event_rows(component.segment_id, bounds.start, bounds.end)?
             .filter_map(move |row| model.event_for_spike(row))
@@ -785,6 +798,7 @@ pub(crate) mod janus {
 
     struct Selection {
         component: Component,
+        refit_alternatives: bool,
         span: (u64, u64),
         window: (u64, u32),
         preview: Option<u32>,
@@ -793,7 +807,8 @@ pub(crate) mod janus {
     }
 
     impl Selection {
-        fn load(model: &dyn GenerativeProvider, id: i64) -> anyhow::Result<Self> {
+        fn load<P: DataProvider>(session: &Session<P>, id: i64) -> anyhow::Result<Self> {
+            let model = session.provider.generative().unwrap();
             let component = model.component(id)?;
             let segment = &model.segments()[component.segment_id as usize];
             // Show at least one full template or 2 ms on either side. Clip
@@ -803,7 +818,7 @@ pub(crate) mod janus {
             let first = component.t_start.saturating_sub(pad);
             let stop = component.t_stop.saturating_add(pad).min(segment.n_samples);
             let offset = segment.start_sample;
-            let active = active_events(model, &component)?
+            let active = active_events(session, &component)?
                 .map(|event| (event, true))
                 .collect();
             let seed = component
@@ -815,6 +830,7 @@ pub(crate) mod janus {
                 span: (offset + component.t_start, offset + component.t_stop),
                 window: (offset + first, u32::try_from(stop - first)?),
                 component,
+                refit_alternatives: model.has_refit_alternatives(id),
                 preview: None,
                 active,
                 seed,
@@ -999,13 +1015,14 @@ pub(crate) mod janus {
             });
         }
 
-        fn load(model: &dyn GenerativeProvider, cancel: &AtomicBool) -> Self {
+        fn load<P: DataProvider>(session: &Session<P>, cancel: &AtomicBool) -> Self {
+            let model = session.provider.generative().unwrap();
             let mut queue = Self::default();
             for id in 0..model.n_components() as i64 {
                 if cancel.load(Ordering::Relaxed) {
                     return queue;
                 }
-                match Self::row(model, id) {
+                match Self::row(session, id) {
                     Ok(row) => queue.rows.push(row),
                     Err(err) => {
                         queue.failures += 1;
@@ -1019,10 +1036,11 @@ pub(crate) mod janus {
             queue
         }
 
-        fn row(model: &dyn GenerativeProvider, id: i64) -> anyhow::Result<Row> {
+        fn row<P: DataProvider>(session: &Session<P>, id: i64) -> anyhow::Result<Row> {
+            let model = session.provider.generative().unwrap();
             let c = model.component(id)?;
             let cross_group =
-                active_events(model, &c)?.any(|e| e.flags & Event::CROSS_GROUP_CANDIDATE != 0);
+                active_events(session, &c)?.any(|e| e.flags & Event::CROSS_GROUP_CANDIDATE != 0);
             Ok(Row {
                 id,
                 status: c.status,
@@ -1115,12 +1133,65 @@ pub(crate) mod janus {
 
         fn details(edit: impl FnOnce(&mut Alternative)) -> Harness<'static, ()> {
             let (_dir, session) = janus_session();
-            let mut selected = Selection::load(&session.provider, 1).unwrap();
+            let mut selected = Selection::load(&session, 1).unwrap();
             edit(&mut selected.component.alternatives[0]);
             Harness::new_ui(move |ui| {
                 selected.preview_controls(ui);
                 selected.details(ui);
             })
+        }
+
+        #[test]
+        fn shifted_refit_updates_inspector_and_duplicate_filter_across_undo() {
+            use super::{AtomicBool, CurationCommand, Event, Filter, Queue, State};
+            use sorrel_data::{open_janus, seed_janus, GenerativeEvent};
+
+            let dir = tempfile::tempdir().unwrap();
+            crate::waveform_view::janus_fixture::write_bundle(dir.path());
+            let mut session = open_janus(dir.path()).unwrap();
+            seed_janus(&mut session).unwrap();
+            let mut queue = Queue::load(&session, &AtomicBool::new(false));
+            queue.filter = Filter::Duplicate;
+            queue.refresh();
+            let mut state = State {
+                selected: Some(Selection::load(&session, 2).unwrap()),
+                queue: Some(queue),
+                ..Default::default()
+            };
+            let check = |state: &State, tick, duplicate| {
+                let active = &state.selected.as_ref().unwrap().active;
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].0.sample_index, tick);
+                let queue = state.queue.as_ref().unwrap();
+                assert_eq!(
+                    queue.visible.iter().any(|&i| queue.rows[i].id == 2),
+                    duplicate
+                );
+            };
+            check(&state, 0, false);
+            session
+                .dispatch(CurationCommand::ApplyRefitPatch {
+                    refit_id: "shift".into(),
+                    component_id: Some(2),
+                    replaced_event_ids: vec![501],
+                    new_events: vec![GenerativeEvent {
+                        event_id: 501,
+                        segment_id: 1,
+                        sample_index: 10, // Outside component 2's [0, 9) evidence.
+                        template_version_idx: 2,
+                        amplitude_rel: 1.0,
+                        flags: Some(Event::CROSS_GROUP_CANDIDATE),
+                        ..Default::default()
+                    }],
+                    new_residual_l2: 1.0,
+                    patch_sha256: "ab".repeat(32),
+                })
+                .unwrap();
+            state.sync(&session);
+            check(&state, 10, true);
+            session.dispatch(CurationCommand::Undo).unwrap();
+            state.sync(&session);
+            check(&state, 0, false);
         }
 
         #[test]
@@ -1168,10 +1239,57 @@ pub(crate) mod janus {
         }
 
         #[test]
+        fn scored_refit_preview_cannot_commit_from_inspector_toolbar_or_shortcut() {
+            use super::{State, TracePreproc};
+            use sorrel_io::GenerativeProvider;
+
+            let (_dir, mut session) = janus_session();
+            let trial = session
+                .provider
+                .component(0)
+                .unwrap()
+                .alternatives
+                .remove(1);
+            session
+                .provider
+                .swap_refit_alternatives(0, Some(vec![trial]));
+            let mut state = State {
+                open: true,
+                selected: Some(Selection::load(&session, 0).unwrap()),
+                ..Default::default()
+            };
+            let mut cfg = TracePreproc::Off;
+            let mut h = Harness::new_ui(|ui| {
+                state.toolbar(ui, &mut cfg, &session, None, (1016, 17));
+                if state.open {
+                    let selected = state.selected.as_mut().unwrap();
+                    selected.actions(ui, &session, &mut state.requested, &mut state.editor, true);
+                    selected.details(ui);
+                }
+                assert!(state.take_command(&session).is_none());
+            });
+            h.get_by_label("Preview").click();
+            h.run_ok();
+            for open in [true, false] {
+                if !open {
+                    h.get_by_label("Components").click();
+                    h.run_ok();
+                }
+                h.get_by_label("Preview #0 · alt 1");
+                assert!(h
+                    .get_by_label("Commit Alternative")
+                    .accesskit_node()
+                    .is_disabled());
+                h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::C);
+                h.run_ok();
+            }
+        }
+
+        #[test]
         fn commit_uses_the_wire_index_and_requires_replayable_scored_evidence() {
             use super::{CurationCommand, JanusAction, State};
             let (_dir, session) = janus_session();
-            let mut selected = Selection::load(&session.provider, 1).unwrap();
+            let mut selected = Selection::load(&session, 1).unwrap();
             selected.component.alternatives[0].alt_idx = 41;
             selected.component.alternatives[0].events.clear();
             selected.preview = Some(41);

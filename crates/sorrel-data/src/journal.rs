@@ -219,6 +219,18 @@ impl Journal {
         }
     }
 
+    /// Validate both encodings before publishing either half of a live refit.
+    #[cfg(feature = "native")]
+    pub(crate) fn append_bundle_pair(&mut self, request: &Record, patch: &Record) -> Result<()> {
+        let Storage::Bundle(journal, _) = &mut self.0 else {
+            anyhow::bail!("not a Janus bundle");
+        };
+        journal
+            .records
+            .extend([encode_record(request)?, encode_record(patch)?]);
+        Ok(())
+    }
+
     pub fn replay(&self) -> Result<Vec<Record>> {
         self.backend().replay()
     }

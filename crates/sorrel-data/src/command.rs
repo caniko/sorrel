@@ -37,25 +37,8 @@ pub enum NoteTarget {
     Event(i64),
 }
 
-/// An event supplied by a refit, not a row in the immutable fitted baseline.
 #[cfg(feature = "native")]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct GenerativeEvent {
-    pub event_id: i64,
-    pub segment_id: u32,
-    pub sample_index: i64,
-    pub fractional_offset: f64,
-    pub amplitude_rel: f64,
-    pub unit_idx: i32,
-    pub template_version_idx: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub component_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub flags: Option<u16>,
-    /// Additive producer fields travel with the event on re-encoding.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
+pub use sorrel_io::GenerativeEvent;
 
 /// How a unit created inside sorrel was made. Closed: exactly three.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]

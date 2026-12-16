@@ -145,7 +145,14 @@ pub fn build_janus_trace<P: DataProvider>(
                         cmr.subtract(&mut event);
                     }
                     let tick = seg.start_sample + fp.t_start - start;
-                    tile.footprints.push((fp.cluster, vertices(&event, tick)));
+                    let cluster = if fp.spike_row.is_none() {
+                        session
+                            .janus_cluster(fp.event.unit_idx as i32)
+                            .unwrap_or(fp.cluster)
+                    } else {
+                        fp.cluster
+                    };
+                    tile.footprints.push((cluster, vertices(&event, tick)));
                 },
             )
             .map_err(|e| e.to_string())?;

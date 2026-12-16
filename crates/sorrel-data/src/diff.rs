@@ -764,12 +764,16 @@ pub struct JanusDiff<'a> {
     pub notes_after: &'a [sorrel_io::janus::Note],
 }
 
-fn component_state(model: &dyn GenerativeProvider, id: usize) -> Result<Option<ComponentState>> {
+fn component_state(
+    session: &crate::Session<JanusBundleProvider>,
+    id: usize,
+) -> Result<Option<ComponentState>> {
+    let model = &session.provider;
     if id >= model.n_components() {
         return Ok(None);
     }
     let c = model.component(id as i64)?;
-    let bounds = c.event_bounds();
+    let bounds = session.janus_component_bounds(&c);
     let active_event_ids = model
         .event_rows(c.segment_id, bounds.start, bounds.end)?
         .filter_map(|row| model.event(row))
@@ -839,8 +843,8 @@ pub fn diff_janus<'a>(
     let (left, right) = (&a.provider, &b.provider);
     let mut components = Vec::new();
     for id in 0..left.n_components().max(right.n_components()) {
-        let before = component_state(left, id)?;
-        let after = component_state(right, id)?;
+        let before = component_state(a, id)?;
+        let after = component_state(b, id)?;
         if before != after {
             components.push(ComponentChange {
                 component_id: id as i64,

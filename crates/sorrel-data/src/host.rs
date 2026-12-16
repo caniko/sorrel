@@ -10,7 +10,7 @@ use crate::proposals::{spike_basis, Action, Outcome, Proposal};
 use crate::rehome::RehomeBasis;
 use crate::session::{ApplyPhyLabel, Session};
 use anyhow::Result;
-use sorrel_io::{ClusterId, DataProvider};
+use sorrel_io::{ClusterId, DataProvider, RefitPatch, RefitWindowRequest};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -110,6 +110,12 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         &self.session
     }
 
+    /// Last published event, or zero before the first. Sample under the
+    /// session read lock to pair it with the version of a request.
+    pub fn publication_seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed) - 1
+    }
+
     /// Read lock that survives a poisoned lock.
     pub fn read(&self) -> RwLockReadGuard<'_, Session<P>> {
         self.session.read().unwrap_or_else(|p| p.into_inner())
@@ -173,6 +179,33 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         Ok(self.apply_locked(actor, build, |_| ())?.map(|(ev, ())| ev))
     }
 
+    /// Apply a live reply after its request has already been journaled (or
+    /// for a window without a physical request). Publish only the new patch.
+    /// Undo can restore the version and rows but not unallocate event IDs.
+    pub fn apply_refit(
+        &self,
+        expected_version: u64,
+        expected_seq: u64,
+        req: &RefitWindowRequest,
+        patch: RefitPatch,
+    ) -> Result<HostEvent> {
+        let mut s = self.write();
+        anyhow::ensure!(
+            s.version() == expected_version && self.publication_seq() == expected_seq,
+            "Session changed; ignored stale refit."
+        );
+        s.apply_refit(req, patch, None)?;
+        let node = s.head().unwrap();
+        let (_, actor, _, cmd) = s.node(node).unwrap();
+        Ok(self.publish_edit(
+            &s,
+            expected_version,
+            actor.clone(),
+            describe_command(cmd),
+            s.bundle_node_clusters(node).unwrap().to_vec(),
+        ))
+    }
+
     fn apply_locked<R>(
         &self,
         actor: Actor,
@@ -214,6 +247,19 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
             let (lo, hi) = (n_before.min(s.n_clusters()), n_before.max(s.n_clusters()));
             clusters.extend((lo..hi).map(ClusterId));
         }
+        let ev = self.publish_edit(&s, before, actor, desc, clusters);
+        let r = then(&s);
+        Ok(Some((ev, r)))
+    }
+
+    fn publish_edit(
+        &self,
+        s: &Session<P>,
+        before: u64,
+        actor: Actor,
+        desc: String,
+        clusters: Vec<ClusterId>,
+    ) -> HostEvent {
         let mut ev = HostEvent {
             node: s.head(),
             actor,
@@ -228,8 +274,7 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
             ev.seq = self.seq.fetch_add(1, Ordering::Relaxed);
             self.publish(&ev);
         }
-        let r = then(&s);
-        Ok(Some((ev, r)))
+        ev
     }
 
     /// Check out `node` (`None` = the root) as `actor`, then announce it.
@@ -473,6 +518,99 @@ mod tests {
         let spikes = vec![vec![SampleIndex(1), SampleIndex(2)], vec![SampleIndex(3)]];
         let journal = Journal::open(&dir.join("j.journal")).unwrap();
         Arc::new(SessionHost::new(Session::new(Stub(spikes), journal)))
+    }
+
+    #[test]
+    fn live_refit_publishes_only_the_committed_patch_after_its_request() -> Result<()> {
+        let (_dir, mut session) = crate::raw_waveform::janus_session();
+        session.dispatch(CurationCommand::SplitUnit {
+            source_unit_idx: 0,
+            event_ids: vec![102],
+            new_unit_idx: 70,
+        })?;
+        let host = SessionHost::new(session);
+        let rx = host.subscribe(|| {});
+        let delete = CurationCommand::RequestDeleteEvent { event_id: 102 };
+        let before = host.read().version();
+        let request = host.apply(Actor::Human, delete.clone())?;
+        let window = host.read().physical_refit(&delete)?;
+        let patch = |id| RefitPatch {
+            refit_id: "fit-A".into(),
+            replaced_event_ids: vec![id],
+            new_events: vec![],
+            alternatives: vec![],
+            residual_l2_before: 5.25,
+            residual_l2_after: 3.75,
+            patch_sha256: "ab".repeat(32),
+        };
+        assert_eq!(rx.try_recv()?, request);
+        assert!(host
+            .apply_refit(before, request.seq, &window, patch(102))
+            .is_err());
+        assert!(host
+            .apply_refit(request.version, request.seq, &window, patch(101))
+            .is_err());
+        assert_eq!(host.read().version(), request.version);
+        assert!(rx.try_recv().is_err());
+
+        let event = host.apply_refit(request.version, request.seq, &window, patch(102))?;
+        let s = host.read();
+        assert_eq!(rx.try_recv()?, event);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(event.seq, request.seq + 1);
+        assert_eq!(event.node, s.head());
+        assert_eq!(s.node(event.node.unwrap()).unwrap().0, request.node);
+        assert_eq!(event.version, s.version());
+        assert_eq!(event.desc, "apply refit fit-A");
+        assert_eq!(event.clusters, [ClusterId(2)]);
+        assert_eq!(
+            event.actor,
+            Actor::Remote {
+                peer: "janus-refit/v1".into()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_refit_rejects_reused_id_after_unobserved_patch_and_undo() -> Result<()> {
+        let (_dir, session) = crate::raw_waveform::janus_session();
+        let host = SessionHost::new(session);
+        let mut window = RefitWindowRequest {
+            t_start: 1016,
+            t_stop: 1033,
+            component_id: Some(0),
+            ..Default::default()
+        };
+        let (version, seq) = {
+            let s = host.read();
+            s.prepare_refit(&mut window)?;
+            (s.version(), host.publication_seq())
+        };
+        let patch = RefitPatch {
+            refit_id: "fit-A".into(),
+            replaced_event_ids: vec![102],
+            new_events: vec![sorrel_io::GenerativeEvent {
+                event_id: window.min_next_event_id.unwrap(),
+                sample_index: 1024,
+                amplitude_rel: 1.0,
+                ..Default::default()
+            }],
+            alternatives: vec![],
+            residual_l2_before: 5.25,
+            residual_l2_after: 3.75,
+            patch_sha256: "ab".repeat(32),
+        };
+
+        // Two replies allocate the same ID. No subscriber polls between commits.
+        host.apply_refit(version, seq, &window, patch.clone())?;
+        let undo = host.apply(Actor::Human, CurationCommand::Undo)?;
+        assert_eq!(undo.version, version);
+        let err = host.apply_refit(version, seq, &window, patch).unwrap_err();
+        assert!(err.to_string().contains("ignored stale refit"));
+        assert_eq!(host.publication_seq(), undo.seq);
+        assert_eq!(host.read().head(), undo.node);
+        Ok(())
     }
 
     /// An agent edit lands while another thread holds a read lock (it waits
