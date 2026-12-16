@@ -9,6 +9,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
+use sorrel_io::janus::Event;
 use sorrel_io::kilosort::{read_cluster_group_tsv, PhyLabel};
 use sorrel_io::{DataProvider, GenerativeProvider, JanusBundleProvider};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -756,8 +757,15 @@ pub struct ComponentChange {
 }
 
 #[derive(Debug, Serialize)]
+pub struct FitChange {
+    pub before: Event,
+    pub after: Event,
+}
+
+#[derive(Debug, Serialize)]
 pub struct JanusDiff<'a> {
     pub assignments: Vec<AssignmentChange>,
+    pub fits: Vec<FitChange>,
     pub components: Vec<ComponentChange>,
     pub labels: Vec<(u32, &'static str, &'static str)>,
     pub notes_before: &'a [sorrel_io::janus::Note],
@@ -789,12 +797,37 @@ fn component_state(
 
 // Merge the wire orders, which break ties by signed event ID. Only store
 // differences; if an event moved to another tick, join its two sides by ID.
-fn assignments(a: &dyn GenerativeProvider, b: &dyn GenerativeProvider) -> Vec<AssignmentChange> {
+fn event_changes(
+    a: &dyn GenerativeProvider,
+    b: &dyn GenerativeProvider,
+) -> (Vec<AssignmentChange>, Vec<FitChange>) {
     let mut left = (0..a.n_events()).map(|i| a.event(i).unwrap()).peekable();
     let mut right = (0..b.n_events()).map(|i| b.event(i).unwrap()).peekable();
-    let key = |e: &sorrel_io::janus::Event| (e.segment_id, e.sample_index, e.event_id);
-    let mut unmatched = BTreeMap::<i64, (Option<u32>, Option<u32>)>::new();
+    let key = |e: &Event| (e.segment_id, e.sample_index, e.event_id);
+    let mut unmatched = BTreeMap::<i64, (Option<Event>, Option<Event>)>::new();
     let mut changes = Vec::new();
+    let mut fits = Vec::new();
+    let mut compare = |event_id, left: Option<Event>, right: Option<Event>| {
+        let before = left.map(|e| e.unit_idx);
+        let after = right.map(|e| e.unit_idx);
+        if before != after {
+            changes.push(AssignmentChange {
+                event_id,
+                before,
+                after,
+            });
+        }
+        if let (Some(before), Some(after)) = (left, right) {
+            // A merge or split alone changes ownership, not the fit.
+            let reassigned = Event {
+                unit_idx: after.unit_idx,
+                ..before
+            };
+            if reassigned != after {
+                fits.push(FitChange { before, after });
+            }
+        }
+    };
     loop {
         let order = match (left.peek(), right.peek()) {
             (Some(l), Some(r)) => key(l).cmp(&key(r)),
@@ -804,34 +837,21 @@ fn assignments(a: &dyn GenerativeProvider, b: &dyn GenerativeProvider) -> Vec<As
         };
         if order.is_eq() {
             let (l, r) = (left.next().unwrap(), right.next().unwrap());
-            if l.unit_idx != r.unit_idx {
-                changes.push(AssignmentChange {
-                    event_id: l.event_id,
-                    before: Some(l.unit_idx),
-                    after: Some(r.unit_idx),
-                });
-            }
+            compare(l.event_id, Some(l), Some(r));
         } else if order.is_lt() {
             let e = left.next().unwrap();
-            unmatched.entry(e.event_id).or_default().0 = Some(e.unit_idx);
+            unmatched.entry(e.event_id).or_default().0 = Some(e);
         } else {
             let e = right.next().unwrap();
-            unmatched.entry(e.event_id).or_default().1 = Some(e.unit_idx);
+            unmatched.entry(e.event_id).or_default().1 = Some(e);
         }
     }
-    changes.extend(
-        unmatched
-            .into_iter()
-            .filter_map(|(event_id, (before, after))| {
-                (before != after).then_some(AssignmentChange {
-                    event_id,
-                    before,
-                    after,
-                })
-            }),
-    );
+    for (id, (before, after)) in unmatched {
+        compare(id, before, after);
+    }
     changes.sort_unstable_by_key(|row| row.event_id);
-    changes
+    fits.sort_unstable_by_key(|row| row.before.event_id);
+    (changes, fits)
 }
 
 /// Compare active state independently of how the two histories got there.
@@ -871,8 +891,10 @@ pub fn diff_janus<'a>(
         .zip(after.iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
+    let (assignments, fits) = event_changes(left, right);
     Ok(JanusDiff {
-        assignments: assignments(left, right),
+        assignments,
+        fits,
         components,
         labels: labels
             .into_iter()

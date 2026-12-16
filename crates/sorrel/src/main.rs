@@ -2883,8 +2883,9 @@ fn print_janus_diff(
         return Ok(());
     };
     println!(
-        "{} changed assignments, {} changed components",
+        "{} changed assignments, {} changed fits, {} changed components",
         state.assignments.len(),
+        state.fits.len(),
         state.components.len()
     );
     for (unit, before, after) in state.labels {
@@ -2898,6 +2899,14 @@ fn print_janus_diff(
             (Some(a), None) => println!("event {id}: unit {a} -> absent"),
             (None, None) => unreachable!("an assignment change names an active event"),
         }
+    }
+    for fit in state.fits {
+        println!(
+            "event {}: fit {} -> {}",
+            fit.before.event_id,
+            serde_json::to_string(&fit.before)?,
+            serde_json::to_string(&fit.after)?
+        );
     }
     for c in state.components {
         println!(

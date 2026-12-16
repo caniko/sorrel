@@ -295,6 +295,39 @@ fn invalid_refit_payloads_never_reach_the_saved_journal() {
 }
 
 #[test]
+fn diff_reports_refits_even_when_ids_and_units_are_unchanged() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let before = fs::read_to_string(root.join(JOURNAL)).unwrap();
+    fs::write(root.join("before.jsonl"), &before).unwrap();
+    let patch = record(
+        3,
+        "ApplyRefitPatch",
+        json!({"refit_id":"same-ids","component_id":null,"replaced_event_ids":[EVENT,502],
+        "new_events":[
+            {"event_id":EVENT,"unit_idx":0,"template_version_idx":0,"segment_id":0,
+             "sample_index":4096,"fractional_offset":-0.375,"amplitude_rel":0.5,"flags":8},
+            {"event_id":502,"unit_idx":0,"template_version_idx":2,"segment_id":1,
+             "sample_index":4097,"fractional_offset":-0.375,"amplitude_rel":1.0}],
+        "new_residual_l2":1.25,"patch_sha256":"a".repeat(64)}),
+    );
+    fs::write(root.join(JOURNAL), format!("{before}{patch}\n")).unwrap();
+    let diff = doc(root, &["diff", "before.jsonl", "data", "--json"]);
+    let state = &diff["state"];
+    assert_eq!(state["assignments"], json!([]));
+    let fits = &state["fits"];
+    assert_eq!(fits[0]["before"]["event_id"], 502);
+    assert_eq!(fits[0]["before"]["sample_index"], 4096);
+    assert_eq!(fits[0]["after"]["sample_index"], 4097);
+    assert_eq!(fits[1]["before"]["event_id"], EVENT);
+    assert_eq!(fits[1]["before"]["amplitude_rel"], 1.0);
+    assert_eq!(fits[1]["after"]["amplitude_rel"], 0.5);
+    let human = run(root, &["diff", "before.jsonl", "data"]);
+    assert!(human.contains("2 changed fits"));
+    assert!(human.contains("event 502: fit"));
+}
+
+#[test]
 fn diff_shows_changed_event_ids_components_notes_and_pending_requests() {
     let tmp = fixture();
     let root = tmp.path();
