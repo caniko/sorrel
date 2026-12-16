@@ -419,20 +419,29 @@ fn check_replaced_session(with_sidecars: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("live");
     let moved = dir.path().join("moved");
-    let create = || -> Result<()> {
-        fs::create_dir(&root)?;
-        fixture::write_bundle(&root);
+    let create = |root: &std::path::Path| -> Result<()> {
+        fs::create_dir(root)?;
+        fixture::write_bundle(root);
         if !with_sidecars {
             fs::remove_file(root.join(JOURNAL))?;
             fs::remove_file(root.join(NOTES))?;
         }
         Ok(())
     };
-    create()?;
+    create(&root)?;
     let log = Sidecar::read(&root.join(JOURNAL))?;
     let notes = Sidecar::read(&root.join(NOTES))?;
     let mut pending = crate::open_janus(&root)?;
     let mut session = crate::open_janus(&root)?;
+    // Windows refuses to rename a directory containing mapped files. Keep
+    // both journals bound to live, but map an identical fit outside it.
+    #[cfg(windows)]
+    {
+        let mapped = dir.path().join("mapped");
+        create(&mapped)?;
+        pending.provider = JanusBundleProvider::open(&mapped)?;
+        session.provider = JanusBundleProvider::open(&mapped)?;
+    }
     crate::seed_janus(&mut session)?;
     session.dispatch(CurationCommand::SelectAlternative {
         component_id: 0,
@@ -445,7 +454,7 @@ fn check_replaced_session(with_sidecars: bool) -> Result<()> {
     })?;
 
     fs::rename(&root, &moved)?;
-    create()?;
+    create(&root)?;
     // Same manifest and log, but this fit's alternative has no event 1001.
     let path = root.join("components.jsonl");
     let other = fs::read_to_string(&path)?.replace("\"event_id\":1001", "\"event_id\":1002");
