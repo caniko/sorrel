@@ -181,6 +181,29 @@ where
         return Vec::new();
     }
 
+    // The usual cache fingerprints only the trains, not their boundaries.
+    if let Some(model) = session
+        .provider
+        .generative()
+        .filter(|m| m.segments().len() > 1)
+    {
+        let mut counts = vec![0u32; bins];
+        let (mut a, mut b) = (times_a, times_b);
+        for segment in model.segments() {
+            let end = segment.start_sample + segment.n_samples;
+            let (left, rest_a) = a.split_at(a.partition_point(|t| t.0 < end));
+            let (right, rest_b) = b.split_at(b.partition_point(|t| t.0 < end));
+            if !left.is_empty() && !right.is_empty() {
+                let part = compute(left, right, u64::from(window_samples), bins);
+                for (total, count) in counts.iter_mut().zip(part) {
+                    *total = total.saturating_add(count);
+                }
+            }
+            (a, b) = (rest_a, rest_b);
+        }
+        return counts;
+    }
+
     let key = ccg_key(
         &session.provider.identity_bytes(),
         spike_time_fingerprint(times_a),

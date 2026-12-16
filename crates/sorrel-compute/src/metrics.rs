@@ -114,6 +114,18 @@ pub fn correlograms(
     bin_s: f64,
     window_s: f64,
 ) -> Vec<Vec<Vec<u32>>> {
+    correlograms_segmented(trains, sample_rate, bin_s, window_s, &[])
+}
+
+/// As [`correlograms`], but never pair spikes across the sorted global
+/// start samples of subsequent independent recordings.
+pub fn correlograms_segmented(
+    trains: &[&[SampleIndex]],
+    sample_rate: f32,
+    bin_s: f64,
+    window_s: f64,
+    starts: &[u64],
+) -> Vec<Vec<Vec<u32>>> {
     let (bin_s, window_s) = (bin_s.clamp(1e-5, 1e5), window_s.clamp(1e-5, 1e5));
     let bin = ((sample_rate as f64 * bin_s) as u64).max(1);
     let half = (0.5 * window_s / bin_s) as usize;
@@ -126,7 +138,13 @@ pub fn correlograms(
         .flat_map(|(i, t)| t.iter().map(move |s| (s.0, i)))
         .collect();
     events.sort_unstable();
-    count_correlogram_pairs(&events, bin, half, &mut c);
+    let mut remaining = events.as_slice();
+    for &start in starts {
+        let split = remaining.partition_point(|&(sample, _)| sample < start);
+        count_correlogram_pairs(&remaining[..split], bin, half, &mut c);
+        remaining = &remaining[split..];
+    }
+    count_correlogram_pairs(remaining, bin, half, &mut c);
     let mut out = vec![vec![vec![0u32; 2 * half + 1]; n]; n];
     for i in 0..n {
         for j in 0..n {

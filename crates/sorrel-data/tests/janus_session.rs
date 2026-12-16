@@ -36,6 +36,20 @@ fn load(dir: &TempDir) -> Result<Bundle> {
     Ok(session)
 }
 
+#[test]
+fn cross_correlograms_exclude_the_join_between_recordings() -> Result<()> {
+    let dir = fixture();
+    let s = load(&dir)?;
+    let a = s.janus_cluster(0).unwrap();
+    let b = s.janus_cluster(1).unwrap();
+    // Keep the 1024 tie and 8189 -> 8191, but not 8192 -> 8191.
+    let counts = sorrel_data::ccg_or_compute(&s, a, b, 1, 4);
+    assert_eq!(counts, [0, 0, 0, 0, 1, 0, 1, 0]);
+    let reverse = sorrel_data::ccg_or_compute(&s, b, a, 1, 4);
+    assert_eq!(reverse, [0, 0, 1, 0, 1, 0, 0, 0]);
+    Ok(())
+}
+
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {

@@ -10,7 +10,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Sense, Stroke, Ui};
-use sorrel_compute::{ccg_baseline, correlograms, positive_lag_exposure};
+use sorrel_compute::metrics::correlograms_segmented;
+use sorrel_compute::{ccg_baseline, positive_lag_exposure};
 use sorrel_data::Session;
 use sorrel_io::{ClusterId, DataProvider, SampleIndex, SessionSpan, SpanSource};
 
@@ -106,6 +107,7 @@ pub struct CcgData {
     bin_samples: u64,
     half: usize,
     trains: Vec<IndexedTrain>,
+    segment_starts: Vec<u64>,
     /// `counts[i][j][k]`: spikes of `j` after a spike of `i` at lag bin `k`.
     counts: Vec<Vec<Vec<u32>>>,
     /// Spikes actually used per cluster (after subsampling).
@@ -173,7 +175,13 @@ impl CcgBinSpec {
         };
         let row = full_train(self.bin.row);
         let col = (self.bin.row != self.bin.col).then(|| full_train(self.bin.col));
-        extract_bin_spikes_from_trains(self, &row, col.as_ref().unwrap_or(&row)).brush
+        extract_bin_spikes_from_trains(
+            self,
+            &row,
+            col.as_ref().unwrap_or(&row),
+            &segment_starts(&session.provider),
+        )
+        .brush
     }
 }
 
@@ -188,7 +196,12 @@ pub(crate) fn extract_bin_spikes(
         col: data.clusters[ci],
         bin,
     });
-    extract_bin_spikes_from_trains(spec, &data.trains[ri], &data.trains[ci])
+    extract_bin_spikes_from_trains(
+        spec,
+        &data.trains[ri],
+        &data.trains[ci],
+        &data.segment_starts,
+    )
 }
 
 /// For each A, find its contiguous range of B partners. All three cursors
@@ -197,6 +210,7 @@ fn extract_bin_spikes_from_trains(
     spec: CcgBinSpec,
     row_train: &IndexedTrain,
     col_train: &IndexedTrain,
+    mut starts: &[u64],
 ) -> CcgBinExtract {
     let CcgBin { row, col, bin } = spec.bin;
     let diag = row == col;
@@ -213,7 +227,16 @@ fn extract_bin_spikes_from_trains(
     let mut b_marked = vec![false; b.times.len()];
     let (mut lo, mut hi, mut mark_cursor) = (0, 0, 0);
     let mut pair_count = 0u64;
+    let mut segment_start = 0;
     for (i, &t) in a.times.iter().enumerate() {
+        while let Some((&start, rest)) = starts.split_first() {
+            if start > t.0 {
+                break;
+            }
+            segment_start = start;
+            starts = rest;
+        }
+        let end = starts.first().map_or(u128::MAX, |&s| u128::from(s));
         let t = u128::from(t.0);
         if diag {
             lo = lo.max(i + 1);
@@ -225,13 +248,13 @@ fn extract_bin_spikes_from_trains(
             } else {
                 bt < t + lower
             };
-            if !too_early {
+            if !too_early && bt >= u128::from(segment_start) {
                 break;
             }
             lo += 1;
         }
         hi = hi.max(lo);
-        while hi < b.times.len() && u128::from(b.times[hi].0) < t + upper {
+        while hi < b.times.len() && u128::from(b.times[hi].0) < end.min(t + upper) {
             hi += 1;
         }
         if lo < hi {
@@ -547,6 +570,7 @@ impl CcgCache {
                     unit_spans,
                     chunks,
                     trains,
+                    segment_starts,
                     n_full,
                 } = ccg_input(&shared, &cl, req_version, window_ms, cancel)?;
                 if cancel.load(Ordering::Relaxed) {
@@ -592,7 +616,7 @@ impl CcgCache {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let counts = correlograms(&refs, sr, bin_s, window_s);
+                let counts = correlograms_segmented(&refs, sr, bin_s, window_s, &segment_starts);
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -608,6 +632,7 @@ impl CcgCache {
                     bin_samples,
                     half,
                     trains,
+                    segment_starts,
                     coverage,
                     duration_s: covered as f64 / sr as f64,
                     baselines,
@@ -651,7 +676,21 @@ struct CcgInput {
     unit_spans: Vec<SessionSpan>,
     chunks: Option<Chunks>,
     trains: Vec<IndexedTrain>,
+    segment_starts: Vec<u64>,
     n_full: usize,
+}
+
+fn segment_starts(provider: &impl DataProvider) -> Vec<u64> {
+    provider
+        .generative()
+        .map(|m| {
+            m.segments()
+                .iter()
+                .skip(1)
+                .map(|s| s.start_sample)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The only work done under the read lock. No owned train ever contains
@@ -678,6 +717,7 @@ fn ccg_input<P: DataProvider>(
         .collect();
     let n_full = borrowed.iter().map(BorrowedTrain::len).sum();
     let (chunks, trains) = sample_trains(&borrowed, &span, MAX_SPIKES, window, cancel)?;
+    let segment_starts = segment_starts(&s.provider);
     drop(s);
     Some(CcgInput {
         sr,
@@ -685,6 +725,7 @@ fn ccg_input<P: DataProvider>(
         unit_spans,
         chunks,
         trains,
+        segment_starts,
         n_full,
     })
 }
@@ -1600,6 +1641,7 @@ fn lag_interval(data: &CcgData, diagonal: bool, bin: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sorrel_compute::correlograms;
 
     fn sample_trains(
         trains: &[IndexedTrain],
@@ -1652,6 +1694,7 @@ mod tests {
             counts: correlograms(&refs, sr as f32, bin_s, window_s),
             n_used: refs.iter().map(|t| t.len()).collect(),
             trains,
+            segment_starts: Vec::new(),
             coverage: 1.0,
             duration_s: 1.0,
             baselines: None,
@@ -1882,6 +1925,23 @@ mod tests {
         let data = cache.ensure(&snapshot, &clusters, &p, &jobs).unwrap();
         assert_eq!(data.version, req);
         assert_eq!(data.n_used, [5, 2]);
+    }
+
+    #[test]
+    fn recording_join_is_not_a_lag_or_a_brush_partner() {
+        let a = [SampleIndex(8189), SampleIndex(8192), SampleIndex(8195)];
+        let b = [SampleIndex(8191)];
+        let mut data = bin_fixture(vec![indexed(a.to_vec()), indexed(b.to_vec())]);
+        data.segment_starts = vec![8192];
+        data.counts = correlograms_segmented(&[&a, &b], 1000., 0.003, 0.018, &data.segment_starts);
+        let half = data.half;
+        // Only 8192 -> 8195 and 8189 -> 8191 are within recordings.
+        assert_eq!(data.counts[0][0][half + 1], 1);
+        assert_eq!(extract_bin_spikes(&data, 0, 0, half + 1).unique_spikes, 2);
+        assert_eq!(data.counts[0][1][half], 1);
+        assert_eq!(extract_bin_spikes(&data, 0, 1, half).pair_count, 1);
+        assert_eq!(data.counts[1][0][half + 1], 0);
+        assert!(extract_bin_spikes(&data, 1, 0, half + 1).brush.is_none());
     }
 
     #[test]
