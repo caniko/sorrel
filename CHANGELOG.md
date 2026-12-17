@@ -5,7 +5,7 @@ All notable changes to Sorrel are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-17
 
 ### Added
 
@@ -785,7 +785,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Downstream dry-runs can fail until their local path dependencies have been
   published in order. See `RELEASE.md` for the publish sequence.
 
-[Unreleased]: https://github.com/caniko/sorrel/compare/0.5.1...HEAD
+[Unreleased]: https://github.com/caniko/sorrel/compare/0.6.0...HEAD
+[0.6.0]: https://github.com/caniko/sorrel/compare/0.5.1...0.6.0
 [0.5.1]: https://github.com/caniko/sorrel/compare/0.5.0...0.5.1
 [0.5.0]: https://github.com/caniko/sorrel/compare/0.4.0...0.5.0
 [0.4.0]: https://github.com/caniko/sorrel/compare/0.3.0...0.4.0
