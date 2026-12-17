@@ -11,8 +11,8 @@ abstract: >-
 authors:
   - family-names: Tartanoglu
     given-names: Can H.
-version: 0.5.1
-date-released: "2026-11-28"
+version: 0.6.0
+date-released: "2026-12-17"
 license:
   - MIT
   - Apache-2.0

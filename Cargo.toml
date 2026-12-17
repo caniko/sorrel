@@ -18,7 +18,7 @@ members = [
 exclude = ["crates/sorrel-py"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 authors = ["Can H. Tartanoglu"]
 license = "MIT OR Apache-2.0"
@@ -29,15 +29,15 @@ name = "sorrel"
 
 [workspace.dependencies]
 nexus-review = "0.1.1"
-sorrel-io = { version = "0.5.1", path = "crates/sorrel-io", default-features = false }
-sorrel-cache = { version = "0.5.1", path = "crates/sorrel-cache" }
-sorrel-compute = { version = "0.5.1", path = "crates/sorrel-compute", default-features = false }
-sorrel-gpu = { version = "0.5.1", path = "crates/sorrel-gpu" }
+sorrel-io = { version = "0.6.0", path = "crates/sorrel-io", default-features = false }
+sorrel-cache = { version = "0.6.0", path = "crates/sorrel-cache" }
+sorrel-compute = { version = "0.6.0", path = "crates/sorrel-compute", default-features = false }
+sorrel-gpu = { version = "0.6.0", path = "crates/sorrel-gpu" }
 # Default features off so `sorrel --no-default-features` really drops `phy-export`.
-sorrel-data = { version = "0.5.1", path = "crates/sorrel-data", default-features = false }
-sorrel-render = { version = "0.5.1", path = "crates/sorrel-render" }
-sorrel-ui = { version = "0.5.1", path = "crates/sorrel-ui" }
-sorrel-remote = { version = "0.5.1", path = "crates/sorrel-remote" }
+sorrel-data = { version = "0.6.0", path = "crates/sorrel-data", default-features = false }
+sorrel-render = { version = "0.6.0", path = "crates/sorrel-render" }
+sorrel-ui = { version = "0.6.0", path = "crates/sorrel-ui" }
+sorrel-remote = { version = "0.6.0", path = "crates/sorrel-remote" }
 
 anyhow = "1"
 thiserror = "1"
