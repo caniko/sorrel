@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use sorrel_compute::linalg::covariance;
 use sorrel_data::{Session, SpikeDepths};
 use sorrel_io::{ClusterId, DataProvider, SampleIndex};
-use sorrel_render::{extract_snippet, TracePreproc};
+use sorrel_render::{extract_snippet, snippet_in_bounds, TracePreproc};
 
 use crate::brush::{BrushSource, Brushes, Ghost, HoverSpike, SpikeBrush, TimeBrush};
 use crate::feature_view3d::{feature_3d, Overlay, PointColour};
@@ -27,7 +27,7 @@ use crate::lasso::{AxisId, Lasso, LimitKey, LimitOp, LimitSet, ScalarFeature};
 use crate::prefs::{FeatureBasis, FeatureDisplayMode, FeatureParams};
 use crate::theme::{selection_colour, viridis, Theme};
 use crate::views::waveform_window_samples;
-use crate::waveform_view::{extract_display_snippet, trace_window};
+use crate::waveform_view::extract_display_snippet;
 use crate::wgpu_raster::pack_rgba;
 use crate::wgpu_scatter::{ScatterCallback, ScatterVertex};
 use crate::widgets::time_key;
@@ -6168,7 +6168,6 @@ fn project_brush_overlay<P: DataProvider>(
     }
     let sr = provider.sample_rate().max(1.0);
     let window = sorrel_render::spike_window(provider, waveform_window_samples(sr));
-    let stored = provider.stored_snippet_window().is_some();
     let scalar = scalar_kind(set.basis);
     if scalar.is_none() && set.fitted_pcs.is_none() {
         return Some(empty());
@@ -6189,11 +6188,7 @@ fn project_brush_overlay<P: DataProvider>(
     }
     let valid: Vec<_> = picked
         .into_iter()
-        .filter(|&(_, _, g)| {
-            stored
-                || trace_window(provider.n_samples(), sr, times[g as usize], window, key.cfg)
-                    .is_some()
-        })
+        .filter(|&(_, _, g)| snippet_in_bounds(provider, times[g as usize], window))
         .collect();
     let width = set.width();
     let n = channels.len();
@@ -6756,17 +6751,7 @@ fn raw_feature_snippet<P: DataProvider>(
     incomplete: &AtomicBool,
 ) -> Option<Vec<f32>> {
     let snippet = extract_snippet(provider, time, pre, post, key.cfg, &key.shanks);
-    if snippet.is_none()
-        && (provider.stored_snippet_window().is_some()
-            || trace_window(
-                provider.n_samples(),
-                provider.sample_rate(),
-                time,
-                (pre, post),
-                key.cfg,
-            )
-            .is_some())
-    {
+    if snippet.is_none() && snippet_in_bounds(provider, time, (pre, post)) {
         incomplete.store(true, Ordering::Relaxed);
     }
     snippet
@@ -6881,15 +6866,11 @@ fn fitted_basis<P: DataProvider>(
     let len = pre as usize + post as usize + 1;
     let times = s.cluster_index().all_spike_times();
     let step = (times.len() / N_FIT).max(1);
-    let stored = p.stored_snippet_window().is_some();
     let valid: Vec<_> = times
         .iter()
         .step_by(step)
         .copied()
-        .filter(|&t| {
-            stored
-                || trace_window(p.n_samples(), p.sample_rate(), t, (pre, post), key.cfg).is_some()
-        })
+        .filter(|&t| snippet_in_bounds(p, t, (pre, post)))
         .collect();
     if nc == 0 || valid.len() < 3 || cancel.load(Ordering::Relaxed) {
         return Ok(None);
@@ -7131,6 +7112,53 @@ mod tests {
         ensure_base_cells(&mut state, &set, &paint, &jobs);
         assert!(!state.cell_jobs.pending());
         assert_eq!(state.cells_gen, generation);
+    }
+
+    #[test]
+    fn janus_raw_features_and_brush_skip_segment_edges_without_retrying() {
+        let (_dir, session) = crate::waveform_view::janus_session();
+        let mut key = fixture_key(FeatureBasis::Valley4Ch, session.version());
+        key.channels = Some(vec![0, 1, 2]);
+        key.full = true;
+        let basis = Basis::default();
+        let scalars = ScalarCache::default();
+        let cancel = AtomicBool::new(false);
+        let brush = SpikeBrush::new(
+            BrushSource::CcgBin,
+            key.version,
+            [(ClusterId(0), vec![2, 3, 4])],
+        )
+        .unwrap();
+        for choice in FeatureBasis::ALL {
+            key.basis = choice;
+            let set = compute(&session, &key, &basis, &scalars, &cancel).unwrap();
+            // Locals 2 and 3 straddle the join. Keep the next valid spike's
+            // original local index for lasso and split selections.
+            assert!(set.full && !set.incomplete);
+            assert_eq!(
+                set.points.iter().map(|p| p.local).collect::<Vec<_>>(),
+                [0, 1, 4]
+            );
+            let mut empty = FeatureSet::new_with_basis(
+                choice,
+                set.channels.clone(),
+                true,
+                false,
+                Vec::new(),
+                Vec::new(),
+                set.time_range,
+            );
+            empty.fitted_pcs = set.fitted_pcs.clone();
+            let overlay =
+                project_brush_overlay(&session, &empty, &key, &brush, None, &cancel).unwrap();
+            assert!(!overlay.incomplete);
+            assert_eq!(overlay.set.points.len(), 1);
+            assert_eq!(overlay.set.points[0].local, 4);
+            assert_eq!(
+                overlay.set.row(0),
+                set.row(set.row_for_local(0, 4).unwrap())
+            );
+        }
     }
 
     #[test]

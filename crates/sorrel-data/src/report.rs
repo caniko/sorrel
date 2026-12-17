@@ -11,12 +11,15 @@
 //! report over a thousand clusters would take minutes for a picture the
 //! template already gives.
 
-use crate::cache::correlograms::acg_or_compute;
+use crate::cache::correlograms::cluster_acg;
+use crate::generative::GenerativeSummary;
 use crate::qc_export::{collect_qc_rows, QcRow};
+use crate::quality_ext::{pair_histogram, segment_breaks};
 use crate::session::Session;
 use anyhow::{Context, Result};
 use askama::Template;
 use rayon::prelude::*;
+use sorrel_compute::refractory::SpikeSegments;
 use sorrel_compute::{isi_histogram, isi_histogram_log};
 use sorrel_io::{ClusterId, DataProvider, SampleIndex, SessionSpan};
 use std::fmt::Write;
@@ -78,9 +81,7 @@ pub fn render_cluster_svgs<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
 ) -> ClusterSvgs {
-    render_cluster_svgs_with(session, cluster, |bin, window| {
-        acg_or_compute(session, cluster, bin, window)
-    })
+    render_cluster_svgs_with(session, cluster, true)
 }
 
 /// Render plots without reading or populating a disk cache.
@@ -88,15 +89,13 @@ pub fn render_cluster_svgs_read_only<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
 ) -> ClusterSvgs {
-    render_cluster_svgs_with(session, cluster, |bin, window| {
-        crate::cache::correlograms::acg_uncached(session.spike_times(cluster), bin, window)
-    })
+    render_cluster_svgs_with(session, cluster, false)
 }
 
 fn render_cluster_svgs_with<P: DataProvider>(
     session: &Session<P>,
     cluster: ClusterId,
-    acg: impl FnOnce(u32, u32) -> Vec<u32>,
+    use_cache: bool,
 ) -> ClusterSvgs {
     let sr = session.provider.sample_rate().max(1.0);
     let window = (WINDOW_S * sr) as u32;
@@ -125,14 +124,18 @@ fn render_cluster_svgs_with<P: DataProvider>(
     });
 
     let spikes = session.spike_times(cluster);
-    let isi = isi_histogram(spikes, window as u64, (window / bin) as usize);
-    let acg = acg(bin, window);
+    let breaks = segment_breaks(&session.provider, spikes);
+    let segments = SpikeSegments(&breaks);
+    let isi = pair_histogram(spikes, segments, |train| {
+        isi_histogram(train, window as u64, (window / bin) as usize)
+    });
+    let acg = cluster_acg(session, cluster, bin, window, use_cache, segments);
     let amps = session.spike_amplitudes(cluster);
     let span = session.unit_span(cluster);
     ClusterSvgs {
         waveform,
         isi: svg_bars(&isi, W, H),
-        log_isi: svg_log_isi(spikes, sr, session.refractory().fixed_ms),
+        log_isi: svg_log_isi(spikes, segments, sr, session.refractory().fixed_ms),
         acg: svg_bars(&acg, W, H),
         amplitude: (!amps.is_empty()).then(|| svg_dots(spikes, amps, span.clone())),
         amplitude_iqr: svg_amplitude_iqr(spikes, amps, &span),
@@ -145,14 +148,21 @@ fn range(values: &[f32]) -> (f32, f32) {
         .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)))
 }
 
-fn svg_log_isi(spikes: &[SampleIndex], sample_rate: f32, fixed_ms: f32) -> String {
+fn svg_log_isi(
+    spikes: &[SampleIndex],
+    segments: SpikeSegments<'_>,
+    sample_rate: f32,
+    fixed_ms: f32,
+) -> String {
     let samples_per_ms = f64::from(sample_rate) / 1000.0;
-    let counts = isi_histogram_log(
-        spikes,
-        LOG_ISI_MIN_MS * samples_per_ms,
-        LOG_ISI_MAX_MS * samples_per_ms,
-        LOG_ISI_BINS,
-    );
+    let counts = pair_histogram(spikes, segments, |train| {
+        isi_histogram_log(
+            train,
+            LOG_ISI_MIN_MS * samples_per_ms,
+            LOG_ISI_MAX_MS * samples_per_ms,
+            LOG_ISI_BINS,
+        )
+    });
     let x = |ms: f64| {
         f64::from(W) * (ms / LOG_ISI_MIN_MS).ln() / (LOG_ISI_MAX_MS / LOG_ISI_MIN_MS).ln()
     };
@@ -449,6 +459,7 @@ struct Page {
     counts: Vec<(&'static str, usize)>,
     sample_rate_khz: String,
     duration_min: String,
+    generative: Option<GenerativeSummary>,
     cards: Vec<Card>,
     version: &'static str,
 }
@@ -463,6 +474,7 @@ where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str + Sync,
 {
+    let generative = GenerativeSummary::for_provider(&session.provider)?;
     let rows: Vec<QcRow> = collect_qc_rows(session)
         .into_iter()
         .filter(|r| r.n_spikes > 0)
@@ -536,6 +548,7 @@ where
         duration_min: format_metric(
             session.provider.session_span().duration_samples() as f32 / sr / 60.0,
         ),
+        generative,
         cards,
         version: env!("CARGO_PKG_VERSION"),
     }
@@ -554,6 +567,7 @@ where
     P: DataProvider,
     F: Fn(&P::Label) -> &'static str + Sync,
 {
+    session.ensure_export_path(path)?;
     let html = render_report(session, label_str, filter)?;
     std::fs::write(path, &html).with_context(|| format!("write {}", path.display()))?;
     Ok(html.matches("<section id=\"cluster-").count())
@@ -728,6 +742,7 @@ mod tests {
         let label = |l: &u8| if *l == 1 { "good" } else { "unsorted" };
 
         let html = render_report(&s, label, &ReportFilter::default()).unwrap();
+        assert!(!html.contains("ambiguity_rate"));
         assert_eq!(
             html.matches("<section id=\"cluster-").count(),
             2,
@@ -778,7 +793,7 @@ mod tests {
         assert!(wf.contains(r#"class="wf peak">ch 2<"#) && wf.contains(r#"class="wf">ch 5<"#));
         // At 1 kHz, 1 ms and 1 s hit their geometric bins; 100 s is out of range.
         let t = [0, 1, 1001, 101_001].map(SampleIndex);
-        let log = svg_log_isi(&t, 1000.0, 1.5);
+        let log = svg_log_isi(&t, SpikeSegments::default(), 1000.0, 1.5);
         assert_eq!(log.matches("<rect").count(), 2);
         assert!(log.contains(r#"<rect x="33.0""#) && log.contains(r#"<rect x="186.0""#));
         let many: Vec<SampleIndex> = (0..10_000).map(SampleIndex).collect();

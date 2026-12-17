@@ -45,6 +45,39 @@ fn sample_indices(n: usize) -> Vec<usize> {
         .collect()
 }
 
+pub(crate) fn input_high_passed(p: &impl DataProvider) -> Option<bool> {
+    // Janus exposes spike-band voltage without a single backing raw file.
+    #[cfg(feature = "native")]
+    if p.generative().is_some() {
+        return Some(true);
+    }
+    p.raw_file().map(|r| r.hp_filtered)
+}
+
+/// Only complete windows are eligible for prefetch. Adjacent display segments
+/// are not contiguous recordings, even when the trace can read across the join.
+pub(crate) fn snippet_requests(
+    p: &impl DataProvider,
+    before: usize,
+    len: u32,
+) -> impl Fn(SampleIndex) -> Option<(SampleIndex, u32)> + '_ {
+    let n_samples = p.n_samples().0;
+    #[cfg(feature = "native")]
+    let model = p.generative();
+    move |time| {
+        let start = SampleIndex(time.0.checked_sub(before as u64)?);
+        let stop = start.0.checked_add(u64::from(len))?;
+        #[cfg(feature = "native")]
+        if let Some(model) = model {
+            let segment = model.segment_at(start)?;
+            if stop > segment.start_sample + segment.n_samples {
+                return None;
+            }
+        }
+        (stop <= n_samples).then_some((start, len))
+    }
+}
+
 pub fn measure<P: DataProvider>(session: &Session<P>, c: ClusterId) -> Result<RawWaveform, String> {
     let p = &session.provider;
     if let Some((pre, post)) = p.stored_snippet_window() {
@@ -85,14 +118,8 @@ pub fn measure<P: DataProvider>(session: &Session<P>, c: ClusterId) -> Result<Ra
         return Err("raw waveform window exceeds the bounded trace-element budget".into());
     }
     let baseline = (before / 2).max(1);
-    let windows: Vec<_> = indices
-        .iter()
-        .filter_map(|&i| {
-            let start = times[i].0.checked_sub(before as u64)?;
-            (start.checked_add(len as u64)? <= p.n_samples().0)
-                .then_some((SampleIndex(start), len as u32))
-        })
-        .collect();
+    let request = snippet_requests(p, before, len as u32);
+    let windows: Vec<_> = indices.iter().filter_map(|&i| request(times[i])).collect();
     p.prefetch(&windows);
     let d = channels.len();
     let mut sums = [vec![0.0_f64; len * d], vec![0.0_f64; len * d]];
@@ -167,8 +194,21 @@ pub fn measure<P: DataProvider>(session: &Session<P>, c: ClusterId) -> Result<Ra
         snr,
         early_late_cos,
         shape: waveform_landmarks(&waveform, sr),
-        input_high_passed: p.raw_file().map(|r| r.hp_filtered),
+        input_high_passed: input_high_passed(p),
     })
+}
+
+#[cfg(all(test, feature = "native"))]
+#[path = "../../sorrel-io/tests/support/janus.rs"]
+pub(crate) mod janus_fixture;
+
+#[cfg(all(test, feature = "native"))]
+pub(crate) fn janus_session() -> (tempfile::TempDir, Session<sorrel_io::JanusBundleProvider>) {
+    let dir = tempfile::tempdir().unwrap();
+    janus_fixture::write_bundle(dir.path());
+    let mut session = crate::open::open_janus(dir.path()).unwrap();
+    crate::open::seed_janus(&mut session).unwrap();
+    (dir, session)
 }
 
 #[cfg(test)]
@@ -254,6 +294,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn janus_probe_uses_only_complete_spike_band_windows() {
+        let (_dir, session) = janus_session();
+        let query = crate::probe::parse("waveform 0").unwrap();
+        let line =
+            crate::probe::run(&session, &mut crate::Handles::default(), &[], None, &query).unwrap();
+        assert!(line.contains("hp_input true: windows 3/5 "), "{line}");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn janus_windows_can_touch_but_not_cross_the_join() {
+        let (_dir, session) = janus_session();
+        let p = &session.provider;
+        let request = snippet_requests(p, 1, 3);
+        assert_eq!(request(SampleIndex(8190)), Some((SampleIndex(8189), 3)));
+        assert_eq!(request(SampleIndex(8191)), None);
+        assert_eq!(request(SampleIndex(8192)), None);
+        assert_eq!(request(SampleIndex(8193)), Some((SampleIndex(8192), 3)));
+        assert!(p.generative().unwrap().segment_at(p.n_samples()).is_none());
+    }
+
     #[test]
     fn waveform_follows_membership_after_split_not_the_parent_template() {
         let mut s = Session::in_memory(raw());
@@ -267,6 +330,7 @@ mod tests {
         let a = measure(&s, ClusterId(0)).unwrap();
         let b = measure(&s, ClusterId(1)).unwrap();
         assert_eq!((a.used, b.used), (10, 10));
+        assert_eq!(a.input_high_passed, None);
         assert_eq!((a.peak_channel, b.peak_channel), (0, 1));
         assert!(a.snr > 5.0 && b.snr > 5.0);
         assert!(a.early_late_cos > 0.95 && b.early_late_cos > 0.95);

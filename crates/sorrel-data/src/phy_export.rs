@@ -1,10 +1,12 @@
 //! Write the curated session as a complete phy template-gui directory.
 //!
-//! Two paths, picked by [`DataProvider::phy_dir`]:
+//! Paths, picked by the provider's capabilities:
 //! - **phy/Kilosort source**: its `*.npy`/`*.tsv`/`*.csv` files, as the sort
 //!   left them (`sorrel_io::RootView`), are copied byte for byte; only the
 //!   curation (`spike_clusters.npy`, `cluster_group.tsv`) and `params.py`
 //!   are rewritten.
+//! - **Janus**: fitted, rendered template versions and relative amplitudes
+//!   in Sorrel spike order, with concatenated spike-band traces.
 //! - **any other backend** (SortingAnalyzer, NWB, rez): the arrays phy
 //!   requires are written from memory, with one mean template per cluster
 //!   computed from the raw trace, the way SpikeInterface's `export_to_phy`
@@ -59,6 +61,15 @@ where
     F: Fn(&P::Label) -> &'static str,
 {
     let provider = &session.provider;
+    if provider.generative().is_some() {
+        session.ensure_export_path(out)?;
+        // All writers stage files by name. Don't follow pre-existing links
+        // from the export directory back into the mapped bundle.
+        ensure!(
+            !out.exists() || std::fs::read_dir(out)?.next().is_none(),
+            "export Janus into a new or empty phy directory"
+        );
+    }
     ensure!(
         provider.n_channels() > 0,
         "cannot export phy without channels; for a units-only NWB, pair a raw NWB with --dat"
@@ -112,11 +123,12 @@ where
         log::warn!("no raw samples to reference; phy will open without traces");
         ("[]".to_owned(), TraceDtype::I16, 0)
     };
-    let hp_filtered = if raw.as_ref().is_some_and(|r| r.hp_filtered) {
-        "True"
-    } else {
-        "False"
-    };
+    let hp_filtered =
+        if provider.generative().is_some() || raw.as_ref().is_some_and(|r| r.hp_filtered) {
+            "True"
+        } else {
+            "False"
+        };
     let params = format!(
         "dat_path = {dat_path}\nn_channels_dat = {}\ndtype = '{}'\noffset = {offset}\n\
          sample_rate = {:?}\nhp_filtered = {hp_filtered}\n",
@@ -154,11 +166,36 @@ fn write_arrays<P: DataProvider + HasGeometry>(session: &Session<P>, out: &Path)
     );
     let times: Vec<u64> = index.all_spike_times().iter().map(|t| t.0).collect();
     write_1d_u64_atomic(&out.join("spike_times.npy"), &times)?;
-    // One template per cluster, so a spike's template is its cluster.
-    let clusters: Vec<u32> = index.spike_clusters().iter().map(|c| c.0).collect();
-    write_1d_u32_atomic(&out.join("spike_templates.npy"), &clusters)?;
-    let (templates, shape) = mean_templates(session)?;
-    write_f32_atomic(&out.join("templates.npy"), &shape, &templates)?;
+    if let Some(model) = session.provider.generative() {
+        let (versions, samples, channels) = index.template_shape();
+        ensure!(
+            versions == model.template_versions().len()
+                && samples == model.template_window().n_samples
+                && index.spike_templates_global().len() == times.len()
+                && index.spike_amplitudes_global().len() == times.len(),
+            "run seed_janus before exporting fitted templates"
+        );
+        write_1d_u32_atomic(
+            &out.join("spike_templates.npy"),
+            index.spike_templates_global(),
+        )?;
+        write_f32_atomic(
+            &out.join("templates.npy"),
+            &[versions, samples, channels],
+            index.template_waveforms(),
+        )?;
+        write_f32_atomic(
+            &out.join("amplitudes.npy"),
+            &[times.len()],
+            index.spike_amplitudes_global(),
+        )?;
+    } else {
+        // One template per cluster, so a spike's template is its cluster.
+        let clusters: Vec<u32> = index.spike_clusters().iter().map(|c| c.0).collect();
+        write_1d_u32_atomic(&out.join("spike_templates.npy"), &clusters)?;
+        let (templates, shape) = mean_templates(session)?;
+        write_f32_atomic(&out.join("templates.npy"), &shape, &templates)?;
+    }
 
     // Templates span every raw-dat row in order, and `HasGeometry` indexes
     // positions and shanks by raw-dat row, so phy's channel map is identity.

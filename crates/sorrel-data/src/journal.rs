@@ -47,7 +47,7 @@ pub enum Record {
 
 /// Hash of one encoded record, chained into the node keys that
 /// [`Session::version`](crate::Session::version) reports.
-pub(crate) fn record_hash(parent_key: u64, rec: &Record) -> u64 {
+pub(crate) fn record_hash(parent_key: u64, rec: &impl Serialize) -> u64 {
     let mut h = Xxh3::new();
     h.update(&parent_key.to_le_bytes());
     h.update(&rmp_serde::to_vec(rec).unwrap_or_default());
@@ -140,6 +140,9 @@ impl JournalBackend for InMemoryJournal {
 #[derive(Debug)]
 enum Storage {
     Memory(InMemoryJournal),
+    /// Bundle history is local to the session. Only an explicit v1 save writes to disk.
+    #[cfg(feature = "native")]
+    Bundle(InMemoryJournal, std::sync::Arc<crate::bundle::BundleSource>),
     #[cfg(feature = "native")]
     Disk(disk::DiskJournal),
 }
@@ -159,9 +162,36 @@ impl Journal {
         InMemoryJournal::new(dataset_hash, n_clusters).into()
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn bundle(root: &Path, baseline: u64, n_clusters: u32) -> Result<Self> {
+        Ok(Self(Storage::Bundle(
+            InMemoryJournal::new(baseline, n_clusters),
+            crate::bundle::BundleSource::open(root)?,
+        )))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn bundle_root(&self) -> Option<&Path> {
+        match &self.0 {
+            Storage::Bundle(_, source) => Some(source.root()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn open_bundle_log(&self) -> Result<crate::bundle::BundleJournal> {
+        let Storage::Bundle(_, source) = &self.0 else {
+            anyhow::bail!("use open_janus to seed a bundle");
+        };
+        source.verify()?;
+        crate::bundle::BundleJournal::load(source.clone())
+    }
+
     fn backend(&self) -> &dyn JournalBackend {
         match &self.0 {
             Storage::Memory(journal) => journal,
+            #[cfg(feature = "native")]
+            Storage::Bundle(journal, _) => journal,
             #[cfg(feature = "native")]
             Storage::Disk(journal) => journal,
         }
@@ -183,8 +213,22 @@ impl Journal {
         match &mut self.0 {
             Storage::Memory(journal) => journal.append(rec),
             #[cfg(feature = "native")]
+            Storage::Bundle(journal, _) => journal.append(rec),
+            #[cfg(feature = "native")]
             Storage::Disk(journal) => journal.append(rec),
         }
+    }
+
+    /// Validate both encodings before publishing either half of a live refit.
+    #[cfg(feature = "native")]
+    pub(crate) fn append_bundle_pair(&mut self, request: &Record, patch: &Record) -> Result<()> {
+        let Storage::Bundle(journal, _) = &mut self.0 else {
+            anyhow::bail!("not a Janus bundle");
+        };
+        journal
+            .records
+            .extend([encode_record(request)?, encode_record(patch)?]);
+        Ok(())
     }
 
     pub fn replay(&self) -> Result<Vec<Record>> {
@@ -210,6 +254,8 @@ impl Journal {
     pub fn disk_path(&self) -> Option<&Path> {
         match &self.0 {
             Storage::Memory(_) => None,
+            #[cfg(feature = "native")]
+            Storage::Bundle(..) => None,
             #[cfg(feature = "native")]
             Storage::Disk(journal) => Some(journal.path()),
         }

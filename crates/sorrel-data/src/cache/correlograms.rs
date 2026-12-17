@@ -1,6 +1,8 @@
+use crate::quality_ext::{pair_histogram, segment_breaks};
 use crate::session::Session;
 use rkyv::{Archive, Deserialize, Serialize};
 use sorrel_cache::{CacheKey, CacheStore, Fingerprint};
+use sorrel_compute::refractory::SpikeSegments;
 use sorrel_compute::{auto_correlogram, cross_correlogram};
 use sorrel_io::{ClusterId, DataProvider, SampleIndex};
 
@@ -62,21 +64,38 @@ pub fn acg_or_compute<P: DataProvider>(
     bin_size_samples: u32,
     window_samples: u32,
 ) -> Vec<u32> {
-    acg_or_compute_with(
+    let breaks = segment_breaks(&session.provider, session.spike_times(cluster));
+    cluster_acg(
         session,
         cluster,
         bin_size_samples,
         window_samples,
-        auto_correlogram,
+        true,
+        SpikeSegments(&breaks),
     )
 }
 
-pub(crate) fn acg_uncached(times: &[SampleIndex], bin: u32, window: u32) -> Vec<u32> {
+pub(crate) fn cluster_acg<P: DataProvider>(
+    session: &Session<P>,
+    cluster: ClusterId,
+    bin: u32,
+    window: u32,
+    use_cache: bool,
+    segments: SpikeSegments<'_>,
+) -> Vec<u32> {
+    // The disk cache keys only the continuous train. Never reuse that
+    // histogram for independent recordings joined on a display clock.
+    if use_cache && segments.0.is_empty() {
+        return acg_or_compute_with(session, cluster, bin, window, auto_correlogram);
+    }
+    let times = session.spike_times(cluster);
     let bins = histogram_bins(window, bin);
     if times.is_empty() || bins == 0 {
         Vec::new()
     } else {
-        auto_correlogram(times, u64::from(window), bins)
+        pair_histogram(times, segments, |train| {
+            auto_correlogram(train, u64::from(window), bins)
+        })
     }
 }
 
@@ -160,6 +179,29 @@ where
     let bins = histogram_bins(window_samples, bin_size_samples);
     if bins == 0 {
         return Vec::new();
+    }
+
+    // The usual cache fingerprints only the trains, not their boundaries.
+    if let Some(model) = session
+        .provider
+        .generative()
+        .filter(|m| m.segments().len() > 1)
+    {
+        let mut counts = vec![0u32; bins];
+        let (mut a, mut b) = (times_a, times_b);
+        for segment in model.segments() {
+            let end = segment.start_sample + segment.n_samples;
+            let (left, rest_a) = a.split_at(a.partition_point(|t| t.0 < end));
+            let (right, rest_b) = b.split_at(b.partition_point(|t| t.0 < end));
+            if !left.is_empty() && !right.is_empty() {
+                let part = compute(left, right, u64::from(window_samples), bins);
+                for (total, count) in counts.iter_mut().zip(part) {
+                    *total = total.saturating_add(count);
+                }
+            }
+            (a, b) = (rest_a, rest_b);
+        }
+        return counts;
     }
 
     let key = ccg_key(

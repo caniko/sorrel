@@ -4,6 +4,29 @@ use sorrel_io::{SampleIndex, SessionSpan, SpanSource};
 
 use crate::{linalg::ln_gamma, RefractoryParams};
 
+/// Interior split indices of a sorted spike train from independent recordings.
+/// Only pair calculations split here; sample coordinates and exposure stay intact.
+#[derive(Clone, Copy, Default)]
+pub struct SpikeSegments<'a>(pub &'a [usize]);
+
+impl<'a> SpikeSegments<'a> {
+    pub fn trains(self, times: &'a [SampleIndex]) -> impl Iterator<Item = &'a [SampleIndex]> {
+        let mut start = 0;
+        self.0.iter().copied().chain([times.len()]).map(move |end| {
+            let train = &times[start..end];
+            start = end;
+            train
+        })
+    }
+
+    pub fn exposure(self, span: &'a SessionSpan) -> RefractoryExposure<'a> {
+        RefractoryExposure {
+            segments: self,
+            ..span.into()
+        }
+    }
+}
+
 /// Exposure for refractory metrics. A sample count or trace span uses the
 /// legacy continuous-window models. Other spans use recorded sample pairs.
 /// Callers must pass sorted spike times already restricted to the exposure.
@@ -11,6 +34,7 @@ use crate::{linalg::ln_gamma, RefractoryParams};
 pub struct RefractoryExposure<'a> {
     pub(crate) samples: u64,
     pub(crate) recorded: Option<&'a SessionSpan>,
+    pub(crate) segments: SpikeSegments<'a>,
 }
 
 impl From<u64> for RefractoryExposure<'_> {
@@ -18,6 +42,7 @@ impl From<u64> for RefractoryExposure<'_> {
         Self {
             samples,
             recorded: None,
+            segments: SpikeSegments::default(),
         }
     }
 }
@@ -27,6 +52,7 @@ impl<'a> From<&'a SessionSpan> for RefractoryExposure<'a> {
         Self {
             samples: span.recorded_samples(),
             recorded: (span.source != SpanSource::Trace).then_some(span),
+            segments: SpikeSegments::default(),
         }
     }
 }
@@ -231,7 +257,7 @@ fn compute_evidence(
         .unzip();
     let fixed_ratio = ratio(fixed);
     let fixed = if fixed_ratio > 0.0 { fixed } else { 0 };
-    let (counts, fixed_count) = violation_counts(times, &edges, fixed);
+    let (counts, fixed_count) = violation_counts(exposure.segments.trains(times), &edges, fixed);
     let srp = if edges.is_empty() {
         NO_SRP
     } else {
@@ -276,7 +302,11 @@ fn compute_evidence(
 /// Bucket by the first right edge above the lag, then prefix-sum. This is
 /// O(N + pairs) for the bounded sweep (at most 1000 edges, ~10 comparisons
 /// per pair), with no allocation proportional to the largest lag in samples.
-fn violation_counts(times: &[SampleIndex], edges: &[u64], fixed: u64) -> (Vec<u64>, u64) {
+fn violation_counts<'a>(
+    trains: impl Iterator<Item = &'a [SampleIndex]>,
+    edges: &[u64],
+    fixed: u64,
+) -> (Vec<u64>, u64) {
     let mut bins = vec![0_u64; edges.len()];
     let mut fixed_count = 0_u64;
     let sweep_max = edges.last().copied().unwrap_or(0);
@@ -284,28 +314,30 @@ fn violation_counts(times: &[SampleIndex], edges: &[u64], fixed: u64) -> (Vec<u6
     if max_lag <= 1 {
         return (bins, 0);
     }
-    let mut i = 0;
-    while i < times.len() {
-        let t = times[i].0;
-        let mut j = i + 1;
-        while j < times.len() && times[j].0 == t {
-            j += 1;
+    for times in trains {
+        let mut i = 0;
+        while i < times.len() {
+            let t = times[i].0;
+            let mut j = i + 1;
+            while j < times.len() && times[j].0 == t {
+                j += 1;
+            }
+            let multiplicity = (j - i) as u64;
+            for later in &times[j..] {
+                let lag = later.0 - t;
+                if lag >= max_lag {
+                    break;
+                }
+                if lag < fixed {
+                    fixed_count = fixed_count.saturating_add(multiplicity);
+                }
+                if lag < sweep_max {
+                    let k = edges.partition_point(|&edge| edge <= lag);
+                    bins[k] = bins[k].saturating_add(multiplicity);
+                }
+            }
+            i = j;
         }
-        let multiplicity = (j - i) as u64;
-        for later in &times[j..] {
-            let lag = later.0 - t;
-            if lag >= max_lag {
-                break;
-            }
-            if lag < fixed {
-                fixed_count = fixed_count.saturating_add(multiplicity);
-            }
-            if lag < sweep_max {
-                let k = edges.partition_point(|&edge| edge <= lag);
-                bins[k] = bins[k].saturating_add(multiplicity);
-            }
-        }
-        i = j;
     }
     let mut cumulative = 0_u64;
     for count in &mut bins {
@@ -627,7 +659,7 @@ mod tests {
                 assert!(srp.min_contamination.is_nan() && srp.rp_ms.is_nan());
             }
             let (c, edge, v, confidence) = cell;
-            let (counts, _) = violation_counts(&times, &[edge], 0);
+            let (counts, _) = violation_counts(std::iter::once(times.as_slice()), &[edge], 0);
             assert_eq!(counts, [v]);
             let lambda = expected_violations(n as f64, edge as f64 / total as f64, c);
             assert!((poisson_confidence(v, lambda) - confidence).abs() < 1e-10);
@@ -638,7 +670,7 @@ mod tests {
     fn count_all_positive_lags_strictly_inside_window() {
         let times = [0, 0, 1, 2, 4].map(SampleIndex);
         assert_eq!(
-            violation_counts(&times, &[1, 2, 3, 4, 5], 3),
+            violation_counts(std::iter::once(times.as_slice()), &[1, 2, 3, 4, 5], 3),
             (vec![0, 3, 6, 7, 9], 6)
         );
     }
@@ -669,7 +701,7 @@ mod tests {
             for edges in [&[][..], &[1, 2, 3], &[2, 4, 9, 20, 501]] {
                 for fixed in [0, 1, 2, 3, 25, 512] {
                     assert_eq!(
-                        violation_counts(&spikes, edges, fixed),
+                        violation_counts(std::iter::once(spikes.as_slice()), edges, fixed),
                         (
                             edges.iter().map(|&edge| count(edge)).collect(),
                             count(fixed)

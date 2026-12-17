@@ -16,6 +16,8 @@ pub enum Backend {
     Ks4Rez,
     /// Neuralynx `.ntt` file containing stored tetrode spikes.
     Neuralynx,
+    /// Janus generative sorting bundle (`janus-bundle/v1`).
+    Janus,
 }
 
 pub fn is_ntt_path(path: &Path) -> bool {
@@ -77,9 +79,16 @@ pub fn detect_backend(root: &Path) -> Result<Backend> {
             path.display()
         );
     }
+    if std::fs::read(root.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|manifest| manifest["schema"] == crate::janus::SCHEMA)
+    {
+        return Ok(Backend::Janus);
+    }
     bail!(
         "could not detect a supported backend in {} \
-         (looked for kilosort outputs and a SortingAnalyzer folder)",
+         (looked for kilosort outputs, a SortingAnalyzer folder and a Janus bundle)",
         root.display()
     );
 }
@@ -122,12 +131,34 @@ pub fn detect_sorter(root: &Path, backend: Backend) -> Option<String> {
         Backend::Ks4Rez => log_name().or_else(|| Some("kilosort".into())),
         Backend::Nwb => log_name().or_else(|| Some("nwb".into())),
         Backend::Neuralynx => None,
+        Backend::Janus => Some("janus".into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn janus_requires_schema_and_yields_to_classical_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = root.join("manifest.json");
+        std::fs::write(&manifest, br#"{"schema":"other"}"#).unwrap();
+        assert!(detect_backend(root).is_err());
+        std::fs::write(&manifest, br#"{"schema":"janus-bundle/v1","extra":1}"#).unwrap();
+        assert_eq!(detect_backend(root).unwrap(), Backend::Janus);
+        assert_eq!(
+            detect_sorter(root, Backend::Janus).as_deref(),
+            Some("janus")
+        );
+        std::fs::write(root.join("binary.json"), b"{}").unwrap();
+        std::fs::create_dir(root.join("sorting")).unwrap();
+        assert_eq!(detect_backend(root).unwrap(), Backend::SortingAnalyzer);
+        std::fs::write(root.join("spike_times.npy"), b"").unwrap();
+        std::fs::write(root.join("spike_clusters.npy"), b"").unwrap();
+        assert_eq!(detect_backend(root).unwrap(), Backend::Kilosort);
+    }
 
     #[test]
     fn neuralynx_files_are_leaves() {

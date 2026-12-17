@@ -10,6 +10,11 @@ In-process (no window), for notebooks and pipelines::
     s.set_label(3, "good"); s.merge([4, 5], 6) # journaled, undoable
     s.save()                                   # phy files + curation.json
 
+    b = sorrel.open_bundle("my_run/bundle")   # Janus v1, no GUI
+    b.events()                                 # current fit, in wire order
+    b.apply_command("LabelUnit", unit_idx=0, label="good")
+    b.save_journal()                           # v1 JSONL journal and note mirrors
+
 GUI (subprocess, blocks until the window closes; with a sorrel window
 already open, the dataset becomes a new tab there and the call returns)::
 
@@ -30,18 +35,20 @@ import shutil
 import sysconfig
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from . import _native
 
 __version__ = _native.version()
 __all__ = [
+    "BundleSession",
     "Session",
     "export_phy",
     "inspect_phy",
     "launch",
     "open",
     "open_analyzer",
+    "open_bundle",
     "open_phy",
     "read_curation",
 ]
@@ -171,6 +178,147 @@ class Session:
         Needs the native module built with the default ``phy-export``
         feature. Returns the directory."""
         return self._n.export_phy(os.fspath(out_dir), copy_raw)
+
+
+class BundleSession:
+    """A Janus v1 bundle and its in-memory edits. Use :func:`open_bundle`."""
+
+    def __init__(self, path: str | os.PathLike):
+        self._n = _native.BundleSession.open(os.fspath(path))
+        self._refit_handler: Callable[[str], str] | None = None
+
+    def events(self) -> list[dict[str, Any]]:
+        """Active fits in (segment_id, sample_index, event_id) order."""
+        return json.loads(self._n.events_json())
+
+    def template_versions(self) -> list[dict[str, Any]]:
+        return json.loads(self._n.template_versions_json())
+
+    def templates(self) -> list[list[list[float]]]:
+        """Fitted spline coefficients indexed by version, knot, channel."""
+        return self._n.templates()
+
+    def components(self) -> list[dict[str, Any]]:
+        """Component evidence, including the current selected_alternative_idx."""
+        return json.loads(self._n.components_json())
+
+    def alternatives(self, component_id: int) -> list[dict[str, Any]]:
+        return json.loads(self._n.alternatives_json(component_id))
+
+    def notes(self) -> list[dict[str, Any]]:
+        return json.loads(self._n.notes_json())
+
+    def suggest(self) -> dict[str, list[dict[str, Any]]]:
+        return {"generative": json.loads(self._n.suggest_json())}
+
+    def journal(self) -> list[dict[str, Any]]:
+        """Applied v1 records, including the journal read at open."""
+        return json.loads(self._n.journal_json())
+
+    def labels(self) -> dict[int, str]:
+        """Labels keyed by external unit_idx, including sparse split IDs."""
+        return self._n.labels()
+
+    def pending_requests(self) -> list[dict[str, Any]]:
+        """Applied physical requests still awaiting a refit patch."""
+        return json.loads(self._n.pending_requests_json())
+
+    def set_refit_handler(
+        self, fn: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    ) -> None:
+        """Replace the refitter with a synchronous params -> patch callback, or detach."""
+        if fn is not None and not callable(fn):
+            raise TypeError("refit handler must be callable or None")
+        self._n.disconnect_refit()
+        if fn is None:
+            self._refit_handler = None
+            return
+
+        def invoke(params: str) -> str:
+            patch = fn(json.loads(params))
+            if not isinstance(patch, dict):
+                raise TypeError("refit handler must return a patch dict")
+            return json.dumps(patch, allow_nan=False)
+
+        self._refit_handler = invoke
+
+    def connect_refit(
+        self,
+        *,
+        refit_cmd: str | None = None,
+        refit_socket: str | os.PathLike | None = None,
+    ) -> None:
+        """Replace the refitter after a successful command or Unix socket health check."""
+        self._n.connect_refit(
+            refit_cmd, None if refit_socket is None else os.fspath(refit_socket)
+        )
+        self._refit_handler = None
+
+    def refit_window(
+        self,
+        segment_id: int,
+        t_start: int,
+        t_stop: int,
+        *,
+        pinned_events: Sequence[dict[str, int]] = (),
+        forbidden_event_ids: Sequence[int] = (),
+        rescue_hints: Sequence[dict[str, int | None]] = (),
+        active_unit_idxs: Sequence[int] | None = None,
+        component_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Refit [t_start, t_stop) in segment-local samples (max 200 ms).
+
+        Apply the validated patch in memory and return it as a dict.
+        """
+        params = dict(
+            segment_id=segment_id, t_start=t_start, t_stop=t_stop,
+            pinned_events=pinned_events, forbidden_event_ids=forbidden_event_ids,
+            rescue_hints=rescue_hints, active_unit_idxs=active_unit_idxs,
+            component_id=component_id,
+        )
+        return json.loads(self._n.refit_window_json(
+            json.dumps(params, allow_nan=False), self._refit_handler
+        ))
+
+    def apply_command(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        author: str | None = None,
+        **kwargs: Any,
+    ) -> int:
+        """Apply one v1 command in memory; return the new state version."""
+        if payload is None:
+            payload = kwargs
+        elif kwargs:
+            payload = dict(**payload, **kwargs)
+        return self._n.apply_command(
+            kind, json.dumps(payload, allow_nan=False), author, self._refit_handler
+        )
+
+    def undo(self) -> int:
+        return self._n.undo()
+
+    def redo(self) -> int:
+        return self._n.redo()
+
+    def save_journal(self) -> str:
+        """Save the applied records and return the path to curation_journal.jsonl."""
+        return self._n.save_journal()
+
+
+def open_bundle(
+    path: str | os.PathLike,
+    *,
+    refit_cmd: str | None = None,
+    refit_socket: str | os.PathLike | None = None,
+) -> BundleSession:
+    """Replay a Janus bundle. Only an explicit command or socket starts refit I/O."""
+    session = BundleSession(path)
+    if refit_cmd is not None or refit_socket is not None:
+        session.connect_refit(refit_cmd=refit_cmd, refit_socket=refit_socket)
+    return session
 
 
 def read_curation(path: str | os.PathLike) -> dict[str, Any] | list[dict[str, Any]]:

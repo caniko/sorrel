@@ -8,13 +8,15 @@
 #[cfg(feature = "native")]
 use crate::brief::ACG_EDGES;
 #[cfg(feature = "native")]
-use crate::cache::correlograms::{acg_or_compute, ccg_or_compute};
+use crate::cache::correlograms::{ccg_or_compute, cluster_acg};
 #[cfg(feature = "native")]
 use crate::evaluate::{
     ccg_z, eval_merge, merge_edges, qm, qn, render_merge, unit_stats_with, Handles, UnitStats,
 };
 #[cfg(feature = "native")]
 use crate::proposers::{cluster_feature_space, cluster_globals, core_split, kmeans_split};
+#[cfg(feature = "native")]
+use crate::quality_ext::segment_breaks;
 #[cfg(feature = "native")]
 use crate::refractory::RefractoryWindows;
 #[cfg(feature = "native")]
@@ -23,6 +25,8 @@ use crate::session::Session;
 use crate::suggest::MergeCandidate;
 #[cfg(feature = "native")]
 use sorrel_compute::epochs::stable_epochs;
+#[cfg(feature = "native")]
+use sorrel_compute::refractory::SpikeSegments;
 #[cfg(feature = "native")]
 use sorrel_compute::{
     burst_index, gmm_split_proposal, log_bins, mean_amplitude, sax, RefractoryExposure,
@@ -258,17 +262,20 @@ pub fn run<P: DataProvider>(
     match q {
         Query::Acg { c, win, bin } => {
             let c = cl(session, *c)?;
+            let times = times(c);
             let span = session.unit_span(c);
-            let exposure = if span.source == SpanSource::Trace {
+            let breaks = segment_breaks(&session.provider, times);
+            let segments = SpikeSegments(&breaks);
+            let exposure = if breaks.is_empty() && span.source == SpanSource::Trace {
                 RefractoryExposure::from(span.duration_samples().max(1))
             } else {
-                RefractoryExposure::from(&span)
+                segments.exposure(&span)
             };
             let (b, w) = (samples(*bin).max(1), samples(*win));
-            let h = acg_or_compute(session, c, b, w);
+            let h = cluster_acg(session, c, b, w, true, segments);
             Ok(acg_text(
                 c.0,
-                &span.metric_spikes(times(c)),
+                &span.metric_spikes(times),
                 sr,
                 exposure,
                 &h,
@@ -936,6 +943,17 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn janus_acg_excludes_pairs_across_recordings() {
+        let (_dir, session) = crate::raw_waveform::janus_session();
+        let query = parse("acg 0 win=250 bin=50").unwrap();
+        let text = run(&session, &mut Handles::default(), &[], None, &query).unwrap();
+        assert_eq!(field(&text, "n"), 5.0, "{text}");
+        assert_eq!(field(&text, "rpc"), 0.0, "{text}");
+        // Exclude the 3-sample join but keep the 3072, 4093 and 4096 sample lags.
+        assert!(text.ends_with("rate Hz bins 0..5: 0,0,0,4,8"), "{text}");
     }
 
     #[test]

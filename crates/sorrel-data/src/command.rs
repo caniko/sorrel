@@ -12,6 +12,34 @@ pub enum PhyLabelOp {
     SetNoise = 3,
 }
 
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandClass {
+    Topological,
+    Physical,
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateMode {
+    SingleUnit,
+    Superposition,
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "target_kind", content = "target_id", rename_all = "snake_case")]
+pub enum NoteTarget {
+    Unit(i32),
+    Component(i64),
+    Event(i64),
+}
+
+#[cfg(feature = "native")]
+pub use sorrel_io::GenerativeEvent;
+
 /// How a unit created inside sorrel was made. Closed: exactly three.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Method {
@@ -196,6 +224,67 @@ pub enum CurationCommand {
     /// Insert detected spikes into existing clusters (rescue). Everything is
     /// precomputed so replay never re-detects. Appended after `Tag`.
     AddSpikes(SpikeBatch),
+
+    // Janus v1. Keep the Phy variants and their MessagePack layout unchanged.
+    #[cfg(feature = "native")]
+    LabelUnit {
+        unit_idx: i32,
+        label: PhyLabelOp,
+    },
+    #[cfg(feature = "native")]
+    MergeUnits {
+        source_unit_idxs: Vec<i32>,
+        target_unit_idx: i32,
+    },
+    #[cfg(feature = "native")]
+    SplitUnit {
+        source_unit_idx: i32,
+        event_ids: Vec<i64>,
+        new_unit_idx: i32,
+    },
+    #[cfg(feature = "native")]
+    SelectAlternative {
+        component_id: i64,
+        alt_idx: usize,
+    },
+    #[cfg(feature = "native")]
+    ResolveDuplicate {
+        component_id: i64,
+        keep_event_ids: Vec<i64>,
+        drop_event_ids: Vec<i64>,
+        mode: DuplicateMode,
+    },
+    #[cfg(feature = "native")]
+    SetNote {
+        target: NoteTarget,
+        text: String,
+    },
+    #[cfg(feature = "native")]
+    PromoteAbstention {
+        component_id: i64,
+        rejected_seed_id: i64,
+        target_unit_idx: i32,
+    },
+    #[cfg(feature = "native")]
+    RequestRescueSpike {
+        segment_id: u32,
+        sample_index: i64,
+        channel_hint: Option<u32>,
+        target_unit_idx: i32,
+    },
+    #[cfg(feature = "native")]
+    RequestDeleteEvent {
+        event_id: i64,
+    },
+    #[cfg(feature = "native")]
+    ApplyRefitPatch {
+        refit_id: String,
+        component_id: Option<i64>,
+        replaced_event_ids: Vec<i64>,
+        new_events: Vec<GenerativeEvent>,
+        new_residual_l2: f64,
+        patch_sha256: String,
+    },
 }
 
 /// Payload of [`CurationCommand::AddSpikes`]: `n = times.len()` new spikes.
@@ -218,9 +307,48 @@ pub struct SpikeBatch {
     pub attributes: Vec<(String, u32, Vec<f32>)>,
 }
 
+#[cfg(feature = "native")]
+fn unit_cluster(idx: i32) -> Option<ClusterId> {
+    u32::try_from(idx).ok().map(ClusterId)
+}
+
 impl CurationCommand {
-    /// Forward operations have a "primary" cluster used for cursor focus.
-    /// `Undo`/`Redo` don't: callers must avoid this method on those variants.
+    #[cfg(feature = "native")]
+    pub fn class(&self) -> CommandClass {
+        match self {
+            Self::PromoteAbstention { .. }
+            | Self::RequestRescueSpike { .. }
+            | Self::RequestDeleteEvent { .. }
+            | Self::ApplyRefitPatch { .. }
+            | Self::AddSpikes(_) => CommandClass::Physical,
+            Self::Batch { children }
+                if children.iter().any(|c| c.class() == CommandClass::Physical) =>
+            {
+                CommandClass::Physical
+            }
+            _ => CommandClass::Topological,
+        }
+    }
+
+    /// A v1 operation, never a Phy edit, batch or history move.
+    #[cfg(feature = "native")]
+    pub fn is_bundle_command(&self) -> bool {
+        matches!(
+            self,
+            Self::LabelUnit { .. }
+                | Self::MergeUnits { .. }
+                | Self::SplitUnit { .. }
+                | Self::SelectAlternative { .. }
+                | Self::ResolveDuplicate { .. }
+                | Self::SetNote { .. }
+                | Self::PromoteAbstention { .. }
+                | Self::RequestRescueSpike { .. }
+                | Self::RequestDeleteEvent { .. }
+                | Self::ApplyRefitPatch { .. }
+        )
+    }
+
+    /// Cursor focus, if the operation names a primary unit.
     pub fn primary_cluster(&self) -> Option<ClusterId> {
         match self {
             Self::Relabel { cluster, .. } => Some(*cluster),
@@ -230,6 +358,37 @@ impl CurationCommand {
             Self::AddSpikes(b) => b.clusters.first().copied(),
             Self::Batch { children } => children.first().and_then(|c| c.primary_cluster()),
             Self::Undo | Self::Redo => None,
+            #[cfg(feature = "native")]
+            Self::LabelUnit { unit_idx, .. }
+            | Self::SplitUnit {
+                source_unit_idx: unit_idx,
+                ..
+            }
+            | Self::MergeUnits {
+                target_unit_idx: unit_idx,
+                ..
+            }
+            | Self::PromoteAbstention {
+                target_unit_idx: unit_idx,
+                ..
+            }
+            | Self::RequestRescueSpike {
+                target_unit_idx: unit_idx,
+                ..
+            }
+            | Self::SetNote {
+                target: NoteTarget::Unit(unit_idx),
+                ..
+            } => unit_cluster(*unit_idx),
+            #[cfg(feature = "native")]
+            Self::ApplyRefitPatch { new_events, .. } => {
+                new_events.first().and_then(|e| unit_cluster(e.unit_idx))
+            }
+            #[cfg(feature = "native")]
+            Self::SelectAlternative { .. }
+            | Self::ResolveDuplicate { .. }
+            | Self::SetNote { .. }
+            | Self::RequestDeleteEvent { .. } => None,
         }
     }
 
@@ -245,6 +404,22 @@ impl CurationCommand {
             Self::AddSpikes(b) => b.clusters.clone(),
             Self::Batch { children } => children.iter().flat_map(Self::clusters).collect(),
             Self::Undo | Self::Redo => Vec::new(),
+            #[cfg(feature = "native")]
+            Self::MergeUnits {
+                source_unit_idxs,
+                target_unit_idx,
+            } => source_unit_idxs
+                .iter()
+                .chain([target_unit_idx])
+                .filter_map(|&idx| unit_cluster(idx))
+                .collect(),
+            #[cfg(feature = "native")]
+            Self::ApplyRefitPatch { new_events, .. } => new_events
+                .iter()
+                .filter_map(|e| unit_cluster(e.unit_idx))
+                .collect(),
+            #[cfg(feature = "native")]
+            _ => self.primary_cluster().into_iter().collect(),
         };
         out.sort_unstable();
         out.dedup();
@@ -257,9 +432,8 @@ impl CurationCommand {
         !matches!(self, Self::Undo | Self::Redo)
     }
 
-    /// Wrap a list of forward operations into a single atomic batch.
-    /// Returns `None` if any child is itself an `Undo`, `Redo`, or `Batch`
-    /// — those would make the apply/undo logic ambiguous.
+    /// Wrap forward operations into a single atomic batch. Janus sessions
+    /// flatten these steps to individual records on the active path.
     pub fn batch(children: Vec<CurationCommand>) -> Option<Self> {
         for c in &children {
             if matches!(c, Self::Undo | Self::Redo | Self::Batch { .. }) {
@@ -330,6 +504,77 @@ pub fn describe_command(cmd: &CurationCommand) -> String {
         // Undo/Redo are head moves, never nodes.
         CurationCommand::Undo => "undo".into(),
         CurationCommand::Redo => "redo".into(),
+        #[cfg(feature = "native")]
+        CurationCommand::LabelUnit { unit_idx, label } => {
+            format!("label unit {unit_idx} as {}", label_name(*label))
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::MergeUnits {
+            source_unit_idxs,
+            target_unit_idx,
+        } => {
+            format!(
+                "merge {} unit(s) into {target_unit_idx}",
+                source_unit_idxs.len()
+            )
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::SplitUnit {
+            source_unit_idx,
+            event_ids,
+            new_unit_idx,
+        } => {
+            format!(
+                "split {} events from unit {source_unit_idx} into {new_unit_idx}",
+                event_ids.len()
+            )
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::SelectAlternative {
+            component_id,
+            alt_idx,
+        } => {
+            format!("select alternative {alt_idx} for component {component_id}")
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::ResolveDuplicate {
+            component_id, mode, ..
+        } => {
+            let resolution = match mode {
+                DuplicateMode::SingleUnit => "single unit",
+                DuplicateMode::Superposition => "superposition",
+            };
+            format!("resolve duplicate in component {component_id} as {resolution}")
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::SetNote { target, .. } => match target {
+            NoteTarget::Unit(id) => format!("set note on unit {id}"),
+            NoteTarget::Component(id) => format!("set note on component {id}"),
+            NoteTarget::Event(id) => format!("set note on event {id}"),
+        },
+        #[cfg(feature = "native")]
+        CurationCommand::PromoteAbstention {
+            rejected_seed_id,
+            target_unit_idx,
+            ..
+        } => {
+            format!("promote seed {rejected_seed_id} to unit {target_unit_idx}")
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::RequestRescueSpike {
+            segment_id,
+            sample_index,
+            target_unit_idx,
+            ..
+        } => {
+            format!("request rescue at {segment_id}:{sample_index} for unit {target_unit_idx}")
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::RequestDeleteEvent { event_id } => {
+            format!("request deletion of event {event_id}")
+        }
+        #[cfg(feature = "native")]
+        CurationCommand::ApplyRefitPatch { refit_id, .. } => format!("apply refit {refit_id}"),
     }
 }
 

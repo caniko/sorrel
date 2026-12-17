@@ -4,6 +4,7 @@ use crate::command::{Actor, CurationCommand, Method, PhyLabelOp};
 use crate::evaluate::{eval_trains_with, unit_stats_with, MergeEval, UnitStats};
 use crate::host::{AgentPolicy, HostEvent, SessionHost};
 use crate::proposals::basis_of;
+use crate::raw_waveform::{input_high_passed, snippet_requests};
 use crate::refractory::RefractoryWindows;
 use crate::session::{ApplyPhyLabel, Session};
 use serde::{Deserialize, Serialize};
@@ -396,10 +397,11 @@ impl Window {
         self.snippet().end + self.margin
     }
 
-    fn request(self, time: SampleIndex, n_samples: u64) -> Option<(SampleIndex, u32)> {
-        let start = time.0.checked_sub((self.pre + self.margin) as u64)?;
-        let len = self.frames() as u32;
-        (start.checked_add(u64::from(len))? <= n_samples).then_some((SampleIndex(start), len))
+    fn requests(
+        self,
+        p: &impl DataProvider,
+    ) -> impl Fn(SampleIndex) -> Option<(SampleIndex, u32)> + '_ {
+        snippet_requests(p, self.pre + self.margin, self.frames() as u32)
     }
 }
 
@@ -711,8 +713,9 @@ fn live_channels<P: DataProvider>(
 ) -> Result<Option<Vec<usize>>, String> {
     let nc = p.n_channels() as usize;
     check_raw_window_budget(window.frames(), nc, 0)?;
+    let request = window.requests(p);
     let requests: Vec<_> = strata(times.len(), ANCHORS)
-        .filter_map(|i| window.request(times[i], p.n_samples().0))
+        .filter_map(|i| request(times[i]))
         .collect();
     p.prefetch(&requests);
     let mut energy = vec![0.0_f64; contacts.len()];
@@ -870,10 +873,7 @@ where
     }
     let noise = P::label_from_op(PhyLabelOp::SetNoise);
     let p = &session.provider;
-    let window = config.window(
-        p.sample_rate(),
-        p.raw_file().is_some_and(|raw| raw.hp_filtered),
-    )?;
+    let window = config.window(p.sample_rate(), input_high_passed(p).unwrap_or(false))?;
     scan_shortlist(session, donor, config, geometry, window, cancel, |label| {
         *label == noise
     })
@@ -1054,7 +1054,7 @@ pub fn capture_with_labels_cancellable<P: DataProvider + HasGeometry>(
     }
     let p = &session.provider;
     let rate = p.sample_rate();
-    let highpassed = p.raw_file().is_some_and(|raw| raw.hp_filtered);
+    let highpassed = input_high_passed(p).unwrap_or(false);
     let window = config.window(rate, highpassed)?;
     let mut waveforms = WaveformEvidence {
         status: WaveformStatus::Unavailable(
@@ -1238,7 +1238,7 @@ fn capture_snippets<P: DataProvider>(
     let snippet = waveforms.window.snippet();
     let per_snippet = snippet.len() * waveforms.comparison.len();
     let n_channels = p.n_channels();
-    let n_samples = p.n_samples().0;
+    let request = waveforms.window.requests(p);
     let full_shank = waveforms.pool.iter().copied().eq(0..n_channels);
     let capacity = indices.len().min(BATCH_SIZE);
     if capacity != 0 {
@@ -1261,7 +1261,7 @@ fn capture_snippets<P: DataProvider>(
             indices
                 .by_ref()
                 .take(BATCH_SIZE)
-                .map(|i| (i, waveforms.window.request(times[i], n_samples))),
+                .map(|i| (i, request(times[i]))),
         );
         if batch.is_empty() {
             break;
@@ -2095,6 +2095,65 @@ pub(crate) mod tests {
         // Nearest matching donor/destination spikes are 25 samples apart,
         // beyond the 20-sample refractory window.
         Session::in_memory(fixture(vec![donor, unit(1_081, 32, 75, Shape::Main(5.0))]))
+    }
+
+    #[test]
+    fn janus_segment_edges_are_not_live_anchors_or_pending_reads() {
+        let (_dir, session) = crate::raw_waveform::janus_session();
+        let p = &session.provider;
+        let geometry = contacts(&session, true).unwrap();
+        let window = RehomeConfig::default()
+            .window(p.sample_rate(), true)
+            .unwrap();
+        let mut pending = false;
+        let channels = live_channels(
+            p,
+            &[SampleIndex(8189), SampleIndex(8192)],
+            &geometry,
+            window,
+            &mut pending,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(channels.is_empty());
+        assert!(!pending);
+    }
+
+    #[test]
+    fn janus_shortlist_ignores_the_inactive_high_pass_cutoff() {
+        let (_dir, session) = crate::raw_waveform::janus_session();
+        let geometry = contacts(&session, true).unwrap();
+        let config = RehomeConfig {
+            high_pass_hz: 0.0,
+            ..RehomeConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let shortlist = rehome_shortlist_cancellable(&session, DONOR, &config, &geometry, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shortlist.donor_channels.first(), Some(&0));
+        assert!(!shortlist.pending);
+    }
+
+    #[test]
+    fn janus_rehome_uses_complete_snippets_without_a_second_high_pass() {
+        let (_dir, session) = crate::raw_waveform::janus_session();
+        let snapshot = capture_rehome_snapshot(&session, DONOR, &RehomeConfig::default()).unwrap();
+        let report = analyze_rehome(&snapshot);
+        assert_eq!(report.waveform_status, WaveformStatus::Usable);
+        assert_eq!((report.available_waveforms, report.donor_spikes), (3, 5));
+        assert_eq!(report.provenance["input_highpassed"], true);
+        assert_eq!(
+            report.provenance.get("applied_high_pass_hz"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(report.provenance["filter_settling_samples"], 0);
+
+        // At tick 1024 the left shank is [-58.625, -33.375] µV before CMR.
+        let first = snapshot.waveforms.donors[0].as_deref().unwrap();
+        let center = snapshot.waveforms.window.pre * 2;
+        assert_eq!(&first[center..center + 2], &[-12.625, 12.625]);
     }
 
     #[test]

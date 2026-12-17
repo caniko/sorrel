@@ -14,6 +14,7 @@ pub enum Scope {
     Waveforms,
     Ccg,
     Submit,
+    Janus,
 }
 
 impl Scope {
@@ -25,6 +26,7 @@ impl Scope {
             Self::Waveforms => "Waveforms (hovered)",
             Self::Ccg => "CCG (hovered)",
             Self::Submit => "Dialogs and text commands",
+            Self::Janus => "Janus (Trace or Components)",
         }
     }
 
@@ -63,11 +65,27 @@ pub enum WaveformAction {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JanusAction {
+    Cmr,
+    Model,
+    Footprints,
+    Residual,
+    CommitAlternative,
+    PromoteSeed,
+    KeepSingle,
+    KeepSuperposition,
+    Rescue,
+    DeleteEvent(i64),
+    ApplyNote,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Intent(Intent),
     Shell(ShellAction),
     Waveform(WaveformAction),
+    Janus(JanusAction),
     CcgNormalize,
     Fullscreen,
     Settings,
@@ -613,6 +631,76 @@ pub const COMMANDS: &[Command] = &[
         Action::CcgNormalize,
         "N"
     ),
+    command!(
+        "janus.cmr",
+        "Switch between spike band and per-shank CMR",
+        Janus,
+        Action::Janus(JanusAction::Cmr),
+        "Y"
+    ),
+    command!(
+        "janus.model",
+        "Toggle summed model",
+        Janus,
+        Action::Janus(JanusAction::Model),
+        "T"
+    ),
+    command!(
+        "janus.footprints",
+        "Toggle event footprints",
+        Janus,
+        Action::Janus(JanusAction::Footprints),
+        "F"
+    ),
+    command!(
+        "janus.residual",
+        "Toggle residual",
+        Janus,
+        Action::Janus(JanusAction::Residual),
+        "D"
+    ),
+    command!(
+        "janus.commit_alternative",
+        "Commit previewed alternative",
+        Janus,
+        Action::Janus(JanusAction::CommitAlternative),
+        "Shift+C"
+    ),
+    command!(
+        "janus.promote_seed",
+        "Promote selected rejected seed",
+        Janus,
+        Action::Janus(JanusAction::PromoteSeed),
+        "Shift+P"
+    ),
+    command!(
+        "janus.keep_single",
+        "Resolve duplicate: keep single",
+        Janus,
+        Action::Janus(JanusAction::KeepSingle),
+        "Shift+S"
+    ),
+    command!(
+        "janus.keep_superposition",
+        "Resolve duplicate: keep superposition",
+        Janus,
+        Action::Janus(JanusAction::KeepSuperposition),
+        "Shift+D"
+    ),
+    command!(
+        "janus.rescue",
+        "Mark rescue spike at residual cursor",
+        Janus,
+        Action::Janus(JanusAction::Rescue),
+        "Alt+R"
+    ),
+    command!(
+        "janus.apply_note",
+        "Apply Janus note",
+        Janus,
+        Action::Janus(JanusAction::ApplyNote),
+        "Primary+Enter"
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,7 +859,7 @@ impl Keymap {
                 return Err(format!("Unknown shortcut action {id:?}"));
             }
         }
-        let bindings = COMMANDS
+        let mut bindings = COMMANDS
             .iter()
             .map(|c| {
                 let strings: Vec<&str> = overrides
@@ -785,6 +873,16 @@ impl Keymap {
                     .map_err(|e| format!("{}: {e}", c.id))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Never invalidate an existing keymap that already used a Janus
+        // default. An explicit binding still goes through conflict checking.
+        if !overrides.is_empty() {
+            for (i, c) in COMMANDS.iter().enumerate() {
+                if c.scope == Scope::Janus && !overrides.contains_key(c.id) {
+                    let (other, current) = bindings.split_at_mut(i);
+                    current[0].retain(|k| !other.iter().flatten().any(|b| b.overlaps(k)));
+                }
+            }
+        }
         let map = Self { bindings };
         for (i, c) in COMMANDS.iter().enumerate() {
             for (a, chord) in map.bindings[i].iter().enumerate() {
@@ -856,10 +954,14 @@ impl Keymap {
                                         || scope == Scope::Submit
                                         || c.action == Action::Intent(Intent::Cancel)
                                         || c.action == Action::Fullscreen
-                                        || (!matches!(scope, Scope::Waveforms | Scope::Ccg)
-                                            && (b.primary
-                                                || b.ctrl
-                                                || matches!(b.key, Key::Escape | Key::F1))))
+                                        || (c.action == Action::Janus(JanusAction::ApplyNote)
+                                            && (b.primary || b.ctrl))
+                                        || (!matches!(
+                                            scope,
+                                            Scope::Waveforms | Scope::Ccg | Scope::Janus
+                                        ) && (b.primary
+                                            || b.ctrl
+                                            || matches!(b.key, Key::Escape | Key::F1))))
                             })
                     })
                     .map(|(_, c)| c.action)
@@ -983,5 +1085,12 @@ mod tests {
             map.actions(&[event(Key::S, primary)], Scope::Recording, true),
             [Action::Intent(Intent::Save)]
         );
+        assert_eq!(
+            map.actions(&[event(Key::Enter, primary)], Scope::Janus, true),
+            [Action::Janus(JanusAction::ApplyNote)]
+        );
+        assert!(map
+            .actions(&[event(Key::C, Modifiers::SHIFT)], Scope::Janus, true)
+            .is_empty());
     }
 }

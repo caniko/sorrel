@@ -743,6 +743,18 @@ pub trait DataProvider: Send + Sync + 'static {
     /// `Vec<Self::Label>` indexed by [`ClusterId`].
     type Label: Copy + Debug + Default + Send + Sync + 'static;
 
+    /// Active generative model, if the backend carries one.
+    #[cfg(feature = "native-io")]
+    fn generative(&self) -> Option<&dyn crate::GenerativeProvider> {
+        None
+    }
+
+    /// Session edits affect only the in-memory Janus model, not the seed buckets.
+    #[cfg(feature = "native-io")]
+    fn janus_mut(&mut self) -> Option<&mut crate::JanusBundleProvider> {
+        None
+    }
+
     fn sample_rate(&self) -> f32;
     /// The recording's sample rate before rounding to the internal f32 time base.
     fn exact_sample_rate(&self) -> anyhow::Result<f64> {

@@ -14,10 +14,59 @@ use crate::feature_subspace::{
 use crate::session::Session;
 #[cfg(feature = "native")]
 use sorrel_cache::{CacheKey, CacheStore};
-use sorrel_compute::{isolation_metrics, quality_breakdown, IsolationMetrics, QualityBreakdown};
-use sorrel_io::{ClusterId, DataProvider};
+use sorrel_compute::quality::quality_breakdown_segmented;
+use sorrel_compute::refractory::SpikeSegments;
+use sorrel_compute::{isolation_metrics, IsolationMetrics, QualityBreakdown};
+use sorrel_io::{ClusterId, DataProvider, SampleIndex};
 
 pub const DEFAULT_K_NN: usize = 8;
+
+/// Janus concatenates independent recordings on the display clock. Split at
+/// the first spike on or after each start, skipping unoccupied segments.
+#[inline]
+pub(crate) fn segment_breaks(provider: &impl DataProvider, times: &[SampleIndex]) -> Vec<usize> {
+    #[cfg(feature = "native")]
+    if let Some(model) = provider.generative() {
+        if times.len() < 2 {
+            return Vec::new();
+        }
+        let mut breaks = Vec::new();
+        let mut start = 0;
+        for segment in model.segments().iter().skip(1) {
+            let end = start + times[start..].partition_point(|t| t.0 < segment.start_sample);
+            if end == times.len() {
+                break;
+            }
+            if end > start {
+                breaks.push(end);
+                start = end;
+            }
+        }
+        return breaks;
+    }
+    #[cfg(not(feature = "native"))]
+    let _ = (provider, times);
+    Vec::new()
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn pair_histogram(
+    times: &[SampleIndex],
+    segments: SpikeSegments<'_>,
+    histogram: impl Fn(&[SampleIndex]) -> Vec<u32>,
+) -> Vec<u32> {
+    if segments.0.is_empty() {
+        return histogram(times);
+    }
+    let mut trains = segments.trains(times);
+    let mut bins = histogram(trains.next().unwrap());
+    for train in trains.filter(|t| t.len() > 1) {
+        for (total, count) in bins.iter_mut().zip(histogram(train)) {
+            *total += count;
+        }
+    }
+    bins
+}
 
 /// Build a full per-cluster quality breakdown including PC-feature
 /// isolation when the session has features seeded. Cheap O(n_spikes) plus
@@ -27,11 +76,13 @@ pub fn cluster_quality<P: DataProvider>(
     cluster: ClusterId,
 ) -> QualityBreakdown {
     let sr = session.provider.sample_rate().max(1.0);
+    let breaks = segment_breaks(&session.provider, session.spike_times(cluster));
     cluster_quality_with(
         session,
         cluster,
         session.refractory().fixed_samples(sr),
         true,
+        SpikeSegments(&breaks),
     )
 }
 
@@ -40,15 +91,17 @@ pub(crate) fn cluster_quality_with<P: DataProvider>(
     cluster: ClusterId,
     refractory_samples: u64,
     use_cache: bool,
+    segments: SpikeSegments<'_>,
 ) -> QualityBreakdown {
     let sr = session.provider.sample_rate().max(1.0);
-    let mut q = quality_breakdown(
+    let mut q = quality_breakdown_segmented(
         session.spike_times(cluster),
         session.spike_amplitudes(cluster),
         refractory_samples,
         session.unit_span(cluster),
         sr,
         50,
+        segments,
     );
     q.isolation = if use_cache {
         compute_isolation(session, cluster)
