@@ -24,6 +24,7 @@ pub mod refractory;
 pub mod rehome;
 pub mod rerun;
 pub mod rescue;
+pub mod rescue_features;
 pub mod shape;
 pub mod snippets;
 

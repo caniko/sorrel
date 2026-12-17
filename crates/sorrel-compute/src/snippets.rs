@@ -67,9 +67,8 @@ pub fn mean_snippet(snippets: &[Vec<f32>]) -> Vec<f32> {
     sum.into_iter().map(|x| (x / n as f64) as f32).collect()
 }
 
-/// Template signal-to-noise ratio (Allen ecephys / SpikeInterface
-/// convention): the peak-to-peak amplitude of the mean waveform (template)
-/// divided by the background noise level.
+/// Peak-to-peak template amplitude divided by background noise.
+/// SpikeInterface's default instead uses [`extremum_snr`].
 ///
 /// `template` is a mean waveform such as [`mean_snippet`] produces;
 /// `noise_std` is the standard deviation (or robust MAD-derived equivalent)
@@ -85,6 +84,9 @@ pub fn template_snr(template: &[f32], noise_std: f32) -> f32 {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for &v in template {
+        if !v.is_finite() {
+            return 0.0;
+        }
         if v < lo {
             lo = v;
         }
@@ -96,6 +98,19 @@ pub fn template_snr(template: &[f32], noise_std: f32) -> f32 {
         return 0.0;
     }
     (hi - lo) / noise_std
+}
+
+/// SpikeInterface `method="extremum"` on the selected main channel.
+/// Missing waveform or nonpositive noise means unavailable, not infinite SNR.
+pub fn extremum_snr(template: &[f32], noise_std: f32) -> f32 {
+    if template.is_empty()
+        || noise_std <= 0.0
+        || !noise_std.is_finite()
+        || template.iter().any(|v| !v.is_finite())
+    {
+        return f32::NAN;
+    }
+    template.iter().map(|v| v.abs()).fold(0.0, f32::max) / noise_std
 }
 
 #[cfg(test)]

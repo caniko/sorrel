@@ -34,7 +34,7 @@ pub fn cross_correlogram(
     for &ta in a {
         // Advance the window's lower edge past spikes that are more than
         // `max_lag` *before* `ta`. We rephrase to avoid u64 underflow.
-        while lo < b.len() && b[lo].0 + max_lag < ta.0 {
+        while lo < b.len() && b[lo].0 < ta.0.saturating_sub(max_lag) {
             lo += 1;
         }
         if hi < lo {
@@ -44,13 +44,13 @@ pub fn cross_correlogram(
             hi += 1;
         }
         for &tb in &b[lo..hi] {
-            let dt = tb.as_i64() - ta.as_i64();
+            let dt = i128::from(tb.0) - i128::from(ta.0);
             let centred = dt as f64 + max_lag as f64;
             let mut idx = (centred * inv_bin) as usize;
             if idx >= bins {
                 idx = bins - 1;
             }
-            h[idx] += 1;
+            h[idx] = h[idx].saturating_add(1);
         }
     }
     h
@@ -70,7 +70,7 @@ pub fn auto_correlogram(times: &[SampleIndex], max_lag_samples: u64, bins: usize
     let mut lo = 0usize;
     let mut hi = 0usize;
     for (i, &ta) in times.iter().enumerate() {
-        while lo < times.len() && times[lo].0 + max_lag < ta.0 {
+        while lo < times.len() && times[lo].0 < ta.0.saturating_sub(max_lag) {
             lo += 1;
         }
         if hi < lo {
@@ -83,13 +83,13 @@ pub fn auto_correlogram(times: &[SampleIndex], max_lag_samples: u64, bins: usize
             if lo + j == i {
                 continue; // exclude self
             }
-            let dt = tb.as_i64() - ta.as_i64();
+            let dt = i128::from(tb.0) - i128::from(ta.0);
             let centred = dt as f64 + max_lag as f64;
             let mut idx = (centred * inv_bin) as usize;
             if idx >= bins {
                 idx = bins - 1;
             }
-            h[idx] += 1;
+            h[idx] = h[idx].saturating_add(1);
         }
     }
     h
@@ -277,12 +277,12 @@ pub fn isi_violation_rate_from_count(
     }
     let duration_s = (spike_times[spike_times.len() - 1]
         .0
-        .saturating_sub(spike_times[0].0)) as f32
-        / sample_rate;
+        .saturating_sub(spike_times[0].0)) as f64
+        / f64::from(sample_rate);
     if duration_s <= 0.0 {
         return f32::NAN;
     }
-    count() as f32 / duration_s
+    (count() as f64 / duration_s) as f32
 }
 
 /// Hill et al. (2011) estimate of the refractory-period contamination
@@ -299,8 +299,8 @@ pub fn isi_violation_rate_from_count(
 /// we do not solve the full quadratic or apply a separate saturation cutoff.
 ///
 /// Note the `N²` denominator: `N_viol` grows with the number of spike *pairs*,
-/// so the contamination *fraction* normalises by `N²`, not `N`. The `N²` term
-/// is accumulated in `f64` because it overflows `f32` for large clusters.
+/// so the contamination *fraction* normalises by `N²`, not `N`. Accumulate
+/// in `f64` for precision. For nonzero dead time use [`crate::refractory::hill_estimate`].
 ///
 /// `refractory_samples` is the length of the refractory window in samples;
 /// `exposure` is a trace sample count or the observation span. Interval
@@ -523,7 +523,7 @@ pub fn sliding_refractory_argmin_with_exposure(
         if n_steps == 1 {
             hi
         } else {
-            lo + ((hi - lo) * step as u64) / (n_steps as u64 - 1)
+            lo + (u128::from(hi - lo) * step as u128 / (n_steps - 1) as u128) as u64
         }
     });
     refractory_argmin(spike_times, windows, exposure, sample_rate)
@@ -575,15 +575,89 @@ pub fn presence_ratio(
     if spike_times.is_empty() {
         return 0.0;
     }
-    let bin_width = (total_duration_samples as f64 / n_bins as f64).max(1.0);
     let mut filled = vec![false; n_bins];
-    for (_, offset) in span.recorded_offsets(spike_times) {
-        // Preserve final-bin clamping for legacy trace-backed inputs.
-        let idx = ((offset as f64 / bin_width) as usize).min(n_bins - 1);
-        filled[idx] = true;
+    for offset in recorded_offsets(&span, spike_times) {
+        filled[presence_bin(offset, total_duration_samples, n_bins)] = true;
     }
     let count = filled.iter().filter(|&&b| b).count();
     count as f32 / n_bins as f32
+}
+
+// Trace-backed offsets in sorrel-io assume one zero-based, contiguous
+// recording. Use the actual intervals here even for gapped trace spans.
+pub(crate) fn recorded_offsets<'a>(
+    span: &'a sorrel_io::SessionSpan,
+    times: &'a [SampleIndex],
+) -> impl Iterator<Item = u64> + 'a {
+    let mut base = 0;
+    span.intervals().flat_map(move |(start, end)| {
+        let offset = base;
+        base += end.0 - start.0;
+        let lo = times.partition_point(|&t| t < start);
+        let trace_end = span.source == sorrel_io::SpanSource::Trace && end == span.end;
+        let hi = times.partition_point(|&t| t < end || (trace_end && t == end));
+        times[lo..hi].iter().map(move |t| offset + (t.0 - start.0))
+    })
+}
+
+pub(crate) fn presence_bin(offset: u64, duration: u64, bins: usize) -> usize {
+    let idx = u128::from(offset) * bins as u128 / u128::from(duration.max(bins as u64));
+    (idx as usize).min(bins - 1)
+}
+
+/// 95th minus 5th percentile firing rate in Hz over `bins` equal bins
+/// of recorded time. Linear rank interpolation (SI `compute_firing_ranges`).
+/// Unavailable for empty trains or bins shorter than one sample.
+pub fn firing_rate_range(
+    times: &[SampleIndex],
+    span: impl Into<sorrel_io::SessionSpan>,
+    bins: usize,
+    sr: f32,
+) -> f32 {
+    let span = span.into();
+    let duration = span.recorded_samples();
+    if bins == 0 || duration < bins as u64 || times.is_empty() || sr <= 0.0 || !sr.is_finite() {
+        return f32::NAN;
+    }
+    let mut counts = vec![0usize; bins];
+    for offset in recorded_offsets(&span, times) {
+        counts[presence_bin(offset, duration, bins)] += 1;
+    }
+    counts.sort_unstable();
+    if counts[bins - 1] == 0 {
+        return f32::NAN;
+    }
+    let percentile = |p: f64| {
+        let rank = (bins - 1) as f64 * p;
+        let low = counts[rank.floor() as usize] as f64;
+        low + rank.fract() * (counts[rank.ceil() as usize] as f64 - low)
+    };
+    ((percentile(0.95) - percentile(0.05)) * bins as f64 * f64::from(sr) / duration as f64) as f32
+}
+
+/// Local ISI variation (Holt et al., 1996): mean `2 |a-b| / (a+b)`
+/// over consecutive intervals within each segment. Skip zero-denominator
+/// triples; return NaN if none remain.
+pub fn cv2(times: &[SampleIndex], segments: SpikeSegments<'_>) -> f32 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for train in segments.trains(times) {
+        for w in train.windows(3) {
+            let (Some(a), Some(b)) = (w[1].0.checked_sub(w[0].0), w[2].0.checked_sub(w[1].0))
+            else {
+                return f32::NAN;
+            };
+            if a + b > 0 {
+                sum += 2.0 * a.abs_diff(b) as f64 / (a + b) as f64;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        f32::NAN
+    } else {
+        (sum / count as f64) as f32
+    }
 }
 
 /// Mean amplitude across the cluster's spikes. Returns `NaN` for an empty input.
@@ -591,7 +665,7 @@ pub fn mean_amplitude(amps: &[f32]) -> f32 {
     if amps.is_empty() {
         return f32::NAN;
     }
-    amps.iter().sum::<f32>() / amps.len() as f32
+    crate::mean_f64(amps) as f32
 }
 
 /// Sample standard deviation of amplitudes (Bessel-corrected). Returns `NaN`
@@ -600,9 +674,7 @@ pub fn std_amplitude(amps: &[f32]) -> f32 {
     if amps.len() < 2 {
         return f32::NAN;
     }
-    let mean = mean_amplitude(amps);
-    let var = amps.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (amps.len() - 1) as f32;
-    var.sqrt()
+    crate::distribution::Moments::from_f32(amps).sample_std() as f32
 }
 
 /// Crude amplitude SNR: |mean| / std. Returns `NaN` for fewer than 2 samples
@@ -1078,6 +1150,16 @@ mod tests {
             min_c <= at_max + 1e-6,
             "swept min {min_c} should not exceed single-window {at_max}",
         );
+    }
+
+    #[test]
+    fn correlogram_lags_do_not_depend_on_clock_origin() {
+        let expected = [0, 1, 0, 1, 0];
+        for end in [u64::MAX, 1 << 63] {
+            let times = si([end - 2, end]);
+            assert_eq!(auto_correlogram(&times, 5, 5), expected);
+            assert_eq!(cross_correlogram(&times, &times, 5, 5), [0, 1, 2, 1, 0]);
+        }
     }
 
     #[test]

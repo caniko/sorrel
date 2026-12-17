@@ -119,9 +119,10 @@ pub fn row_mean(data: &[f64], n: usize, d: usize) -> Vec<f64> {
             out[j] += data[i * d + j];
         }
     }
-    let inv = 1.0 / n as f64;
+    // Multiplying by the rounded reciprocal can invent a nonzero
+    // covariance for a constant PC (e.g. 49 identical rows).
     for v in out.iter_mut() {
-        *v *= inv;
+        *v /= n as f64;
     }
     out
 }
@@ -159,32 +160,49 @@ pub fn covariance(data: &[f64], n: usize, d: usize) -> Sym {
 /// Natural log of the determinant from the diagonal of a Cholesky factor.
 /// Returns `None` for non-finite entries or non-positive Cholesky pivots.
 pub fn log_det(m: &Sym) -> Option<f64> {
+    let l = cholesky(m, 0.0)?;
+    Some(2.0 * (0..m.d).map(|i| l.get(i, i).ln()).sum::<f64>())
+}
+
+/// Lower triangular factor. `floor` is a minimum acceptable squared pivot.
+pub(crate) fn cholesky(m: &Sym, floor: f64) -> Option<Sym> {
     let d = m.d;
-    if d == 0 {
-        return Some(0.0);
-    }
     if m.data.len() != d.checked_mul(d)? || m.data.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut l = Sym::zeros(d);
-    let mut sum = 0.0;
     for i in 0..d {
         for j in 0..=i {
             let dot = (0..j).map(|k| l.get(i, k) * l.get(j, k)).sum::<f64>();
             let v = m.get(i, j) - dot;
             if i == j {
-                if v <= 0.0 || !v.is_finite() {
+                if v <= floor || !v.is_finite() {
                     return None;
                 }
-                let diag = v.sqrt();
-                l.set(i, i, diag);
-                sum += diag.ln();
+                l.set(i, i, v.sqrt());
             } else {
                 l.set(i, j, v / l.get(j, j));
             }
         }
     }
-    Some(2.0 * sum)
+    Some(l)
+}
+
+impl Sym {
+    /// Solve L y = x in place on a lower Cholesky factor.
+    pub(crate) fn forward(&self, x: &mut [f64]) {
+        for i in 0..self.d {
+            let dot = (0..i).map(|j| self.get(i, j) * x[j]).sum::<f64>();
+            x[i] = (x[i] - dot) / self.get(i, i);
+        }
+    }
+
+    pub(crate) fn solve_transpose(&self, x: &mut [f64]) {
+        for i in (0..self.d).rev() {
+            let dot = (i + 1..self.d).map(|j| self.get(j, i) * x[j]).sum::<f64>();
+            x[i] = (x[i] - dot) / self.get(i, i);
+        }
+    }
 }
 
 /// In-place Gauss-Jordan inverse of a symmetric matrix. Returns `None` if
