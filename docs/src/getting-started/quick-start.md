@@ -57,7 +57,7 @@ flattened sorting under `<root>/sorting/`. A Zarr analyzer converts with
 
 ## NWB and legacy MATLAB `rez.mat`
 
-Both readers are enabled by default in the 0.5.1 binaries. The `rez.mat`
+Both readers are enabled by default in the 0.6.0 binaries. The `rez.mat`
 reader is for MATLAB v7.3 (HDF5) files from Kilosort 2, 2.5, and 3.
 
 ```bash
