@@ -275,14 +275,15 @@ pub fn isi_violation_rate_from_count(
     {
         return f32::NAN;
     }
+    // QC exports round the first-to-last duration to f32 before dividing.
     let duration_s = (spike_times[spike_times.len() - 1]
         .0
-        .saturating_sub(spike_times[0].0)) as f64
-        / f64::from(sample_rate);
+        .saturating_sub(spike_times[0].0)) as f32
+        / sample_rate;
     if duration_s <= 0.0 {
         return f32::NAN;
     }
-    (count() as f64 / duration_s) as f32
+    count() as f32 / duration_s
 }
 
 /// Hill et al. (2011) estimate of the refractory-period contamination
