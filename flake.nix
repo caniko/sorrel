@@ -2,9 +2,9 @@
   description = "Sorrel — spike-sorting curation GUI";
 
   inputs = {
-    harbor-rs.url = "github:caniko/harbor-rs/a65fc1b30ae9cd9bce0eab45d9fcb1f0c4cc2d2a";
+    harbor-rs.url = "github:caniko/harbor-rs/d43ae828e6c33744f744b1d84df8e632c6cee4a9";
     harbor-rs-cross-macos = {
-      url = "github:caniko/harbor-rs/a65fc1b30ae9cd9bce0eab45d9fcb1f0c4cc2d2a?dir=cross-macos";
+      url = "github:caniko/harbor-rs/d43ae828e6c33744f744b1d84df8e632c6cee4a9?dir=cross-macos";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.harbor-rs.follows = "harbor-rs";
     };
@@ -28,7 +28,7 @@
 
     # Static project-site generator for the landing page (built via crane below).
     plinth = {
-      url = "github:caniko/plinth/7ee19cff0f32637071b8b0e5badb8099ee8511fc";
+      url = "github:caniko/plinth/633bf7780bd09c1feb3cc675ec0ddc6c225827a9";
       flake = false;
     };
   };
@@ -423,7 +423,10 @@
             # aarch64 winpthreads does not build with clang (winver.h). The
             # headers are arch-neutral, so borrow the x64 package's.
             # CMake links compiler probes; GNU ld on the build host cannot link PE/ARM64.
-            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld";
+            # cc-rs/cmake-rs pass --target=aarch64-pc-windows-gnu, but clang 21's
+            # resource-root only ships per-target runtime libs under aarch64-w64-windows-gnu.
+            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
+            CXXFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
             doCheck = false;
           };
           darwin-aarch64 =
@@ -486,7 +489,7 @@
       portable = import ./nix/portable.nix {
         inherit pkgs craneLib src;
         version = sorrelVersion;
-        appimageRuntime = nix-appimage.packages.${system}.appimage-runtimes.appimage-type2-runtime;
+        appimageRuntime = nix-appimage.appimage-runtimes.${system}.appimage-type2-runtime;
       };
       sorrelAppImage = portable.sorrel-appimage;
 
