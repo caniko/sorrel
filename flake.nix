@@ -423,7 +423,10 @@
             # aarch64 winpthreads does not build with clang (winver.h). The
             # headers are arch-neutral, so borrow the x64 package's.
             # CMake links compiler probes; GNU ld on the build host cannot link PE/ARM64.
-            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld";
+            # cc-rs/cmake-rs pass --target=aarch64-pc-windows-gnu, but clang 21's
+            # resource-root only ships per-target runtime libs under aarch64-w64-windows-gnu.
+            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
+            CXXFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
             doCheck = false;
           };
           darwin-aarch64 =
