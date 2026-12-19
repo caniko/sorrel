@@ -43,9 +43,10 @@ in
         cargoClippyExtraArgs = "--workspace --all-targets --features sorrel/dev -- --deny warnings";
       });
 
-    hm-module = assert hmPackages true == [sorrel];
-    assert hmPackages false == [];
-      pkgs.runCommand "sorrel-hm-module" {} "touch $out";
+    hm-module =
+      assert hmPackages true == [sorrel];
+      assert hmPackages false == [];
+        pkgs.runCommand "sorrel-hm-module" {} "touch $out";
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     # Every workspace test, the UI snapshot states included: they rasterise
