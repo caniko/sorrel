@@ -486,7 +486,7 @@
       portable = import ./nix/portable.nix {
         inherit pkgs craneLib src;
         version = sorrelVersion;
-        appimageRuntime = nix-appimage.packages.${system}.appimage-runtimes.appimage-type2-runtime;
+        appimageRuntime = nix-appimage.appimage-runtimes.${system}.appimage-type2-runtime;
       };
       sorrelAppImage = portable.sorrel-appimage;
 
