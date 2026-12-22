@@ -162,11 +162,11 @@ def write_non_destructive_overlay(
         }
 
     if new_records:
-        with journal_path.open("a", encoding="utf-8") as fh:
+        with journal_path.open("a", encoding="utf-8", newline="\n") as fh:
             for r in new_records:
                 fh.write(canonical_json(r) + "\n")
     elif not journal_path.exists():
-        journal_path.write_text("", encoding="utf-8")
+        journal_path.write_bytes(b"")
 
     journal_bytes = journal_path.read_bytes()
     journal_sha256 = hashlib.sha256(journal_bytes).hexdigest()
@@ -185,6 +185,11 @@ def write_non_destructive_overlay(
         "commands": {"Tag": n_nodes, "Note": n_nodes} if n_nodes > 0 else {},
         "active_ms": 0,
     }
+    original_dir = asset_dir.parent / "sorrel_original"
+    sealed_original_present = (
+        (original_dir / "ROOT").is_file()
+        and (original_dir / "spike_clusters.npy").is_file()
+    )
 
     # Complete `CurationAuditCard` matching `crates/sorrel-data/src/telemetry.rs` + DANDI asset pin.
     audit_card: dict[str, Any] = {
@@ -264,15 +269,15 @@ def write_non_destructive_overlay(
             "head": (n_nodes - 1) if n_nodes else None,
             "head_hash": prev_hash[:16],
             "journal_hash": journal_sha256,
-            "sealed_original_present": True,
+            "sealed_original_present": sealed_original_present,
         },
         "double_verification_gates": dict(gates_summary),
         "verified_findings_count": len(verified_findings),
     }
 
-    audit_text = json.dumps(audit_card, indent=2, sort_keys=True) + "\n"
-    audit_path.write_text(audit_text, encoding="utf-8")
-    audit_sha256 = hashlib.sha256(audit_text.encode("utf-8")).hexdigest()
+    audit_bytes = (json.dumps(audit_card, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    audit_path.write_bytes(audit_bytes)
+    audit_sha256 = hashlib.sha256(audit_bytes).hexdigest()
 
     return {
         "overlay_journal_path": rel_journal_path,

@@ -32,6 +32,8 @@ __pycache__/
 /paper/*.fls
 /paper/*.log
 /paper/*.out
+/paper/*.lof
+/paper/*.lot
 /paper/*.pdf
 /paper/*.toc
 /paper/supplement/*.aux
@@ -41,5 +43,7 @@ __pycache__/
 /paper/supplement/*.fls
 /paper/supplement/*.log
 /paper/supplement/*.out
+/paper/supplement/*.lof
+/paper/supplement/*.lot
 /paper/supplement/*.pdf
 /paper/supplement/*.toc

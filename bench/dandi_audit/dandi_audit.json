@@ -9,7 +9,7 @@
       "audit_status": "verified",
       "baseline_hash": "14698c6817b3fdd8182b2137a072327ccdf03978c0090726faafecfa2be4846d",
       "curation_audit_path": "000939/dandi-000939-sub-A5801-ses-200924/14698c6817b3fdd8/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "8b62dd0423d1bb8b46b9384e5aa1d717d55132b6df75776ffd559965ac3c2e92",
+      "curation_audit_sha256": "34e6dd13eb6831645827f9acc13d28e0ba7087c415b74744acb772e49e1f0d7a",
       "dandiset_id": "000939",
       "dandiset_version": "0.261016.2310",
       "gates": {
@@ -57,7 +57,7 @@
       "naive_span_s": 240.0,
       "overlay_chain_valid": true,
       "overlay_journal_path": "000939/dandi-000939-sub-A5801-ses-200924/14698c6817b3fdd8/.sorrel/overlay.journal.jsonl",
-      "overlay_journal_sha256": "7091e088826fcfe8f4edd7d3e13d35c6760061b9a707dc67f2332a95277a3554",
+      "overlay_journal_sha256": "5282ca19c7a7944cc94f864e293aa6019c1fe3b28c73fa49075d245a1e8f45ca",
       "recorded_duration_s": 240.0,
       "species": "Mus musculus",
       "verified_findings": [
@@ -128,7 +128,7 @@
       "audit_status": "verified",
       "baseline_hash": "553753b1fa608988308c7a77f89d2580521f811790c4ae970e16bbeb0e947494",
       "curation_audit_path": "000939/dandi-000939-sub-A3711-ses-200810b/553753b1fa608988/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "41afa2ed643bab751545bb7576b9e1cb1816e0edb2e102a30ef34d6abd20adf5",
+      "curation_audit_sha256": "a56a3de4d1ea8105722da6a3705178d3f3e84f041e3e04657ec3c61c40239165",
       "dandiset_id": "000939",
       "dandiset_version": "0.261016.2310",
       "gates": {
@@ -176,7 +176,7 @@
       "naive_span_s": 1140.0,
       "overlay_chain_valid": true,
       "overlay_journal_path": "000939/dandi-000939-sub-A3711-ses-200810b/553753b1fa608988/.sorrel/overlay.journal.jsonl",
-      "overlay_journal_sha256": "e39757ef96319eee96316f40302f2eb42c661754d11208a06cc4c32dd1cf3002",
+      "overlay_journal_sha256": "cc1dc0f791456d333fbd285a0ba0d55907177b189ff2059431ef03570d2a06a5",
       "recorded_duration_s": 240.0,
       "species": "Mus musculus",
       "verified_findings": [
@@ -201,7 +201,7 @@
       "audit_status": "gate1_clock_mismatch_blocked",
       "baseline_hash": "79752984a4d2e56fabaf29e6fd7b574d9c73b6a2a00cf11c619b58e26c0c042b",
       "curation_audit_path": "000067/dandi-000067-sub-EE-ses-EE-088/79752984a4d2e56f/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "6b3e4034a9ccaea0c85287241a0d9a7c9b27324f46b6bb45e8905bc193a14f63",
+      "curation_audit_sha256": "4e9140fc5afda702150dd60eb7a984afd3709950b8bf1cb35813d628b12b3f37",
       "dandiset_id": "000067",
       "dandiset_version": "0.261106.2004",
       "gates": {
@@ -260,7 +260,7 @@
       "audit_status": "verified",
       "baseline_hash": "a7d4ebc7ae4493cf7fba18021f26b2ae12679d339d879ab41bee5e40d58ce515",
       "curation_audit_path": "000409/dandi-000409-ibl-np1-zarr/a7d4ebc7ae4493cf/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "99302eb459178eb55b71fbee2b8c9204b39270f72b1ccbdfd0295a7f43c9391c",
+      "curation_audit_sha256": "4dd932811af4f771100d400f5519dd685a2cfbfc2cbc3aad4a8b43e8351ca4db",
       "dandiset_id": "000409",
       "dandiset_version": "0.230829.2050",
       "gates": {
@@ -308,7 +308,7 @@
       "naive_span_s": 300.0,
       "overlay_chain_valid": true,
       "overlay_journal_path": "000409/dandi-000409-ibl-np1-zarr/a7d4ebc7ae4493cf/.sorrel/overlay.journal.jsonl",
-      "overlay_journal_sha256": "afbcb12b7dc4e976e644a994370e07d9a44f1c5213210773ffdc18f6771c0f9d",
+      "overlay_journal_sha256": "af1a77d50c827410ea3750ec7854e10a4022cafa0ec1d3a13410c9710bb37e3f",
       "recorded_duration_s": 300.0,
       "species": "Mus musculus",
       "verified_findings": [
@@ -388,7 +388,7 @@
       "audit_status": "verified",
       "baseline_hash": "28f552c36982e5dd2bc181d4b002e10140ef505b965cedfc3e8d09ed8ff33f71",
       "curation_audit_path": "000021/dandi-000021-allen-np1-multiprobe/28f552c36982e5dd/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "0752437a7bedf6399ff16a0d72afb6085f7fec598a7e635687859f97773a5722",
+      "curation_audit_sha256": "260a382d628b0238497f8d195c693cac128dbcaa86e807774e0c6f5976af6043",
       "dandiset_id": "000021",
       "dandiset_version": "0.210812.1515",
       "gates": {
@@ -436,7 +436,7 @@
       "naive_span_s": 240.0,
       "overlay_chain_valid": true,
       "overlay_journal_path": "000021/dandi-000021-allen-np1-multiprobe/28f552c36982e5dd/.sorrel/overlay.journal.jsonl",
-      "overlay_journal_sha256": "af9c3682579cb730e6f84d1bdac61c83201466bf5181b3a4fb72c3b81aead9af",
+      "overlay_journal_sha256": "0ba2287d887763b406514e18e31fe02e905d2e18d31a31caede54164be1bdd22",
       "recorded_duration_s": 240.0,
       "species": "Mus musculus",
       "verified_findings": [
@@ -470,7 +470,7 @@
       "audit_status": "verified",
       "baseline_hash": "a789db2a27baf9d0b6c2836101a9b8126ba46c7a5853d30c434851553c1339b6",
       "curation_audit_path": "000576/dandi-000576-human-intracranial/a789db2a27baf9d0/.sorrel/curation_audit.json",
-      "curation_audit_sha256": "b306ded019cd51f928f2dd5b09654076a2285a3738b2dbacee8a1233c006d687",
+      "curation_audit_sha256": "d9c2786d9d993ad02c7065d12e0e3fc68759708000b7609093390b565be88ef2",
       "dandiset_id": "000576",
       "dandiset_version": "0.240610.1800",
       "gates": {
@@ -518,7 +518,7 @@
       "naive_span_s": 260.0,
       "overlay_chain_valid": true,
       "overlay_journal_path": "000576/dandi-000576-human-intracranial/a789db2a27baf9d0/.sorrel/overlay.journal.jsonl",
-      "overlay_journal_sha256": "49dd5ad6dcfa0897954913dd5247093e512a7e66d57b4fc2fede7baa34635740",
+      "overlay_journal_sha256": "e624aa678e5968a6725194ebc84668791dc0e4581277c1a210f4d018b04f6948",
       "recorded_duration_s": 260.0,
       "species": "Homo sapiens",
       "verified_findings": [
@@ -892,9 +892,9 @@
     }
   },
   "provenance": {
-    "auditor_sha256": "f9aee0d86cfaf9eb0248e5492fd6473a2ad65dd65f095d935f31e39c67546b99",
+    "auditor_sha256": "c1e9c1c7aad70b9a49231d0cb503a6abd9a5f699d6641040023be4e2ec933184",
     "auditor_version": "dandi-audit-1.0.0",
-    "generated_utc": "2026-12-17T20:21:09Z",
+    "generated_utc": "2026-12-22T21:35:18Z",
     "mode": "fixture",
     "non_destructive_verified": true
   },

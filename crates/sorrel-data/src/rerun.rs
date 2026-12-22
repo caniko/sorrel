@@ -1482,9 +1482,12 @@ fn crop_anchors<P: DataProvider>(
     }))
 }
 
+/// Python sidecar script executed inside an isolated crop directory for local sorter reruns.
+pub const RERUN_SCRIPT: &str = include_str!("sorrel_rerun.py");
+
 #[cfg(windows)]
-#[path = "../../sorrel/src/rerun/windows_job.rs"]
-mod windows_job;
+#[doc(hidden)]
+pub mod windows_job;
 
 // Keep the group leader unreaped until its workers have been signalled.
 // try_wait reaps the pid, making a subsequent killpg unsafe.
@@ -1657,7 +1660,7 @@ fn run_local(
     let tmp = CropTempDir::new("sorrel-crop-")?;
     let root = tmp.path().canonicalize()?;
     let script = root.join("sorrel_rerun.py");
-    fs::write(&script, include_bytes!("../../sorrel/src/sorrel_rerun.py"))?;
+    fs::write(&script, RERUN_SCRIPT)?;
     let input = root.join("plan.json");
     let output = root.join("output.json");
     fs::write(&input, serde_json::to_vec(plan)?)?;

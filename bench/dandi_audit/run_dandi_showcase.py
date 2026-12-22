@@ -966,9 +966,13 @@ def run_dandi_showcase(
 ) -> dict[str, Any]:
     """Run the full non-destructive DANDI archive audit showcase and emit Figure 5 summary."""
     safe_overlay_root = assert_isolated_write_path(Path(overlay_root))
-    is_fixture_payload = payloads is None or mode == "fixture"
     asset_payloads = list(payloads) if payloads is not None else build_curated_dandi_fixtures(seed=seed)
-
+    has_fixture_pin = any(
+        str(p.manifest.extra.get("pin_provenance", "")).startswith("fixture")
+        for p in asset_payloads
+    )
+    is_fixture_payload = payloads is None or mode == "fixture" or has_fixture_pin
+    effective_mode = "fixture" if is_fixture_payload else mode
     live_api_checks: dict[str, dict[str, Any]] = {}
     if verify_live_api:
         # Read-only metadata cross-check against public DANDI REST API.
@@ -1108,13 +1112,14 @@ def run_dandi_showcase(
                 "denominator": denom,
                 "rate": round(cnt / denom, 6) if denom > 0 and a["audit_status"] == "verified" else 0.0,
             })
+    clock_blocked_count = int(gate_summary["clock_scaling_blocked_assets"])
     figure5_summary.extend([
         {
             "panel": "C_double_verification_gates",
             "category": "gate1_clock_mismatch_blocked_assets",
-            "count": len(blocked_assets),
+            "count": clock_blocked_count,
             "denominator": len(audited_assets),
-            "rate": round(len(blocked_assets) / max(1, len(audited_assets)), 6),
+            "rate": round(clock_blocked_count / max(1, len(audited_assets)), 6),
         },
         {
             "panel": "C_double_verification_gates",
@@ -1138,7 +1143,7 @@ def run_dandi_showcase(
             "auditor_version": AUDITOR_VERSION,
             "auditor_sha256": _compute_auditor_sha256(),
             "generated_utc": utc_now_iso(),
-            "mode": mode,
+            "mode": effective_mode,
             "non_destructive_verified": True,
         },
         "manifest_summary": {
@@ -1191,7 +1196,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_live_api=args.verify_live_api,
     )
     safe_out.parent.mkdir(parents=True, exist_ok=True)
-    safe_out.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    safe_out.write_bytes((json.dumps(summary, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return 0
 
 

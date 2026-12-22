@@ -343,7 +343,7 @@
         || pkgs.lib.hasSuffix "sorrel-remote/wordlist.txt" path
         # SpikeInterface sidecars embedded with include_str!.
         || pkgs.lib.hasSuffix "crates/sorrel/src/sorrel_auto.py" path
-        || pkgs.lib.hasSuffix "crates/sorrel/src/sorrel_rerun.py" path
+        || pkgs.lib.hasSuffix "crates/sorrel-data/src/sorrel_rerun.py" path
         # `sorrel agent-guide`'s primer, also embedded with include_str!.
         || pkgs.lib.hasSuffix "crates/sorrel/src/agent_guide.md" path
         # NWB export's embedded metric definitions and cached schemas.

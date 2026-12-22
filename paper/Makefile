@@ -76,8 +76,8 @@ resolve:
 clean:
 	rm -f *.aux *.bbl *.blg *.fdb_latexmk *.fls *.log *.out *.toc *.lof *.lot *.synctex.gz main.pdf main_compact.pdf
 	rm -f supplement/*.aux supplement/*.bbl supplement/*.blg supplement/*.fdb_latexmk \
-	      supplement/*.fls supplement/*.log supplement/*.out supplement/*.toc supplement/*.synctex.gz \
-	      supplement/supplement.pdf
+	      supplement/*.fls supplement/*.log supplement/*.out supplement/*.toc supplement/*.lof \
+	      supplement/*.lot supplement/*.synctex.gz supplement/supplement.pdf
 
 distclean: clean
 	rm -f figures/generated/*.pdf

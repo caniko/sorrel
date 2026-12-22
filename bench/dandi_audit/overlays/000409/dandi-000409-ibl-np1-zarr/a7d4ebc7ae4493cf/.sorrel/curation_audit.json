@@ -135,10 +135,10 @@
       "uncapped_ms": 0
     },
     "head": 6,
-    "head_hash": "8b83dd5f90b88bf8",
+    "head_hash": "16e39867af944b95",
     "head_moves": 0,
     "idle_cap_ms": 180000,
-    "journal_hash": "afbcb12b7dc4e976e644a994370e07d9a44f1c5213210773ffdc18f6771c0f9d",
+    "journal_hash": "af1a77d50c827410ea3750ec7854e10a4022cafa0ec1d3a13410c9710bb37e3f",
     "node_count": 7,
     "propose_only": {
       "acceptance_precision": null,
@@ -154,7 +154,7 @@
       "pending": 0,
       "superseded": 0
     },
-    "sealed_original_present": true
+    "sealed_original_present": false
   },
   "verified_findings_count": 7
 }

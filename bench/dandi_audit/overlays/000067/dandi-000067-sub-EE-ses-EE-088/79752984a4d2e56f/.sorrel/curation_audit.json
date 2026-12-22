@@ -145,7 +145,7 @@
       "pending": 0,
       "superseded": 0
     },
-    "sealed_original_present": true
+    "sealed_original_present": false
   },
   "verified_findings_count": 0
 }

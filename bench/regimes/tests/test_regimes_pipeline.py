@@ -1870,3 +1870,69 @@ class TestAdversarialReviewRegressions:
             HoldoutUnlockRequest(unlock=True, reason="Audit /mnt/lab/animal42/session for release").validate()
         with pytest.raises(BenchmarkHygieneError, match="filesystem path"):
             assert_no_holdout_leak_in_payload({"reason": "Read /mnt/lab/animal42/session"}, [])
+
+    def test_review_regressions_dandi_mode_overlay_and_fig5_gates(self, tmp_path: Path) -> None:
+        """Regression tests for DANDI fixture mode guard, overlay sealed_original/LF-hash, and Fig 5 gate counts."""
+        from dataclasses import replace
+        import hashlib
+        from bench.dandi_audit.run_dandi_showcase import (
+            build_curated_dandi_fixtures,
+            run_dandi_showcase,
+        )
+        from paper.figures.build_figures import load_json_optional
+        from paper.scripts.resolve_metrics import check_artifact_eligibility
+
+        # Finding 2: Synthetic fixtures (payloads=None) MUST force provenance.mode="fixture"
+        # even if caller passes mode="live", so publication guards reject them.
+        spoofed = run_dandi_showcase(overlay_root=tmp_path / "ov_spoofed", mode="live")
+        assert spoofed["provenance"]["mode"] == "fixture"
+        assert check_artifact_eligibility("dandi_audit.json", spoofed) is not None
+        assert check_artifact_eligibility("dandi_audit.json", spoofed, allow_fixture=True) is None
+        out_dir = tmp_path / "fig_check"
+        out_dir.mkdir()
+        (out_dir / "dandi_audit.json").write_bytes((json.dumps(spoofed) + "\n").encode("utf-8"))
+        assert load_json_optional(out_dir, "dandi_audit.json") is None
+        assert load_json_optional(out_dir, "dandi_audit.json", allow_fixture=True) is not None
+
+        # Findings 3 & 4: Non-destructive DANDI overlays without sorrel_original/ROOT+spike_clusters.npy
+        # must report sealed_original_present=False, and curation_audit_sha256 must match written LF bytes.
+        ov_root = tmp_path / "ov_spoofed"
+        for asset in spoofed["assets"]:
+            audit_file = ov_root / asset["curation_audit_path"]
+            raw = audit_file.read_bytes()
+            assert b"\r\n" not in raw
+            assert hashlib.sha256(raw).hexdigest() == asset["curation_audit_sha256"]
+            card = json.loads(raw.decode("utf-8"))
+            assert card["telemetry"]["sealed_original_present"] is False
+
+        # Finding 5: Asset passing Gate 1 but blocked by Gate 2 epoch containment must NOT increment
+        # figure5_summary gate1_clock_mismatch_blocked_assets.
+        fixtures = build_curated_dandi_fixtures()
+        clean_asset = fixtures[0]
+        # Truncate declared epochs so spikes fall outside recorded epochs (triggers Gate 2 block, passes Gate 1).
+        epoch_blocked = replace(
+            clean_asset,
+            manifest=replace(
+                clean_asset.manifest,
+                asset_id="dandi-epoch-blocked-test",
+                extra={"pin_provenance": "dandi_api_verified"},
+            ),
+            epochs_s=[(0.0, 10.0)],
+        )
+        res = run_dandi_showcase(
+            overlay_root=tmp_path / "ov_epoch",
+            payloads=[epoch_blocked],
+            mode="live",
+        )
+        assert res["provenance"]["mode"] == "live"
+        assert res["assets"][0]["audit_status"] == "gate2_epoch_containment_blocked"
+        assert res["gate_verification_summary"]["clock_scaling_blocked_assets"] == 0
+        assert res["gate_verification_summary"]["epoch_containment_blocked_assets"] == 1
+        gate1_row = next(
+            r
+            for r in res["figure5_summary"]
+            if r["panel"] == "C_double_verification_gates"
+            and r["category"] == "gate1_clock_mismatch_blocked_assets"
+        )
+        assert gate1_row["count"] == 0
+        assert gate1_row["rate"] == 0.0
