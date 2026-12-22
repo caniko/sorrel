@@ -25,17 +25,29 @@
 //! - Skip clusters with fewer than [`MIN_CLUSTER_SPIKES`] spikes — the
 //!   metrics return `f32::NAN` rather than misleading values.
 
-use crate::linalg::{chi2_sf, covariance, invert, log_det, mahalanobis_sq, row_mean, Sym};
+use crate::linalg::{
+    chi2_sf, cholesky, covariance, invert, log_det, mahalanobis_sq, row_mean, Sym,
+};
 
-/// Minimum cluster size for which the Mahalanobis-based metrics are
-/// considered meaningful. Below this the covariance is too noisy to invert
-/// even with regularisation. Matches `spikeinterface`'s default of 50.
+/// Sorrel's sample-size gate for the isolation bundle, not a requirement
+/// of the SpikeInterface low-level PC functions.
 pub const MIN_CLUSTER_SPIKES: usize = 50;
 
-/// Tikhonov ridge added to the covariance diagonal before inversion. Tiny —
-/// only kicks in for nearly-singular matrices; real clusters with even a
-/// few hundred spikes are far above this floor.
+/// Scale-relative ridge for deficient PC covariances and pairwise overlaps.
 const RIDGE_FRAC: f64 = 1e-4;
+
+// Preserve the unregularised Schmitzer-Torbert metric on full-rank data.
+// Small pivots (including N <= D) need regularisation, not a matrix inverse.
+fn covariance_factor(mut cov: Sym) -> Option<Sym> {
+    let scale = (0..cov.d).map(|i| cov.get(i, i)).sum::<f64>() / cov.d as f64;
+    if scale <= 0.0 {
+        return None;
+    }
+    cholesky(&cov, scale * 1e-8).or_else(|| {
+        cov.ridge(scale * RIDGE_FRAC);
+        cholesky(&cov, 0.0)
+    })
+}
 
 /// Bundle of PC-feature isolation metrics for one cluster vs. its
 /// background. Any field is `NaN` if the inputs were degenerate (too few
@@ -139,80 +151,70 @@ pub fn isolation_metrics(
     if d == 0 || features.is_empty() || is_in_cluster.is_empty() {
         return out;
     }
-    let n_total = is_in_cluster.len();
-    if features.len() != n_total * d {
+    if is_in_cluster.len().checked_mul(d) != Some(features.len()) {
         return out;
     }
-    // Partition rows into in / out (as f64 so the linalg routines run at
-    // higher precision; PC features themselves are float32).
-    let mut in_rows: Vec<f64> = Vec::new();
-    let mut out_rows: Vec<f64> = Vec::new();
-    for (i, &is_in) in is_in_cluster.iter().enumerate() {
-        let row = &features[i * d..(i + 1) * d];
-        if !row.iter().all(|v| v.is_finite()) {
-            continue;
-        }
-        if is_in {
-            in_rows.extend(row.iter().map(|&v| v as f64));
-        } else {
-            out_rows.extend(row.iter().map(|&v| v as f64));
-        }
-    }
+    let (in_rows, out_rows) = partition_rows(features, is_in_cluster, d);
     let n_in = in_rows.len() / d;
     let n_out = out_rows.len() / d;
     out.n_in = n_in as u32;
     out.n_out = n_out as u32;
 
-    if n_in < MIN_CLUSTER_SPIKES || n_out == 0 {
+    if n_in < MIN_CLUSTER_SPIKES || n_out < 2 {
         return out;
     }
 
-    // Cluster centroid + covariance (Bessel-corrected).
-    let mu = row_mean(&in_rows, n_in, d);
-    let mut cov = covariance(&in_rows, n_in, d);
-    // Tikhonov regularisation: ridge proportional to mean diagonal so the
-    // scale is sensible regardless of feature units.
-    let mean_diag = (0..d).map(|i| cov.get(i, i)).sum::<f64>() / d as f64;
-    cov.ridge(mean_diag * RIDGE_FRAC);
-    // d-prime and silhouette use their own (pooled / centroid) geometry and
-    // don't depend on the cluster-covariance inverse, so compute them up front
-    // — they stay valid even on the singular-covariance fallback path below.
+    out.nn_isolation = nn_isolation_metric(features, is_in_cluster, d, k_nn);
     out.d_prime = lda_d_prime(features, is_in_cluster, d);
     out.silhouette = simplified_silhouette(features, is_in_cluster, d);
 
-    if invert(&mut cov, 1e-12).is_none() {
-        // Even with the ridge, the covariance is singular — typical only
-        // when every cluster spike has identical features. Leave the
-        // Mahalanobis-based metrics as NaN.
-        out.nn_isolation = nn_isolation_metric(features, is_in_cluster, d, k_nn);
-        return out;
-    }
-    let inv_cov: Sym = cov; // it's been overwritten in place
+    (out.isolation_distance_sq, out.l_ratio) = mahalanobis_rows(&in_rows, &out_rows, d);
+    out
+}
 
-    // Mahalanobis² of every non-cluster point against the cluster mean.
-    let mut d2: Vec<f64> = Vec::with_capacity(n_out);
-    for i in 0..n_out {
-        let row = &out_rows[i * d..(i + 1) * d];
-        d2.push(mahalanobis_sq(row, &mu, &inv_cov));
+/// `(isolation_distance_sq, l_ratio)` without the 50-spike QC gate.
+/// Intended for comparisons, not automatic acceptance of small clusters.
+/// Both classes need two finite rows. A zero covariance has no scale;
+/// a deficient but nonzero covariance gets a relative ridge.
+pub fn mahalanobis_metrics(features: &[f32], labels: &[bool], d: usize) -> (f32, f32) {
+    if d == 0 || labels.len().checked_mul(d) != Some(features.len()) {
+        return (f32::NAN, f32::NAN);
     }
-    d2.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (a, b) = partition_rows(features, labels, d);
+    mahalanobis_rows(&a, &b, d)
+}
+
+fn mahalanobis_rows(in_rows: &[f64], out_rows: &[f64], d: usize) -> (f32, f32) {
+    let (n_in, n_out) = (in_rows.len() / d, out_rows.len() / d);
+    if n_in < 2 || n_out < 2 {
+        return (f32::NAN, f32::NAN);
+    }
+    let Some(l) = covariance_factor(covariance(in_rows, n_in, d)) else {
+        return (f32::NAN, f32::NAN);
+    };
+    let mu = row_mean(in_rows, n_in, d);
+    // ||L^-1 (x - mu)||², without forming the precision matrix.
+    let mut delta = vec![0.0; d];
+    let mut d2 = Vec::with_capacity(n_out);
+    for row in out_rows.chunks_exact(d) {
+        for j in 0..d {
+            delta[j] = row[j] - mu[j];
+        }
+        l.forward(&mut delta);
+        d2.push(delta.iter().map(|x| x * x).sum::<f64>());
+    }
 
     // Isolation distance: Mahalanobis² of the n_in-th closest non-cluster
     // point. If there are fewer than n_in non-cluster points, the metric is
     // undefined (per Schmitzer-Torbert).
-    if n_out >= n_in {
-        out.isolation_distance_sq = d2[n_in - 1] as f32;
-    }
+    let distance = if n_out >= n_in {
+        *d2.select_nth_unstable_by(n_in - 1, f64::total_cmp).1 as f32
+    } else {
+        f32::NAN
+    };
     // L-ratio: Σ_i χ²-survival(d²_i, df=d) / n_in.
     let l_sum: f64 = d2.iter().map(|&v| chi2_sf(v, d as f64)).sum();
-    out.l_ratio = (l_sum / n_in as f64) as f32;
-
-    // NN-isolation: walks the full feature buffer, so we feed it the
-    // original (unsplit) inputs and get to share the partition pass above
-    // for free in callers that need it later.
-    out.nn_isolation = nn_isolation_metric(features, is_in_cluster, d, k_nn);
-
-    out
+    (distance, (l_sum / n_in as f64) as f32)
 }
 
 /// Separation metrics and finite row counts for two clusters.
@@ -313,112 +315,91 @@ pub fn pairwise_separation(feats_a: &[f32], feats_b: &[f32], d: usize) -> Pairwi
     out
 }
 
-/// Nearest-neighbour isolation only (Chung et al. 2017 `nn_hit_rate`-style).
-/// Cheap and works even when the covariance is singular; useful as a fallback
-/// signal when the Mahalanobis-based metrics return NaN.
-///
-/// The in-cluster and background populations are **balanced** before counting
-/// neighbours: the background is sub-sampled down to the cluster size so the
-/// hit rate measures genuine feature-space separation rather than the
-/// in/out population ratio. Without balancing, a well-isolated cluster that is
-/// only a small fraction of all spikes reads artificially low, because near
-/// its boundary the far more numerous background spikes dominate the
-/// neighbour list (this matches SpikeInterface's balanced `nn_hit_rate`).
+/// Fraction of target neighbours among target queries; see [`nn_hit_miss_rates`].
 pub fn nn_isolation_metric(features: &[f32], is_in_cluster: &[bool], d: usize, k: usize) -> f32 {
-    let n = is_in_cluster.len();
-    if n == 0 || d == 0 || k == 0 || features.len() != n * d {
-        return f32::NAN;
-    }
-    let n_in: usize = is_in_cluster.iter().filter(|&&b| b).count();
-    if n_in < 2 {
-        return f32::NAN;
-    }
-    let n_out = n - n_in;
-    if n_out == 0 {
-        return f32::NAN;
-    }
+    nn_hit_miss_rates(features, is_in_cluster, d, k).0
+}
 
-    // Balanced neighbour pool: every in-cluster spike plus a deterministically
-    // strided subsample of the background, sized to ~n_in so neither
-    // population dominates the k-NN counts.
-    let out_stride = (n_out / n_in).max(1);
-    let mut pool: Vec<usize> = Vec::with_capacity(2 * n_in);
-    let mut out_seen = 0usize;
-    for (i, &b) in is_in_cluster.iter().enumerate() {
-        if b {
-            pool.push(i);
+/// `(nn_hit_rate, nn_miss_rate)`: fraction of neighbours labelled target
+/// for target and background queries respectively. Unlike SI's global
+/// `max_spikes` cap, evenly thin only the larger finite class to the size
+/// of the smaller. Query every retained row, excluding self. Neighbours
+/// tied at rank k share the remaining votes equally, independent of input
+/// label order. Both rates are NaN without two rows per class.
+pub fn nn_hit_miss_rates(features: &[f32], labels: &[bool], d: usize, k: usize) -> (f32, f32) {
+    if d == 0 || k == 0 || labels.len().checked_mul(d) != Some(features.len()) {
+        return (f32::NAN, f32::NAN);
+    }
+    let mut classes = [Vec::new(), Vec::new()];
+    for (i, row) in features.chunks_exact(d).enumerate() {
+        if row.iter().all(|x| x.is_finite()) {
+            classes[usize::from(labels[i])].push(i);
+        }
+    }
+    let n = classes[0].len().min(classes[1].len());
+    if n < 2 {
+        return (f32::NAN, f32::NAN);
+    }
+    let mut pool = Vec::with_capacity(2 * n);
+    for class in classes {
+        pool.extend((0..n).map(|i| class[(i as u128 * class.len() as u128 / n as u128) as usize]));
+    }
+    // Visit each side of the query in first-PC order. Once the first
+    // coordinate alone exceeds the kth distance the remaining side is pruned.
+    pool.sort_unstable_by(|&a, &b| features[a * d].total_cmp(&features[b * d]));
+    let k = k.min(pool.len() - 1);
+    let mut votes = [0.0; 2];
+    let mut best: Vec<(f64, bool)> = Vec::with_capacity(k + 1);
+    for (pos, &i) in pool.iter().enumerate() {
+        best.clear();
+        let x = &features[i * d..][..d];
+        // Extra neighbours tied with the last retained distance.
+        let (mut tied, mut tied_in) = (0usize, 0usize);
+        let mut visit = |&j: &usize| {
+            let y = &features[j * d..][..d];
+            let mut dist = (f64::from(x[0]) - f64::from(y[0])).powi(2);
+            if best.len() == k && dist > best[k - 1].0 {
+                return false;
+            }
+            for r in 1..d {
+                dist += (f64::from(x[r]) - f64::from(y[r])).powi(2);
+            }
+            if best.len() < k || dist < best[k - 1].0 {
+                let at = best.partition_point(|v| v.0 < dist);
+                best.insert(at, (dist, labels[j]));
+                if best.len() > k {
+                    let (removed, inside) = best[k];
+                    best.truncate(k);
+                    if removed == best[k - 1].0 {
+                        tied += 1;
+                        tied_in += usize::from(inside);
+                    } else {
+                        (tied, tied_in) = (0, 0);
+                    }
+                }
+            } else if dist == best[k - 1].0 {
+                tied += 1;
+                tied_in += usize::from(labels[j]);
+            }
+            true
+        };
+        pool[..pos].iter().rev().all(&mut visit);
+        pool[pos + 1..].iter().all(visit);
+        let strict = if tied == 0 {
+            k
         } else {
-            if out_seen.is_multiple_of(out_stride) {
-                pool.push(i);
-            }
-            out_seen += 1;
+            best.partition_point(|v| v.0 < best[k - 1].0)
+        };
+        let hits = |rows: &[(f64, bool)]| rows.iter().filter(|v| v.1).count();
+        let mut own = hits(&best[..strict]) as f64;
+        if tied > 0 {
+            own += (k - strict) as f64 * (tied_in + hits(&best[strict..])) as f64
+                / (tied + k - strict) as f64;
         }
+        votes[usize::from(labels[i])] += own;
     }
-
-    // Sub-sample the query points for cost: brute-force k-NN is
-    // O(queries × pool × d), e.g. 200 × ~2·n_in × 3.
-    const TARGET: usize = 200;
-    let stride = (n_in / TARGET).max(1);
-    let k_eff = k.min(pool.len() - 1);
-    if k_eff == 0 {
-        return f32::NAN;
-    }
-
-    // Query points: strided in-cluster spikes.
-    let queries: Vec<usize> = is_in_cluster
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| b.then_some(i))
-        .step_by(stride)
-        .collect();
-    if queries.is_empty() {
-        return f32::NAN;
-    }
-    #[cfg(feature = "parallel")]
-    use rayon::prelude::*;
-    #[cfg(feature = "parallel")]
-    let queries_iter = queries.par_iter();
-    #[cfg(not(feature = "parallel"))]
-    let queries_iter = queries.iter();
-    let votes = queries_iter.map(|&i| {
-        let xi = &features[i * d..(i + 1) * d];
-        let mut topk: Vec<(f32, bool)> = Vec::with_capacity(k_eff + 1);
-        for &j in &pool {
-            if j == i {
-                continue;
-            }
-            let xj = &features[j * d..(j + 1) * d];
-            let mut d2 = 0.0_f32;
-            for r in 0..d {
-                let diff = xi[r] - xj[r];
-                d2 += diff * diff;
-            }
-            if topk.len() < k_eff {
-                topk.push((d2, is_in_cluster[j]));
-                topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            } else if d2 < topk[k_eff - 1].0 {
-                topk[k_eff - 1] = (d2, is_in_cluster[j]);
-                topk.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            }
-        }
-        let mut own = 0u32;
-        let total = topk.len() as u32;
-        for &(_, is_in_other) in &topk {
-            if is_in_other {
-                own += 1;
-            }
-        }
-        (own, total)
-    });
-    let add = |(o1, t1), (o2, t2)| (o1 + o2, t1 + t2);
-    #[cfg(feature = "parallel")]
-    let (own, total) = votes.reduce(|| (0, 0), add);
-    #[cfg(not(feature = "parallel"))]
-    let (own, total) = votes.fold((0, 0), add);
-    if total == 0 {
-        return f32::NAN;
-    }
-    own as f32 / total as f32
+    let total = n as f64 * k as f64;
+    ((votes[1] / total) as f32, (votes[0] / total) as f32)
 }
 
 /// Partition a row-major `(n, d)` feature buffer into in-cluster and
@@ -454,7 +435,7 @@ fn partition_rows(features: &[f32], is_in_cluster: &[bool], d: usize) -> (Vec<f6
 /// covariance is singular even after ridging.
 pub fn lda_d_prime(features: &[f32], is_in_cluster: &[bool], d: usize) -> f32 {
     let n = is_in_cluster.len();
-    if d == 0 || n == 0 || features.len() != n * d {
+    if d == 0 || n == 0 || n.checked_mul(d) != Some(features.len()) {
         return f32::NAN;
     }
     let (in_rows, out_rows) = partition_rows(features, is_in_cluster, d);
@@ -478,33 +459,29 @@ pub fn lda_d_prime(features: &[f32], is_in_cluster: &[bool], d: usize) -> f32 {
             sw.set(r, c, v);
         }
     }
-    let mean_diag = (0..d).map(|i| sw.get(i, i)).sum::<f64>() / d as f64;
-    sw.ridge(mean_diag * RIDGE_FRAC);
-    if invert(&mut sw, 1e-12).is_none() {
+    let Some(l) = covariance_factor(sw) else {
         return f32::NAN;
-    }
-    // Fisher axis w = Σ_w⁻¹ (μ_in − μ_out).
-    let diff: Vec<f64> = (0..d).map(|j| mu_in[j] - mu_out[j]).collect();
-    let w: Vec<f64> = (0..d)
-        .map(|r| (0..d).map(|c| sw.get(r, c) * diff[c]).sum::<f64>())
-        .collect();
-
-    // Project each class onto w and take its mean / population variance.
-    let project = |rows: &[f64], count: usize| -> (f64, f64) {
-        let projs: Vec<f64> = (0..count)
-            .map(|i| (0..d).map(|j| w[j] * rows[i * d + j]).sum::<f64>())
-            .collect();
-        let mean = projs.iter().sum::<f64>() / count as f64;
-        let var = projs.iter().map(|&p| (p - mean).powi(2)).sum::<f64>() / count as f64;
-        (mean, var)
     };
-    let (m_in, v_in) = project(&in_rows, n_in);
-    let (m_out, v_out) = project(&out_rows, n_out);
-    let pooled = 0.5 * (v_in + v_out);
-    if pooled <= 0.0 || pooled.is_nan() {
+    if mu_in == mu_out {
+        return 0.0;
+    }
+    let mut w: Vec<f64> = (0..d).map(|j| mu_in[j] - mu_out[j]).collect();
+    l.forward(&mut w);
+    l.solve_transpose(&mut w);
+
+    // Population variance of projected, centred rows (SI uses ddof=0).
+    let variance = |rows: &[f64], mu: &[f64]| {
+        rows.chunks_exact(d)
+            .map(|row| (0..d).map(|j| w[j] * (row[j] - mu[j])).sum::<f64>().powi(2))
+            .sum::<f64>()
+            / (rows.len() / d) as f64
+    };
+    let pooled = 0.5 * (variance(&in_rows, &mu_in) + variance(&out_rows, &mu_out));
+    if pooled <= 0.0 {
         return f32::NAN;
     }
-    ((m_in - m_out).abs() / pooled.sqrt()) as f32
+    let separation = (0..d).map(|j| w[j] * (mu_in[j] - mu_out[j])).sum::<f64>();
+    (separation.abs() / pooled.sqrt()) as f32
 }
 
 /// Simplified silhouette (Hruschka et al. 2004) of the cluster against its
@@ -521,7 +498,7 @@ pub fn lda_d_prime(features: &[f32], is_in_cluster: &[bool], d: usize) -> f32 {
 /// Returns `NaN` when either side is empty.
 pub fn simplified_silhouette(features: &[f32], is_in_cluster: &[bool], d: usize) -> f32 {
     let n = is_in_cluster.len();
-    if d == 0 || n == 0 || features.len() != n * d {
+    if d == 0 || n == 0 || n.checked_mul(d) != Some(features.len()) {
         return f32::NAN;
     }
     let (in_rows, out_rows) = partition_rows(features, is_in_cluster, d);
@@ -723,13 +700,21 @@ mod tests {
         let mut is_in = vec![true; n_in];
         is_in.extend(vec![false; 200]);
         let m = isolation_metrics(&feats, &is_in, 2, 5);
-        // After the ridge the covariance becomes invertible, so we may
-        // still get a finite Mahalanobis-based answer; what we *insist*
-        // on is that NN-isolation is finite and large (every neighbour of
-        // a cluster point will be another cluster point because they're
-        // colocated).
+        // A zero covariance provides no scale for a relative ridge.
+        assert!(m.isolation_distance_sq.is_nan() && m.l_ratio.is_nan());
         assert!(m.nn_isolation.is_finite());
         assert!(m.nn_isolation > 0.95);
+    }
+
+    #[test]
+    fn identical_pcs_cannot_manufacture_perfect_isolation() {
+        let labels: Vec<_> = (0..98).map(|i| i < 49).collect();
+        let x = [1.0; 98];
+        assert!(mahalanobis_metrics(&x, &labels, 1).0.is_nan());
+        assert_eq!(
+            nn_hit_miss_rates(&x, &labels, 1, 5),
+            (48.0 / 97.0, 49.0 / 97.0)
+        );
     }
 
     #[test]

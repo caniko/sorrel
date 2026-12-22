@@ -93,20 +93,16 @@ pub fn presence_cv(times: &[SampleIndex], span: impl Into<SessionSpan>, n_bins: 
     if times.is_empty() || n_bins == 0 || total_duration_samples == 0 {
         return f32::NAN;
     }
-    let bin_width = (total_duration_samples as f64 / n_bins as f64).max(1.0);
-    let mut counts = vec![0u32; n_bins];
-    for (_, offset) in span.recorded_offsets(times) {
-        let idx = (offset as f64 / bin_width) as usize;
-        if idx < n_bins {
-            counts[idx] += 1;
-        }
+    let mut counts = vec![0f64; n_bins];
+    for offset in crate::metrics::recorded_offsets(&span, times) {
+        counts[crate::metrics::presence_bin(offset, total_duration_samples, n_bins)] += 1.0;
     }
-    let counts_f32: Vec<f32> = counts.iter().map(|&c| c as f32).collect();
-    let m = crate::distribution::Moments::from_f32(&counts_f32);
-    if m.mean <= 0.0 {
+    let mean = counts.iter().sum::<f64>() / n_bins as f64;
+    if mean <= 0.0 {
         return f32::NAN;
     }
-    (m.m2.sqrt() / m.mean) as f32
+    let var = counts.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n_bins as f64;
+    (var.sqrt() / mean) as f32
 }
 
 /// Walk the spike train in `n_windows` evenly-sized time slices and compute
@@ -202,7 +198,7 @@ pub fn longest_silent_gap_frac(times: &[SampleIndex], span: impl Into<SessionSpa
     }
     let mut previous = 0;
     let mut max_gap = 0;
-    for (_, offset) in span.recorded_offsets(times) {
+    for offset in crate::metrics::recorded_offsets(&span, times) {
         max_gap = max_gap.max(offset.saturating_sub(previous));
         previous = offset;
     }

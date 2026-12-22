@@ -119,9 +119,10 @@ pub fn row_mean(data: &[f64], n: usize, d: usize) -> Vec<f64> {
             out[j] += data[i * d + j];
         }
     }
-    let inv = 1.0 / n as f64;
+    // Multiplying by the rounded reciprocal can invent a nonzero
+    // covariance for a constant PC (e.g. 49 identical rows).
     for v in out.iter_mut() {
-        *v *= inv;
+        *v /= n as f64;
     }
     out
 }
@@ -172,9 +173,6 @@ pub(crate) fn covariance_with_mean(data: &[f64], n: usize, mean: &[f64]) -> Sym 
 /// Natural log of the determinant from the diagonal of a Cholesky factor.
 /// Returns `None` for non-finite entries or non-positive Cholesky pivots.
 pub fn log_det(m: &Sym) -> Option<f64> {
-    if m.d == 0 {
-        return Some(0.0);
-    }
     Cholesky::factor(m).map(|factor| factor.log_det)
 }
 
@@ -185,58 +183,63 @@ pub(crate) struct Cholesky {
 
 impl Cholesky {
     pub(crate) fn factor(m: &Sym) -> Option<Self> {
-        let d = m.d;
-        if m.data.len() != d.checked_mul(d)? || m.data.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let mut lower = Sym::zeros(d);
-        let mut sum = 0.0;
-        for i in 0..d {
-            for j in 0..=i {
-                let dot = (0..j)
-                    .map(|k| lower.get(i, k) * lower.get(j, k))
-                    .sum::<f64>();
-                let v = m.get(i, j) - dot;
-                if i == j {
-                    if v <= 0.0 || !v.is_finite() {
-                        return None;
-                    }
-                    let diag = v.sqrt();
-                    lower.set(i, i, diag);
-                    sum += diag.ln();
-                } else {
-                    lower.set(i, j, v / lower.get(j, j));
-                }
-            }
-        }
-        Some(Self {
-            lower,
-            log_det: 2.0 * sum,
-        })
+        let lower = cholesky(m, 0.0)?;
+        let log_det = 2.0 * (0..m.d).map(|i| lower.get(i, i).ln()).sum::<f64>();
+        Some(Self { lower, log_det })
     }
 
     /// Solve `L x = b` in place. The squared norm of `x` is `bᵀ Σ⁻¹ b`.
     pub(crate) fn whiten(&self, b: &mut [f64]) {
-        let d = self.lower.d;
-        for i in 0..d {
-            let correction: f64 = self.lower.data[i * d..i * d + i]
-                .iter()
-                .zip(&b[..i])
-                .map(|(l, x)| l * x)
-                .sum();
-            b[i] = (b[i] - correction) / self.lower.get(i, i);
-        }
+        self.lower.forward(b);
     }
 
     pub(crate) fn solve(&self, b: &mut [f64]) {
         self.whiten(b);
-        let d = self.lower.d;
-        for i in (0..d).rev() {
-            let x = b[i] / self.lower.get(i, i);
-            b[i] = x;
-            for (j, value) in b[..i].iter_mut().enumerate() {
-                *value -= self.lower.get(i, j) * x;
+        self.lower.solve_transpose(b);
+    }
+}
+
+/// Lower triangular factor. `floor` is a minimum acceptable squared pivot.
+pub(crate) fn cholesky(m: &Sym, floor: f64) -> Option<Sym> {
+    let d = m.d;
+    if m.data.len() != d.checked_mul(d)? || m.data.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut l = Sym::zeros(d);
+    for i in 0..d {
+        for j in 0..=i {
+            let dot = (0..j).map(|k| l.get(i, k) * l.get(j, k)).sum::<f64>();
+            let v = m.get(i, j) - dot;
+            if i == j {
+                if v <= floor || !v.is_finite() {
+                    return None;
+                }
+                l.set(i, i, v.sqrt());
+            } else {
+                l.set(i, j, v / l.get(j, j));
             }
+        }
+    }
+    Some(l)
+}
+
+impl Sym {
+    /// Solve L y = x in place on a lower Cholesky factor.
+    pub(crate) fn forward(&self, x: &mut [f64]) {
+        for i in 0..self.d {
+            let dot = self.data[i * self.d..i * self.d + i]
+                .iter()
+                .zip(&x[..i])
+                .map(|(l, x)| l * x)
+                .sum::<f64>();
+            x[i] = (x[i] - dot) / self.get(i, i);
+        }
+    }
+
+    pub(crate) fn solve_transpose(&self, x: &mut [f64]) {
+        for i in (0..self.d).rev() {
+            let dot = (i + 1..self.d).map(|j| self.get(j, i) * x[j]).sum::<f64>();
+            x[i] = (x[i] - dot) / self.get(i, i);
         }
     }
 }
