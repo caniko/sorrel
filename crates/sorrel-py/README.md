@@ -37,7 +37,7 @@ install a standalone extension wheel instead, from the same directory:
 
 ```sh
 maturin build --release --locked --out dist
-python -m pip install --no-index --find-links dist --force-reinstall sorrel-ephys==0.5.1
+python -m pip install --no-index --find-links dist --force-reinstall sorrel-ephys==0.6.0
 ```
 
 Neither local build needs a GUI for in-process sessions. To use the launcher,
