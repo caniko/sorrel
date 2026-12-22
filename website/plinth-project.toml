@@ -316,17 +316,18 @@ html = '''
 </details>
 '''
 
-[[pages.sections]]
-type = "nexus_highlights"
-id = "nexus-sorrel"
-heading = "Sorrel on Nexus"
-endpoint = "https://nexus.beloda.co/api/public/v1/highlights"
-ws_endpoint = "wss://nexus.beloda.co/api/public/v1/highlights/ws"
-track = "sorrel"
-max_items = 4
-fallback_href = "https://nexus.beloda.co/sorrel"
-fallback_label = "Browse Sorrel reviews on Nexus →"
-pending_note = "DANDI neurophysiology curation reviews are currently in verification and responsible-disclosure review on Nexus. Confirmed public records appear here automatically upon publication."
+# Re-enable once the first DANDI review clears its 30-day disclosure hold on Nexus.
+# [[pages.sections]]
+# type = "nexus_highlights"
+# id = "nexus-sorrel"
+# heading = "Sorrel on Nexus"
+# endpoint = "https://nexus.beloda.co/api/public/v1/highlights"
+# ws_endpoint = "wss://nexus.beloda.co/api/public/v1/highlights/ws"
+# track = "sorrel"
+# max_items = 4
+# fallback_href = "https://nexus.beloda.co/sorrel"
+# fallback_label = "Browse Sorrel reviews on Nexus →"
+# pending_note = "DANDI neurophysiology curation reviews are currently in verification and responsible-disclosure review on Nexus. Confirmed public records appear here automatically upon publication."
 
 [[pages.sections]]
 type = "install"
@@ -393,9 +394,9 @@ html = '''
 type = "install"
 id = "downloads"
 heading = "Desktop builds"
-intro = ""
+intro = "Verify downloads against SHA256SUMS.txt.minisig. Windows builds are currently unsigned and may trigger a SmartScreen warning."
 guide_href = "/docs/project/code-signing.html#verify-downloads"
-guide_label = "Verification and checksums"
+guide_label = "Code signing policy & verification"
 platforms = ["linux", "macos", "windows"]
 
 [[pages.sections.primary_routes]]
@@ -427,7 +428,7 @@ label = "Windows"
 audience = "x64"
 href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows.zip"
 link_label = "Download Windows x64 .zip"
-note = "Includes both the CLI and GUI launcher."
+note = "Includes both the CLI and GUI launcher. Unsigned binaries trigger a Windows SmartScreen prompt — verify SHA256SUMS.txt.minisig (see Code signing policy)."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
@@ -435,7 +436,7 @@ label = "Windows"
 audience = "ARM64"
 href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows.zip"
 link_label = "Download Windows ARM64 .zip"
-note = "Includes both the CLI and GUI launcher."
+note = "Includes both the CLI and GUI launcher. Unsigned binaries trigger a Windows SmartScreen prompt — verify SHA256SUMS.txt.minisig (see Code signing policy)."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
