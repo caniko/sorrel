@@ -1476,3 +1476,25 @@ def test_codex_round2_regressions_replay_alignment_and_recording_staging(tmp_pat
     assert meta["staged_recording"] == "XOVER_01.dat"
     assert meta["staged_recording_mode"] in ("hardlink", "symlink", "copy")
     assert "mouse42_secret" not in (dst_phy / "params.py").read_text(encoding="utf-8")
+
+
+def test_copy_pristine_to_temp_preserves_relative_recording_access(tmp_path: Path) -> None:
+    """Verify _copy_pristine_to_temp links raw recordings without copying bytes so Sorrel can open scratch dir."""
+    from bench.coauthor_study.extract_retrospective import _copy_pristine_to_temp
+
+    src = tmp_path / "pristine"
+    src.mkdir()
+    raw_file = src / "recording.dat"
+    raw_file.write_bytes(b"\x10\x20\x30\x40" * 16)
+    (src / "params.py").write_text(
+        "dat_path = 'recording.dat'\nn_channels_dat = 2\ndtype = 'int16'\noffset = 0\nsample_rate = 30000.0\nhp_filtered = True\n",
+        encoding="utf-8",
+    )
+    write_npy(src / "spike_times.npy", [10, 20], dtype="<u8")
+    write_npy(src / "spike_clusters.npy", [0, 0], dtype="<i4")
+
+    work = _copy_pristine_to_temp(src, tmp_path / "scratch")
+    linked = work / "recording.dat"
+    assert linked.is_file()
+    assert linked.is_symlink() or linked.stat().st_ino == raw_file.stat().st_ino
+    assert linked.read_bytes() == raw_file.read_bytes()

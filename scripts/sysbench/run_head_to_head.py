@@ -774,9 +774,9 @@ def benchmark_sorrel_scale(
         with SorrelMcpClient(sorrel_bin, iso_phy) as cli:
             _, lc_res = cli.call_tool("list_clusters", {})
             clusters = _parse_list_clusters_tsv(lc_res)
-            live_ids = [cid for cid, cnt in clusters if cnt > 10]
+            live_ids = sorted(cid for cid, cnt in clusters if cnt > 10)
             if len(live_ids) < 3:
-                live_ids = [cid for cid, _ in clusters]
+                live_ids = sorted(cid for cid, _ in clusters)
 
             # Warmup one metrics call
             cli.call_tool("metrics", {"cluster": live_ids[0]})
@@ -800,10 +800,10 @@ def benchmark_sorrel_scale(
             n_edit_trials = max(7, trials)
             for idx in range(n_edit_trials):
                 c_split = live_ids[idx % len(live_ids)]
-                # Lookup cluster spike count
+                # Match phy2's exact half-cluster split (`competitors.py`: `max(1, len(spike_ids) // 2)`).
                 cnt_map = dict(clusters)
                 n_sp = max(2, cnt_map.get(c_split, 20))
-                half_idx = list(range(0, min(n_sp // 2, 256)))
+                half_idx = list(range(0, max(1, n_sp // 2)))
 
                 ms_sp, _ = cli.call_tool("split", {"cluster": c_split, "spike_idx": half_idx})
                 split_ms.append(ms_sp)

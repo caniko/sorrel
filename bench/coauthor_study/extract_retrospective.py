@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,7 @@ from ._io import (
     load_curation_json_overlay,
     load_phy_curation,
     normalize_label,
+    parse_params_py,
     parse_phy_log,
     pseudonymize_id,
     read_proposals_jsonl,
@@ -197,15 +199,52 @@ def apply_proposals_to_pristine(
 
 
 def _copy_pristine_to_temp(pristine_dir: Path, tmp_dir: Path) -> Path:
-    """Copy minimal phy files (never raw .dat traces) into an isolated temp workspace."""
+    """Copy phy metadata into an isolated scratch workspace while symlinking raw recordings."""
     work = tmp_dir / "sort"
     work.mkdir(parents=True, exist_ok=True)
     for item in pristine_dir.iterdir():
         if not item.is_file():
             continue
         if item.suffix.lower() in (".dat", ".bin", ".nwb", ".raw"):
+            dst = work / item.name
+            try:
+                os.symlink(item.resolve(), dst)
+            except OSError:
+                try:
+                    os.link(item.resolve(), dst)
+                except OSError:
+                    shutil.copy2(item, dst)
             continue
         shutil.copy2(item, work / item.name)
+
+    # Also ensure any relative dat_path in params.py (e.g. in a subdirectory) resolves in `work`.
+    params_path = work / "params.py"
+    if params_path.is_file():
+        params = parse_params_py(params_path)
+        raw_dat_val = params.get("dat_path")
+        if isinstance(raw_dat_val, (list, tuple)):
+            raw_dat_val = raw_dat_val[0] if raw_dat_val else None
+        if isinstance(raw_dat_val, str) and raw_dat_val.strip():
+            raw_p = Path(raw_dat_val.strip())
+            if not raw_p.is_absolute():
+                src_dat = (pristine_dir / raw_p).resolve()
+                dst_dat = work / raw_p
+                if src_dat.is_file() and not dst_dat.exists():
+                    try:
+                        dst_dat.resolve().relative_to(work.resolve())
+                        dst_dat.parent.mkdir(parents=True, exist_ok=True)
+                        os.symlink(src_dat, dst_dat)
+                    except (ValueError, OSError):
+                        # Outside workspace (e.g. ../recording.dat): rewrite dat_path to absolute resolved path.
+                        sanitized_lines = [
+                            f"dat_path = {str(src_dat)!r}",
+                            f"n_channels_dat = {int(params.get('n_channels_dat', 384))}",
+                            f"dtype = {params.get('dtype', 'int16')!r}",
+                            f"offset = {int(params.get('offset', 0))}",
+                            f"sample_rate = {float(params.get('sample_rate', 30000.0))}",
+                            f"hp_filtered = {bool(params.get('hp_filtered', True))}",
+                        ]
+                        params_path.write_text("\n".join(sanitized_lines) + "\n", encoding="utf-8")
     return work
 
 
