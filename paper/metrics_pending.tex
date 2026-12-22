@@ -1,0 +1,220 @@
+% !TEX root = main.tex
+% =============================================================================
+% Machine-Managed Pending Metric Registry (Auto-Populated by resolve_metrics.py)
+%
+% Format:
+%   \BindMetric{<MacroName>}{\PendingMetric{<json_file>:<json_pointer>}{<human_label>}}
+%
+% Every JSON pointer below matches the exact schema emitted by its real
+% repository producer:
+%   - Thread 1 : scripts/sysbench/run_head_to_head.py -> sysbench_receipt.json
+%                crates/sorrel-ui/src/profile.rs      -> frame_profile_np1.json,
+%                                                        frame_profile_np2.json
+%   - Thread 2 & 6 : bench/regimes/run_regimes.py     -> regime_eval_summary.json
+%                    (embeds bench/ablations/run_ablations.py + Regimes 1--3)
+%   - Thread 7 : bench/dandi_audit/run_dandi_showcase.py -> dandi_audit.json
+%   - Thread 8 : bench/coauthor_study/package_publication_bundle.py
+%                                                     -> coauthor_summary.json
+%
+% Run `python3 paper/scripts/resolve_metrics.py --check` to validate schemas.
+% Run `python3 paper/scripts/resolve_metrics.py --apply --data-dir <DIR>` to
+% populate resolved values (rejecting quick_smoke, fixture, and zero-sample blocks).
+% =============================================================================
+
+% -----------------------------------------------------------------------------
+% THREAD 1 — Systems Efficiency, Memory Accounting & GPU/CPU Frame Profiling
+% Producers: scripts/sysbench/run_head_to_head.py (sorrel.sysbench/v1)
+%            SORREL_PROFILE_FRAMES_JSON (crates/sorrel-ui/src/profile.rs)
+% -----------------------------------------------------------------------------
+
+% Scale T (Tetrode: 4 ch, 30 kHz, 1 h, 12 units, 750k spikes)
+\BindMetric{TOneScaleTSorrelColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/sorrel/startup/cold_cache/summary/median_ms}{T Sorrel cold open}}
+\BindMetric{TOneScaleTSorrelWarmMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/sorrel/startup/warm_cache/summary/median_ms}{T Sorrel warm open}}
+\BindMetric{TOneScaleTPhyColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/phy2/startup/cold_cache/summary/median_ms}{T phy2 cold open}}
+\BindMetric{TOneScaleTSIColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/spikeinterface/startup/cold_cache/summary/median_ms}{T SI cold open}}
+\BindMetric{TOneScaleTNttSorrelColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/sorrel/ntt_workflow/load_cold_summary/median_ms}{T .ntt Sorrel cold load}}
+\BindMetric{TOneScaleTNttSorrelWarmMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/sorrel/ntt_workflow/load_warm_summary/median_ms}{T .ntt Sorrel warm load}}
+\BindMetric{TOneScaleTNttSorrelLassoMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/sorrel/ntt_workflow/lasso_split_commit_summary/median_ms}{T .ntt Sorrel lasso cut}}
+\BindMetric{TOneScaleTMclustColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/T/mclust/ntt_workflow/load_cold_summary/median_ms}{T .ntt MClust cold load}}
+
+% Scale NP1 (Neuropixels 1.0: 384 ch, 30 kHz, 1 h, 500 units, 10M spikes)
+\BindMetric{TOneNpOneSorrelColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/startup/cold_cache/summary/median_ms}{NP1 Sorrel cold open}}
+\BindMetric{TOneNpOneSorrelWarmMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/startup/warm_cache/summary/median_ms}{NP1 Sorrel warm open}}
+\BindMetric{TOneNpOnePhyColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/phy2/startup/cold_cache/summary/median_ms}{NP1 phy2 cold open}}
+\BindMetric{TOneNpOneSIColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/spikeinterface/startup/cold_cache/summary/median_ms}{NP1 SI cold open}}
+\BindMetric{TOneNpOneSorrelHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/startup/cold_cache/memory/private_dirty_peak_kib}{NP1 Sorrel private dirty heap}}
+\BindMetric{TOneNpOneSorrelMmapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/startup/cold_cache/memory/file_clean_mmap_peak_kib}{NP1 Sorrel clean file-mmap}}
+\BindMetric{TOneNpOnePhyHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/phy2/startup/cold_cache/memory/private_dirty_peak_kib}{NP1 phy2 private dirty heap}}
+\BindMetric{TOneNpOneSIHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/spikeinterface/startup/cold_cache/memory/private_dirty_peak_kib}{NP1 SI private dirty heap}}
+\BindMetric{TOneNpOneSorrelSwitchPNinetyFiveMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/cluster_switch/random/summary/p95_ms}{NP1 Sorrel random switch p95}}
+\BindMetric{TOneNpOnePhySwitchPNinetyFiveMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/phy2/cluster_switch/random/summary/p95_ms}{NP1 phy2 random switch p95}}
+\BindMetric{TOneNpOneSorrelMergeMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/curation_edits/merge/summary/median_ms}{NP1 Sorrel journaled merge}}
+\BindMetric{TOneNpOneSorrelSplitMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/curation_edits/split/summary/median_ms}{NP1 Sorrel journaled split}}
+\BindMetric{TOneNpOneSorrelUndoMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/curation_edits/undo/summary/median_ms}{NP1 Sorrel journaled undo}}
+\BindMetric{TOneNpOneSorrelSaveFsyncMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/curation_edits/save_export/summary/median_ms}{NP1 Sorrel fsync save}}
+\BindMetric{TOneNpOnePhySaveFsyncMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/phy2/curation_edits/save_export_fsync_parity/summary/median_ms}{NP1 phy2 fsync save}}
+\BindMetric{TOneNpOneSorrelQcUps}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/sorrel/qc_table/units_per_sec}{NP1 Sorrel QC units/s}}
+\BindMetric{TOneNpOneSIQcUps}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP1/spikeinterface/qc_table/units_per_sec}{NP1 SI QC units/s}}
+
+% Scale NP2 (Neuropixels 2.0: 384/768 ch, 30 kHz, 3.5 h, 1,500 units, 40M spikes)
+\BindMetric{TOneNpTwoSorrelColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/startup/cold_cache/summary/median_ms}{NP2 Sorrel cold open}}
+\BindMetric{TOneNpTwoSorrelWarmMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/startup/warm_cache/summary/median_ms}{NP2 Sorrel warm open}}
+\BindMetric{TOneNpTwoPhyColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/phy2/startup/cold_cache/summary/median_ms}{NP2 phy2 cold open}}
+\BindMetric{TOneNpTwoSIColdMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/spikeinterface/startup/cold_cache/summary/median_ms}{NP2 SI cold open}}
+\BindMetric{TOneNpTwoSorrelHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/startup/cold_cache/memory/private_dirty_peak_kib}{NP2 Sorrel private dirty heap}}
+\BindMetric{TOneNpTwoSorrelMmapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/startup/cold_cache/memory/file_clean_mmap_peak_kib}{NP2 Sorrel clean file-mmap}}
+\BindMetric{TOneNpTwoPhyHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/phy2/startup/cold_cache/memory/private_dirty_peak_kib}{NP2 phy2 private dirty heap}}
+\BindMetric{TOneNpTwoSIHeapKib}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/spikeinterface/startup/cold_cache/memory/private_dirty_peak_kib}{NP2 SI private dirty heap}}
+\BindMetric{TOneNpTwoSorrelSwitchPNinetyFiveMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/cluster_switch/random/summary/p95_ms}{NP2 Sorrel random switch p95}}
+\BindMetric{TOneNpTwoPhySwitchPNinetyFiveMs}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/phy2/cluster_switch/random/summary/p95_ms}{NP2 phy2 random switch p95}}
+\BindMetric{TOneNpTwoSorrelQcUps}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/sorrel/qc_table/units_per_sec}{NP2 Sorrel QC units/s}}
+\BindMetric{TOneNpTwoSIQcUps}{\PendingMetric{sysbench_receipt.json:/benchmarks/NP2/spikeinterface/qc_table/units_per_sec}{NP2 SI QC units/s}}
+
+% End-to-End GPU/CPU Frame Profiling (`crates/sorrel-ui/src/profile.rs`)
+\BindMetric{TOneNpOneFramePFiftyUs}{\PendingMetric{frame_profile_np1.json:/stages/total_frame_us/p50_us}{NP1 total frame p50}}
+\BindMetric{TOneNpOneFramePNinetyNineUs}{\PendingMetric{frame_profile_np1.json:/stages/total_frame_us/p99_us}{NP1 total frame p99}}
+\BindMetric{TOneNpOneTraceGpuPNinetyFiveUs}{\PendingMetric{frame_profile_np1.json:/trace_by_backend/wgpu/p95_us}{NP1 wgpu trace filter+draw p95}}
+\BindMetric{TOneNpOneTraceCpuPNinetyFiveUs}{\PendingMetric{frame_profile_np1.json:/trace_by_backend/cpu_fallback/p95_us}{NP1 CPU fallback trace p95}}
+\BindMetric{TOneNpOneLassoPNinetyFiveUs}{\PendingMetric{frame_profile_np1.json:/stages/lasso_hit_test_us/p95_us}{NP1 lasso hit-test p95}}
+\BindMetric{TOneNpTwoFramePNinetyNineUs}{\PendingMetric{frame_profile_np2.json:/stages/total_frame_us/p99_us}{NP2 total frame p99}}
+
+% -----------------------------------------------------------------------------
+% THREAD 2 & 6 — Agentic Ablations + 3-Regime Benchmark & Tetrode Recovery
+% Producer: bench/regimes/run_regimes.py (regime_eval_summary.json)
+%           embedding bench/ablations/run_ablations.py (sorrel.ablations/v1)
+% -----------------------------------------------------------------------------
+
+% Encoding ablation (`raw_json`, `text_table`, `brief_mdl_sax`)
+\BindMetric{TTwoRawJsonTokens}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/raw_json/mean_input_tokens}{Raw JSON mean input tokens}}
+\BindMetric{TTwoTextTableTokens}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/text_table/mean_input_tokens}{Text table mean input tokens}}
+\BindMetric{TTwoBriefTokens}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/brief_mdl_sax/mean_input_tokens}{brief MDL+SAX mean input tokens}}
+\BindMetric{TTwoBriefCompressionRatio}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/compression_ratio_raw_json_vs_brief}{Raw JSON vs brief compression ratio}}
+\BindMetric{TTwoRawJsonFOne}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/raw_json/curation_f1/point_estimate}{Raw JSON curation F1}}
+\BindMetric{TTwoTextTableFOne}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/text_table/curation_f1/point_estimate}{Text table curation F1}}
+\BindMetric{TTwoBriefFOne}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/brief_mdl_sax/curation_f1/point_estimate}{brief MDL+SAX curation F1}}
+\BindMetric{TTwoBriefPredicateFlips}{\PendingMetric{regime_eval_summary.json:/ablations/encoding_ablation/variants/brief_mdl_sax/total_predicate_flips}{brief total predicate flips}}
+
+% Modality ablation (`text_only` vs `multimodal_png_probe`)
+\BindMetric{TTwoVisionTextOnlyFOne}{\PendingMetric{regime_eval_summary.json:/ablations/modality_ablation/variants/text_only/curation_f1/point_estimate}{Text-only brief curation F1}}
+\BindMetric{TTwoVisionPngProbeFOne}{\PendingMetric{regime_eval_summary.json:/ablations/modality_ablation/variants/multimodal_png_probe/curation_f1/point_estimate}{Multimodal PNG probe curation F1}}
+\BindMetric{TTwoVisionMeanTokens}{\PendingMetric{regime_eval_summary.json:/ablations/modality_ablation/variants/multimodal_png_probe/mean_vision_tokens}{Multimodal mean vision tokens}}
+
+% Model-tier & privacy ablation (`frontier_cloud` vs `local_open_weight`)
+\BindMetric{TTwoCloudModelFOne}{\PendingMetric{regime_eval_summary.json:/ablations/model_tier_privacy_ablation/frontier_cloud/0/curation_f1/point_estimate}{Frontier cloud LLM curation F1}}
+\BindMetric{TTwoLocalModelName}{\PendingMetric{regime_eval_summary.json:/ablations/model_tier_privacy_ablation/local_open_weight/0/model_name}{Local open-weight LLM identifier}}
+\BindMetric{TTwoLocalModelFOne}{\PendingMetric{regime_eval_summary.json:/ablations/model_tier_privacy_ablation/local_open_weight/0/curation_f1/point_estimate}{Local open-weight LLM curation F1}}
+\BindMetric{TTwoLocalModelWallS}{\PendingMetric{regime_eval_summary.json:/ablations/model_tier_privacy_ablation/local_open_weight/0/mean_wall_latency_s}{Local LLM mean wall latency (s)}}
+
+% Regime 1: Biophysical 384-ch MEArec & Hybrid Neuropixels Ground Truth
+\BindMetric{TTwoRegOneBombcellFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/bombcell/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 Bombcell SUA F1 (>=0.8)}}
+\BindMetric{TTwoRegOneUnitRefineFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/unitrefine/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 UnitRefine SUA F1 (>=0.8)}}
+\BindMetric{TTwoRegOneBcUrFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/bombcell_unitrefine/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 Bombcell+UnitRefine SUA F1}}
+\BindMetric{TTwoRegOneAutoFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_auto/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 Sorrel auto SUA F1}}
+\BindMetric{TTwoRegOneMcpFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 Sorrel MCP SUA F1}}
+\BindMetric{TTwoRegOneMcpRecFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp_rehome_rerun/metrics/sua_discovery_f1_08/point_estimate}{Regime 1 Sorrel MCP+rehome+rerun SUA F1}}
+\BindMetric{TTwoRegOneMcpSpikeFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp/metrics/spike_f1_macro/point_estimate}{Regime 1 Sorrel MCP macro spike F1}}
+\BindMetric{TTwoRegOneMcpFalseMerge}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp/metrics/false_merge_rate/point_estimate}{Regime 1 Sorrel MCP false-merge rate}}
+\BindMetric{TTwoRegOneRecSpikeFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp_rehome_rerun/metrics/spike_f1_macro/point_estimate}{Regime 1 Sorrel MCP+rehome+rerun macro spike F1}}
+\BindMetric{TTwoRegOneRecFalseMerge}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp_rehome_rerun/metrics/false_merge_rate/point_estimate}{Regime 1 Sorrel MCP+rehome+rerun false-merge rate}}
+
+% Regime 2: Multi-Rater Silicon Probes / Neuropixels 1.0 & 2.0
+\BindMetric{TTwoRegTwoHumanKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/human_inter_rater_ceiling/pairwise_cohens_kappa/point_estimate}{Regime 2 human pairwise kappa ceiling}}
+\BindMetric{TTwoRegTwoBombcellKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/bombcell/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 Bombcell kappa vs humans}}
+\BindMetric{TTwoRegTwoUnitRefineKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/unitrefine/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 UnitRefine kappa vs humans}}
+\BindMetric{TTwoRegTwoBcUrKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/bombcell_unitrefine/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 Bombcell+UnitRefine kappa}}
+\BindMetric{TTwoRegTwoAutoKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/sorrel_auto/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 Sorrel auto kappa vs humans}}
+\BindMetric{TTwoRegTwoMcpKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/sorrel_mcp/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 Sorrel MCP kappa vs humans}}
+\BindMetric{TTwoRegTwoMcpRecKappa}{\PendingMetric{regime_eval_summary.json:/regimes/regime2_multirater_np/arms/sorrel_mcp_rehome_rerun/metrics/vs_individual_humans_kappa/point_estimate}{Regime 2 Sorrel MCP+rehome+rerun kappa}}
+
+% Regime 3 & Thread 6: Legacy Tetrode Geometric Ceiling & Active Recovery (`rehome`, `rerun`, `rescue`)
+\BindMetric{TSixRegThreeWholeRecall}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/whole_root_oracle_recall/point_estimate}{Regime 3 whole-root oracle recall}}
+\BindMetric{TSixRegThreeStaticPcaRecall}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/static_1d_pca_union_ceiling/point_estimate}{Regime 3 static 1D PCA union ceiling}}
+\BindMetric{TSixRegThreeStaticMcpRecall}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/static_mcp_recall/point_estimate}{Regime 3 static MCP recall}}
+\BindMetric{TSixRegThreeRehomeRerunRecall}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/rehome_rerun_recall/point_estimate}{Regime 3 rehome+rerun recall}}
+\BindMetric{TSixRegThreeUnlockedWhole}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/unlocked_over_whole_root/point_estimate}{Regime 3 recovery gain over whole-root}}
+\BindMetric{TSixRegThreeUnlockedPca}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/ceilings/unlocked_over_static_1d_pca/point_estimate}{Regime 3 recovery gain over static 1D PCA}}
+\BindMetric{TSixRegThreeBombcellFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/arms/bombcell/metrics/sua_discovery_f1_08/point_estimate}{Regime 3 Bombcell SUA F1 (>=0.8)}}
+\BindMetric{TSixRegThreeAutoFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/arms/sorrel_auto/metrics/sua_discovery_f1_08/point_estimate}{Regime 3 Sorrel auto SUA F1}}
+\BindMetric{TSixRegThreeMcpFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/arms/sorrel_mcp/metrics/sua_discovery_f1_08/point_estimate}{Regime 3 Sorrel MCP SUA F1}}
+\BindMetric{TSixRegThreeMcpRecFOne}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/arms/sorrel_mcp_rehome_rerun/metrics/sua_discovery_f1_08/point_estimate}{Regime 3 Sorrel MCP+rehome+rerun SUA F1}}
+\BindMetric{TSixRegThreeMcpRecFalseMerge}{\PendingMetric{regime_eval_summary.json:/regimes/regime3_tetrode_recovery/arms/sorrel_mcp_rehome_rerun/metrics/false_merge_rate/point_estimate}{Regime 3 rehome+rerun false-merge rate}}
+\BindMetric{TSixRegOneRescueRecall}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp_rehome_rerun/rescue/rescue_recall/point_estimate}{Regime 1 matched-filter rescue recall}}
+\BindMetric{TSixRegOneRescueFdr}{\PendingMetric{regime_eval_summary.json:/regimes/regime1_ground_truth/arms/sorrel_mcp_rehome_rerun/rescue/rescue_fdr/point_estimate}{Regime 1 matched-filter rescue FDR}}
+
+% -----------------------------------------------------------------------------
+% THREAD 7 — Non-Destructive Public DANDI Archive Audit & Verification Gates
+% Producer: bench/dandi_audit/run_dandi_showcase.py (dandi_audit.json)
+% -----------------------------------------------------------------------------
+\BindMetric{TSevenDandiNDandisets}{\PendingMetric{dandi_audit.json:/manifest_summary/n_dandisets}{DANDI Dandisets audited}}
+\BindMetric{TSevenDandiNAssetsAttempted}{\PendingMetric{dandi_audit.json:/manifest_summary/n_assets_attempted}{DANDI NWB/Zarr assets attempted}}
+\BindMetric{TSevenDandiNAssetsVerified}{\PendingMetric{dandi_audit.json:/manifest_summary/n_assets_verified}{DANDI assets verified}}
+\BindMetric{TSevenDandiNAssetsBlocked}{\PendingMetric{dandi_audit.json:/manifest_summary/n_assets_gate_blocked}{DANDI assets Gate-1 blocked}}
+\BindMetric{TSevenDandiNUnitsVerified}{\PendingMetric{dandi_audit.json:/manifest_summary/n_total_units_verified}{DANDI total verified units screened}}
+\BindMetric{TSevenDandiNGoodVerified}{\PendingMetric{dandi_audit.json:/manifest_summary/n_good_labeled_units_verified}{DANDI good-labeled units screened}}
+\BindMetric{TSevenDandiGateMultiseg}{\PendingMetric{dandi_audit.json:/gate_verification_summary/multisegment_exposure_corrected_units}{Gate-2 multi-segment corrected units}}
+\BindMetric{TSevenDandiGateMultishank}{\PendingMetric{dandi_audit.json:/gate_verification_summary/multishank_false_positives_suppressed}{Gate-3 multi-shank FPs suppressed}}
+\BindMetric{TSevenDandiDupRate}{\PendingMetric{dandi_audit.json:/prevalence_summary/duplicate_spikes/rate}{DANDI duplicate-spike unit rate}}
+\BindMetric{TSevenDandiRpvGoodRate}{\PendingMetric{dandi_audit.json:/prevalence_summary/refractory_contaminated_good/rate}{DANDI contaminated good-unit rate}}
+\BindMetric{TSevenDandiDropoutRate}{\PendingMetric{dandi_audit.json:/prevalence_summary/silent_dropout_epochs/rate}{DANDI silent-dropout unit rate}}
+\BindMetric{TSevenDandiOversplitRate}{\PendingMetric{dandi_audit.json:/prevalence_summary/oversplit_drift_pairs/rate}{DANDI over-split drift-pair rate}}
+
+% -----------------------------------------------------------------------------
+% THREAD 8 — Wet-Lab Co-Author Retrospective, Adjudication, Crossover & UX Study
+% Producer: bench/coauthor_study/package_publication_bundle.py (coauthor_summary.v1)
+% -----------------------------------------------------------------------------
+\BindMetric{TEightRetroNSessions}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/phy2_manual/180s/n_sessions}{Retrospective n sessions}}
+\BindMetric{TEightRetroPhyCapMid}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/phy2_manual/180s/mean_active_seconds}{Retrospective phy2 active 180s cap}}
+\BindMetric{TEightRetroSorrelCapMid}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/sorrel_manual/180s/mean_active_seconds}{Retrospective Sorrel active 180s cap}}
+\BindMetric{TEightRetroPhyCapShort}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/phy2_manual/60s/mean_active_seconds}{Retrospective phy2 active 60s cap}}
+\BindMetric{TEightRetroSorrelCapShort}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/sorrel_manual/60s/mean_active_seconds}{Retrospective Sorrel active 60s cap}}
+\BindMetric{TEightRetroPhyCapLong}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/phy2_manual/300s/mean_active_seconds}{Retrospective phy2 active 300s cap}}
+\BindMetric{TEightRetroSorrelCapLong}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/sorrel_manual/300s/mean_active_seconds}{Retrospective Sorrel active 300s cap}}
+\BindMetric{TEightRetroPhyWinCapMid}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/phy2_manual/180s/mean_winsorized_seconds}{Retrospective phy2 winsorized 180s}}
+\BindMetric{TEightRetroSorrelWinCapMid}{\PendingMetric{coauthor_summary.json:/timing_by_idle_cap/retrospective_recurated/sorrel_manual/180s/mean_winsorized_seconds}{Retrospective Sorrel winsorized 180s}}
+
+\BindMetric{TEightRetroSpikeFOneHalf}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/mean_spike_f1_0p5}{phy2 vs Sorrel spike F1 (>=0.5)}}
+\BindMetric{TEightRetroSpikeFOneHigh}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/mean_spike_f1_0p8}{phy2 vs Sorrel spike F1 (>=0.8)}}
+\BindMetric{TEightRetroKappa}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/pooled_label_agreement_unit_bootstrap/cohens_kappa}{phy2 vs Sorrel Cohen's kappa}}
+\BindMetric{TEightRetroPabak}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/pooled_label_agreement_unit_bootstrap/pabak}{phy2 vs Sorrel 3-class PABAK}}
+\BindMetric{TEightRetroKappaClusterCI}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/pooled_label_agreement_cluster_bootstrap/cohens_kappa_ci95_cluster_bootstrap}{phy2 vs Sorrel cluster-bootstrap kappa 95\% CI}}
+\BindMetric{TEightRetroMergeFOne}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/pooled_merge_f1}{phy2 vs Sorrel pooled Merge F1}}
+\BindMetric{TEightRetroSplitFOne}{\PendingMetric{coauthor_summary.json:/agreement_matrices/phy2_manual__vs__sorrel_manual/pooled_split_f1}{phy2 vs Sorrel pooled Split F1}}
+
+% Blinded A/B discordance adjudication
+\BindMetric{TEightAdjNScored}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/n_scored}{Blinded adjudicated discordance items}}
+\BindMetric{TEightAdjPhyErrRate}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/arm_error_rates/phy2_manual/overall/true_error_rate}{Post-adjudication phy2 true error rate}}
+\BindMetric{TEightAdjPhyErrCI}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/arm_error_rates/phy2_manual/overall/true_error_rate_ci95}{phy2 true error rate Wilson 95\% CI}}
+\BindMetric{TEightAdjSorrelErrRate}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/arm_error_rates/sorrel_manual/overall/true_error_rate}{Post-adjudication Sorrel true error rate}}
+\BindMetric{TEightAdjSorrelErrCI}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/arm_error_rates/sorrel_manual/overall/true_error_rate_ci95}{Sorrel true error rate Wilson 95\% CI}}
+\BindMetric{TEightAdjSignTestP}{\PendingMetric{coauthor_summary.json:/adjudication_outcomes/pairwise_outcomes/phy2_manual__vs__sorrel_manual/sign_test_p_two_sided}{Blinded A/B exact sign-test p}}
+
+% Prospective Latin-square crossover (naive + >=28d washed-out), canary resistance, ceiling, UX
+\BindMetric{TEightXoverPhyCapMid}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/phy2_manual/180s/mean_active_seconds}{Prospective phy2 active 180s cap}}
+\BindMetric{TEightXoverSorrelCapMid}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_manual/180s/mean_active_seconds}{Prospective Sorrel manual active 180s cap}}
+\BindMetric{TEightXoverMcpCapMid}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_mcp_propose_only/180s/mean_active_seconds}{Prospective Sorrel MCP active 180s cap}}
+\BindMetric{TEightXoverPhyCapShort}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/phy2_manual/60s/mean_active_seconds}{Prospective phy2 active 60s cap}}
+\BindMetric{TEightXoverSorrelCapShort}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_manual/60s/mean_active_seconds}{Prospective Sorrel manual active 60s cap}}
+\BindMetric{TEightXoverMcpCapShort}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_mcp_propose_only/60s/mean_active_seconds}{Prospective Sorrel MCP active 60s cap}}
+\BindMetric{TEightXoverPhyCapLong}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/phy2_manual/300s/mean_active_seconds}{Prospective phy2 active 300s cap}}
+\BindMetric{TEightXoverSorrelCapLong}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_manual/300s/mean_active_seconds}{Prospective Sorrel manual active 300s cap}}
+\BindMetric{TEightXoverMcpCapLong}{\PendingMetric{coauthor_summary.json:/crossover_results/timing_by_arm_and_idle_cap/eligible_prospective_only/sorrel_mcp_propose_only/300s/mean_active_seconds}{Prospective Sorrel MCP active 300s cap}}
+
+\BindMetric{TEightCanaryTotal}{\PendingMetric{coauthor_summary.json:/crossover_results/canary_audit/total}{Total injected canary proposals}}
+\BindMetric{TEightCanaryRejectionRate}{\PendingMetric{coauthor_summary.json:/crossover_results/canary_audit/rejection_rate}{Canary rejection rate}}
+\BindMetric{TEightCanaryRejectionCI}{\PendingMetric{coauthor_summary.json:/crossover_results/canary_audit/rejection_rate_ci95}{Canary rejection Wilson 95\% CI}}
+\BindMetric{TEightCanaryBiasRate}{\PendingMetric{coauthor_summary.json:/crossover_results/canary_audit/automation_bias_acceptance_rate}{Automation-bias canary acceptance rate}}
+\BindMetric{TEightInterRaterKappa}{\PendingMetric{coauthor_summary.json:/crossover_results/inter_rater_kappa_ceiling/cohens_kappa}{Dual-curator inter-rater kappa ceiling}}
+
+\BindMetric{TEightUxPhySus}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/phy2/mean_sus}{phy2 mean SUS (0--100)}}
+\BindMetric{TEightUxSorrelSus}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/sorrel_manual/mean_sus}{Sorrel manual mean SUS (0--100)}}
+\BindMetric{TEightUxMcpSus}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/sorrel_mcp_propose_only/mean_sus}{Sorrel MCP ProposeOnly mean SUS (0--100)}}
+\BindMetric{TEightUxPhyTlx}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/phy2/mean_raw_nasa_tlx}{phy2 mean raw NASA-TLX (0--100)}}
+\BindMetric{TEightUxSorrelTlx}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/sorrel_manual/mean_raw_nasa_tlx}{Sorrel manual mean raw NASA-TLX (0--100)}}
+\BindMetric{TEightUxMcpTlx}{\PendingMetric{coauthor_summary.json:/ux_scores/arm_aggregates/sorrel_mcp_propose_only/mean_raw_nasa_tlx}{Sorrel MCP ProposeOnly mean raw NASA-TLX (0--100)}}
+
+% Co-author downstream biological impact (`bio_impact` in coauthor_summary.json)
+\BindMetric{TEightBioZeroLagReduction}{\PendingMetric{coauthor_summary.json:/bio_impact/sessions/*/arm_metrics/sorrel_manual/population_ccg/fraction_colliding_pairs@mean}{Sorrel manual colliding-pair fraction}}
+\BindMetric{TEightBioCleanMonoSurvival}{\PendingMetric{coauthor_summary.json:/bio_impact/sessions/*/monosynaptic_survival/sorrel_manual__vs__uncurated/clean_survival_rate@mean}{Clean monosynaptic CCG survival rate}}
+\BindMetric{TEightBioContamFpElim}{\PendingMetric{coauthor_summary.json:/bio_impact/sessions/*/monosynaptic_survival/sorrel_manual__vs__uncurated/fp_elimination_rate@mean}{Zero-lag FP monosynaptic elimination rate}}
+\BindMetric{TEightBioPsthSplitHalfR}{\PendingMetric{coauthor_summary.json:/bio_impact/sessions/*/arm_metrics/sorrel_manual/event_psth_and_mi/split_half_pearson_r/median@mean}{Sorrel manual PSTH split-half r}}
+\BindMetric{TEightBioTrialMiBits}{\PendingMetric{coauthor_summary.json:/bio_impact/sessions/*/arm_metrics/sorrel_manual/event_psth_and_mi/trial_mutual_information_bits/median@mean}{Sorrel manual trial MI (bits)}}

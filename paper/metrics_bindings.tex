@@ -1,0 +1,43 @@
+% !TEX root = main.tex
+% =============================================================================
+% Sorrel Manuscript — Typed Pending / Resolved Metric Binding Framework
+%
+% Scientific Integrity Invariant:
+%   Unrun empirical metrics from Threads 1, 2, 6, 7, and 8 are NEVER hardcoded
+%   or guessed. Every such value is declared in `metrics_pending.tex` via
+%   \BindMetric{<MacroName>}{\PendingMetric{<json_file>:<json_pointer>}{<label>}}
+%   and automatically resolved by `paper/scripts/resolve_metrics.py --apply`.
+% =============================================================================
+
+\makeatletter
+\@ifundefined{ifstrictfinal}{\newif\ifstrictfinal\strictfinalfalse}{}
+\makeatother
+
+% Core typed placeholder macro:
+%   #1 = <json_file>:<json_pointer>
+%   #2 = <human_label>
+\newcommand{\PendingMetric}[2]{%
+  \ifstrictfinal
+    \PackageError{sorrel-metrics}{Unresolved pending metric '#1' (#2) in final release mode}{Run paper/scripts/resolve_metrics.py --apply with real benchmark JSON artifacts before compiling with \string\strictfinaltrue.}%
+  \else
+    \ifdraftmetrics
+      {\footnotesize\textcolor{SorrelAmberText}{\textsf{[TBD:\,#2]}}}%
+    \else
+      {\textsf{[TBD:\,#2]}}%
+    \fi
+  \fi
+}
+
+% Populated macro emitted by `paper/scripts/resolve_metrics.py --apply`:
+%   #1 = <json_file>:<json_pointer>  (retained for provenance auditing)
+%   #2 = <human_label>
+%   #3 = <formatted_empirical_value>
+\newcommand{\ResolvedMetric}[3]{#3}
+
+% Helper to bind a semantic LaTeX macro name to a \PendingMetric or \ResolvedMetric
+\newcommand{\BindMetric}[2]{%
+  \expandafter\newcommand\csname #1\endcsname{#2}%
+}
+
+% Load the machine-managed binding registry
+\input{metrics_pending}
