@@ -9,7 +9,9 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
+use sorrel_io::janus::Event;
 use sorrel_io::kilosort::{read_cluster_group_tsv, PhyLabel};
+use sorrel_io::{DataProvider, GenerativeProvider, JanusBundleProvider};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -686,12 +688,277 @@ pub fn read_disputed(path: &Path) -> Result<HashSet<u32>> {
         .collect()
 }
 
+/// Load a saved curation, or compare an independent, complete v1 journal
+/// against the same fitted baseline. Checkout only moves the in-memory head.
+pub fn load_janus(
+    root: &Path,
+    journal: Option<&Path>,
+) -> Result<crate::Session<JanusBundleProvider>> {
+    let mut session = crate::open_janus(root)?;
+    crate::seed_janus(&mut session)?;
+    if let Some(path) = journal {
+        let records = crate::bundle::read_records(path)?;
+        let existing = session.bundle_records();
+        let common = existing
+            .iter()
+            .zip(&records)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common < existing.len() {
+            // A freshly seeded session has one node per record, in import
+            // order. Keep the shared prefix, including producer note mirrors.
+            session.checkout((common as u64).checked_sub(1))?;
+        }
+        for record in records.into_iter().skip(common) {
+            let seq = record.seq;
+            session
+                .apply_bundle_record(record)
+                .with_context(|| format!("{}: seq {seq}", path.display()))?;
+        }
+    }
+    Ok(session)
+}
+
+fn janus_labels(
+    session: &crate::Session<JanusBundleProvider>,
+) -> impl Iterator<Item = (u32, PhyLabel)> + '_ {
+    session
+        .labels()
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, &label)| {
+            if label == PhyLabel::Unsorted {
+                return None;
+            }
+            let unit = session.janus_unit_idx(sorrel_io::ClusterId(i as u32))?;
+            Some((unit as u32, label))
+        })
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssignmentChange {
+    pub event_id: i64,
+    pub before: Option<u32>,
+    pub after: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ComponentState {
+    pub status: String,
+    pub selected_alternative_idx: Option<u32>,
+    pub active_event_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComponentChange {
+    pub component_id: i64,
+    pub before: Option<ComponentState>,
+    pub after: Option<ComponentState>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FitChange {
+    pub before: Event,
+    pub after: Event,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JanusDiff<'a> {
+    pub assignments: Vec<AssignmentChange>,
+    pub fits: Vec<FitChange>,
+    pub components: Vec<ComponentChange>,
+    pub labels: Vec<(u32, &'static str, &'static str)>,
+    pub notes_before: &'a [sorrel_io::janus::Note],
+    pub notes_after: &'a [sorrel_io::janus::Note],
+}
+
+fn component_state(
+    session: &crate::Session<JanusBundleProvider>,
+    id: usize,
+) -> Result<Option<ComponentState>> {
+    let model = &session.provider;
+    if id >= model.n_components() {
+        return Ok(None);
+    }
+    let c = model.component(id as i64)?;
+    let bounds = session.janus_component_bounds(&c);
+    let active_event_ids = model
+        .event_rows(c.segment_id, bounds.start, bounds.end)?
+        .filter_map(|row| model.event(row))
+        .filter(|e| e.component_id == c.component_id)
+        .map(|e| e.event_id)
+        .collect();
+    Ok(Some(ComponentState {
+        status: c.status,
+        selected_alternative_idx: c.selected_alternative_idx,
+        active_event_ids,
+    }))
+}
+
+// Merge the wire orders, which break ties by signed event ID. Only store
+// differences; if an event moved to another tick, join its two sides by ID.
+fn event_changes(
+    a: &dyn GenerativeProvider,
+    b: &dyn GenerativeProvider,
+) -> (Vec<AssignmentChange>, Vec<FitChange>) {
+    let mut left = (0..a.n_events()).map(|i| a.event(i).unwrap()).peekable();
+    let mut right = (0..b.n_events()).map(|i| b.event(i).unwrap()).peekable();
+    let key = |e: &Event| (e.segment_id, e.sample_index, e.event_id);
+    let mut unmatched = BTreeMap::<i64, (Option<Event>, Option<Event>)>::new();
+    let mut changes = Vec::new();
+    let mut fits = Vec::new();
+    let mut compare = |event_id, left: Option<Event>, right: Option<Event>| {
+        let before = left.map(|e| e.unit_idx);
+        let after = right.map(|e| e.unit_idx);
+        if before != after {
+            changes.push(AssignmentChange {
+                event_id,
+                before,
+                after,
+            });
+        }
+        if let (Some(before), Some(after)) = (left, right) {
+            // A merge or split alone changes ownership, not the fit.
+            let reassigned = Event {
+                unit_idx: after.unit_idx,
+                ..before
+            };
+            if reassigned != after {
+                fits.push(FitChange { before, after });
+            }
+        }
+    };
+    loop {
+        let order = match (left.peek(), right.peek()) {
+            (Some(l), Some(r)) => key(l).cmp(&key(r)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => break,
+        };
+        if order.is_eq() {
+            let (l, r) = (left.next().unwrap(), right.next().unwrap());
+            compare(l.event_id, Some(l), Some(r));
+        } else if order.is_lt() {
+            let e = left.next().unwrap();
+            unmatched.entry(e.event_id).or_default().0 = Some(e);
+        } else {
+            let e = right.next().unwrap();
+            unmatched.entry(e.event_id).or_default().1 = Some(e);
+        }
+    }
+    for (id, (before, after)) in unmatched {
+        compare(id, before, after);
+    }
+    changes.sort_unstable_by_key(|row| row.event_id);
+    fits.sort_unstable_by_key(|row| row.before.event_id);
+    (changes, fits)
+}
+
+/// Compare active state independently of how the two histories got there.
+/// Notes keep their order and provenance, including distinct repeated text.
+pub fn diff_janus<'a>(
+    a: &'a crate::Session<JanusBundleProvider>,
+    b: &'a crate::Session<JanusBundleProvider>,
+) -> Result<JanusDiff<'a>> {
+    let (left, right) = (&a.provider, &b.provider);
+    let mut components = Vec::new();
+    for id in 0..left.n_components().max(right.n_components()) {
+        let before = component_state(a, id)?;
+        let after = component_state(b, id)?;
+        if before != after {
+            components.push(ComponentChange {
+                component_id: id as i64,
+                before,
+                after,
+            });
+        }
+    }
+    // Unlike phy TSV ids, a Janus split's unit_idx may be arbitrarily
+    // sparse. Never allocate a dense label table up to the largest wire id.
+    let mut labels = BTreeMap::<u32, (PhyLabel, PhyLabel)>::new();
+    for (unit, label) in janus_labels(a) {
+        labels.entry(unit).or_default().0 = label;
+    }
+    for (unit, label) in janus_labels(b) {
+        labels.entry(unit).or_default().1 = label;
+    }
+    let (before, after) = (a.bundle_notes(), b.bundle_notes());
+    let prefix = before.iter().zip(after).take_while(|(x, y)| x == y).count();
+    let (before, after) = (&before[prefix..], &after[prefix..]);
+    let suffix = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (assignments, fits) = event_changes(left, right);
+    Ok(JanusDiff {
+        assignments,
+        fits,
+        components,
+        labels: labels
+            .into_iter()
+            .filter_map(|(unit, (x, y))| (x != y).then_some((unit, x.as_str(), y.as_str())))
+            .collect(),
+        notes_before: &before[..before.len() - suffix],
+        notes_after: &after[..after.len() - suffix],
+    })
+}
+
 /// Spike units and `(unit, label)` rows of a saved curation.
 type Loaded = (Vec<u32>, Vec<(u32, PhyLabel)>);
 
-/// Load a curation saved as phy files (`spike_clusters.npy`, optional
-/// `cluster_group.tsv`) from `dir`.
-fn load_curation(dir: &Path) -> Result<Loaded> {
+/// Janus exports use Sorrel spike order. Hold the original model while
+/// comparing native inputs so a different assignment at a tie cannot silently
+/// compare one event against another.
+fn load_root(root: &Path) -> Result<(Vec<u32>, Option<Box<JanusBundleProvider>>)> {
+    if crate::open::is_janus_bundle(root) {
+        let provider = Box::new(JanusBundleProvider::open(root)?);
+        let model = provider.generative().expect("Janus model");
+        let clusters = (0..model.n_events())
+            .map(|row| model.event_for_spike(row).unwrap().unit_idx)
+            .collect();
+        return Ok((clusters, Some(provider)));
+    }
+    let path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
+    let clusters =
+        sorrel_io::npy::read_1d_u32(&path).with_context(|| format!("read {}", path.display()))?;
+    Ok((clusters, None))
+}
+
+fn load_curation(dir: &Path, root: Option<&dyn GenerativeProvider>) -> Result<Loaded> {
+    if crate::open::is_janus_bundle(dir) {
+        let root = root.context("comparing Janus bundles requires a Janus --root")?;
+        let session = load_janus(dir, None)?;
+        let model = &session.provider;
+        ensure!(
+            model.n_events() == root.n_events(),
+            "Janus event counts differ; omit --root to compare changed event sets"
+        );
+        let mut clusters = Vec::with_capacity(root.n_events());
+        for row in 0..root.n_events() {
+            let event = root.event_for_spike(row).unwrap();
+            let candidate = model.event_for_spike(row).unwrap();
+            ensure!(
+                (event.segment_id, event.sample_index)
+                    == (candidate.segment_id, candidate.sample_index),
+                "Janus event windows differ at spike {row}"
+            );
+            let unit = if candidate.event_id == event.event_id {
+                candidate.unit_idx
+            } else {
+                let tick = event.sample_index;
+                model
+                    .event_rows(event.segment_id, tick, tick + 1)?
+                    .map(|i| model.event_for_spike(i).unwrap())
+                    .find(|e| e.event_id == event.event_id)
+                    .with_context(|| format!("missing Janus event {}", event.event_id))?
+                    .unit_idx
+            };
+            clusters.push(unit);
+        }
+        return Ok((clusters, janus_labels(&session).collect()));
+    }
     let clusters = sorrel_io::npy::read_1d_u32(&dir.join("spike_clusters.npy"))
         .with_context(|| format!("read {}/spike_clusters.npy", dir.display()))?;
     let tsv = dir.join("cluster_group.tsv");
@@ -711,10 +978,9 @@ pub fn diff_dirs(
     root: &Path,
     opts: &SpikeDiffOpts,
 ) -> Result<SpikeDiff> {
-    let root_path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
-    let root_clusters = sorrel_io::npy::read_1d_u32(&root_path)
-        .with_context(|| format!("read {}", root_path.display()))?;
-    let ((tc, tl), (sc, sl)) = (load_curation(truth)?, load_curation(test)?);
+    let (root_clusters, provider) = load_root(root)?;
+    let model = provider.as_deref().and_then(DataProvider::generative);
+    let ((tc, tl), (sc, sl)) = (load_curation(truth, model)?, load_curation(test, model)?);
     diff_spikes(
         &root_clusters,
         &Curation {
@@ -736,10 +1002,9 @@ pub fn root_truths_dirs(
     root: &Path,
     opts: &SpikeDiffOpts,
 ) -> Result<(bool, Vec<RootTruth>)> {
-    let root_path = sorrel_io::RootView::open(root)?.path("spike_clusters.npy");
-    let root_clusters = sorrel_io::npy::read_1d_u32(&root_path)
-        .with_context(|| format!("read {}", root_path.display()))?;
-    let (clusters, labels) = load_curation(truth)?;
+    let (root_clusters, provider) = load_root(root)?;
+    let model = provider.as_deref().and_then(DataProvider::generative);
+    let (clusters, labels) = load_curation(truth, model)?;
     let c = Curation {
         clusters: &clusters,
         labels: &labels,

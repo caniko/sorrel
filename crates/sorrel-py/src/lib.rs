@@ -1,21 +1,24 @@
 //! Python bindings for sorrel.
 //!
-//! Two layers:
+//! Entry points:
 //!
 //! * **In-process `Session`** — open a phy directory or a SortingAnalyzer
 //!   `binary_folder`, read metrics and suggestions, relabel / merge /
 //!   split through the same journal the GUI uses, and save. No window,
 //!   no subprocess; this is the notebook and pipeline API.
+//! * **In-process `BundleSession`** — inspect and curate a Janus bundle,
+//!   saving the v1 journal and note mirrors on explicit request.
 //! * **GUI launcher** — `launch` subprocesses the `sorrel` binary (egui's
 //!   main-thread requirements on macOS make in-process windowing from a
 //!   Jupyter kernel brittle).
 //!
-//! Payloads cross the boundary as JSON strings decoded by the Python
-//! wrapper: per-cluster scalars are tiny, and it keeps the native module
-//! free of numpy at build time.
+//! The Python wrapper decodes structured records from JSON. Numeric arrays
+//! use Python lists, keeping the native module independent of NumPy.
 
 // PyO3 0.22's #[pymethods] expansion trips this on every `-> PyResult<_>`.
 #![allow(clippy::useless_conversion)]
+
+mod bundle;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -351,6 +354,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Session>()?;
+    m.add_class::<bundle::BundleSession>()?;
     m.add_function(wrap_pyfunction!(inspect_phy, m)?)?;
     m.add_function(wrap_pyfunction!(launch, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;

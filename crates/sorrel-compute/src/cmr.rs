@@ -1,12 +1,11 @@
 //! Common median referencing.
 //!
 //! At each time step, subtract the median across the supplied channels from
-//! every channel. Phy applies CMR before display when the recording isn't
-//! pre-filtered; for multi-shank probes the caller should run this per-shank.
+//! every channel. For multi-shank probes, use [`GroupedCmr`] to reuse the
+//! channel lists and median scratch across tiles or event footprints.
 
 /// Subtract the per-time-step median from each sample. `samples` is laid out
-/// time-major: `[t0_ch0, t0_ch1, ..., t0_chN-1, t1_ch0, ...]`. Multi-shank
-/// callers should slice their input per-shank and call this once per shank.
+/// time-major: `[t0_ch0, t0_ch1, ..., t0_chN-1, t1_ch0, ...]`.
 ///
 /// # Examples
 ///
@@ -19,18 +18,7 @@
 /// assert_eq!(s, vec![-2.0, 2.0, 0.0, -40.0, 50.0, 0.0]);
 /// ```
 pub fn subtract_channel_median(samples: &mut [f32], n_channels: usize) {
-    if n_channels == 0 || samples.is_empty() {
-        return;
-    }
-    debug_assert_eq!(samples.len() % n_channels, 0);
-    let mut row: Vec<f32> = vec![0.0; n_channels];
-    for chunk in samples.chunks_exact_mut(n_channels) {
-        row.copy_from_slice(chunk);
-        let m = median_in_place(&mut row);
-        for v in chunk.iter_mut() {
-            *v -= m;
-        }
-    }
+    subtract_channel_median_grouped(samples, n_channels, &[]);
 }
 
 /// Per-shank CMR: `groups[ch]` names the shank of channel `ch` and the median
@@ -41,39 +29,95 @@ pub fn subtract_channel_median(samples: &mut [f32], n_channels: usize) {
 /// Channels whose shank id is missing from `groups` (shorter slice) form
 /// one extra group.
 pub fn subtract_channel_median_grouped(samples: &mut [f32], n_channels: usize, groups: &[u32]) {
-    if groups.is_empty() {
-        return subtract_channel_median(samples, n_channels);
+    if n_channels != 0 && !samples.is_empty() {
+        GroupedCmr::new(n_channels, groups).subtract(samples);
     }
-    if n_channels == 0 || samples.is_empty() {
-        return;
-    }
-    debug_assert_eq!(samples.len() % n_channels, 0);
-    // Channel index lists per group, computed once.
-    let mut members: Vec<Vec<usize>> = Vec::new();
-    let mut ids: Vec<u32> = Vec::new();
-    for ch in 0..n_channels {
-        let g = groups.get(ch).copied().unwrap_or(u32::MAX);
-        let slot = match ids.iter().position(|&x| x == g) {
-            Some(i) => i,
-            None => {
-                ids.push(g);
-                members.push(Vec::new());
-                ids.len() - 1
+}
+
+/// Reusable channel partition for referencing time-major tiles on CPU or GPU.
+pub struct GroupedCmr {
+    n_channels: usize,
+    members: Vec<Vec<usize>>,
+    row: Vec<f32>,
+}
+
+impl GroupedCmr {
+    /// Group labels need not be dense or adjacent. Missing labels form one group.
+    pub fn new<T: Eq>(n_channels: usize, groups: &[T]) -> Self {
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        if !groups.is_empty() {
+            for ch in 0..n_channels {
+                let id = groups.get(ch);
+                match members.iter_mut().find(|m| groups.get(m[0]) == id) {
+                    Some(group) => group.push(ch),
+                    None => members.push(vec![ch]),
+                }
             }
-        };
-        members[slot].push(ch);
+        }
+        Self {
+            n_channels,
+            members,
+            row: Vec::new(),
+        }
     }
-    let mut row: Vec<f32> = Vec::with_capacity(n_channels);
-    for chunk in samples.chunks_exact_mut(n_channels) {
-        for m in &members {
-            row.clear();
-            row.extend(m.iter().map(|&ch| chunk[ch]));
-            let med = median_in_place(&mut row);
-            for &ch in m {
-                chunk[ch] -= med;
+
+    pub fn n_channels(&self) -> usize {
+        self.n_channels
+    }
+
+    /// Channel indices per shank. An empty list means a single global median.
+    pub fn members(&self) -> &[Vec<usize>] {
+        &self.members
+    }
+
+    pub fn subtract(&mut self, samples: &mut [f32]) {
+        let nc = self.n_channels;
+        if nc == 0 || samples.is_empty() {
+            return;
+        }
+        debug_assert_eq!(samples.len() % nc, 0);
+        if self.members.len() <= 1 {
+            self.row.resize(nc, 0.0);
+            for chunk in samples.chunks_exact_mut(nc) {
+                self.row.copy_from_slice(chunk);
+                let median = median_in_place(&mut self.row);
+                for v in chunk {
+                    *v -= median;
+                }
+            }
+            return;
+        }
+        for chunk in samples.chunks_exact_mut(nc) {
+            for group in &self.members {
+                self.row.clear();
+                self.row.extend(group.iter().map(|&ch| chunk[ch]));
+                let median = median_in_place(&mut self.row);
+                for &ch in group {
+                    chunk[ch] -= median;
+                }
             }
         }
     }
+}
+
+/// Sum squared differences at full resolution, optionally appending the residual
+/// to a display tile. Inputs must be in the same view: for CMR, reference the
+/// signal and the *summed* model independently before subtraction.
+pub fn trace_residual<M: Copy + Into<f64>>(
+    signal: &[f32],
+    model: &[M],
+    mut output: Option<&mut Vec<f32>>,
+) -> f64 {
+    assert_eq!(signal.len(), model.len());
+    let mut energy = 0.0;
+    for (&y, &fit) in signal.iter().zip(model) {
+        let r = f64::from(y) - fit.into();
+        energy += r * r;
+        if let Some(out) = &mut output {
+            out.push(r as f32);
+        }
+    }
+    energy
 }
 
 /// Exact median of a small slice via partial sort. We accept that the input
@@ -98,6 +142,26 @@ fn median_in_place(buf: &mut [f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_shanks_reference_signal_and_total_before_subtraction() {
+        let mut cmr = GroupedCmr::new(5, &[17, 3, 17, 3, 17]);
+        let mut y = [1., 10., 5., 15., 9.];
+        let mut fit = [0., 4., 8., 10., 7.];
+        let mut difference = [1., 6., -3., 5., 2.];
+        cmr.subtract(&mut y);
+        cmr.subtract(&mut fit);
+        cmr.subtract(&mut difference);
+        assert_eq!(y, [-4., -2.5, 0., 2.5, 4.]);
+        assert_eq!(fit, [-7., -3., 1., 3., 0.]);
+        assert_eq!(difference, [0., 0.5, -4., -0.5, 1.]);
+
+        let mut residual = Vec::new();
+        let energy = trace_residual(&y, &fit, Some(&mut residual));
+        assert_eq!(residual, [3., 0.5, -1., -0.5, 4.]);
+        assert_eq!(energy, 26.5);
+        assert_eq!(trace_residual(&y, &fit, None), energy);
+    }
 
     #[test]
     fn grouped_cmr_zeroes_each_groups_row_median_and_empty_groups_is_ungrouped() {

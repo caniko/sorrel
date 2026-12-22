@@ -214,8 +214,10 @@ pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
     window_len: u32,
     target_points: usize,
     error: Option<String>,
-    /// Directory to write `spike_clusters.npy` / `cluster_group.tsv` into
-    /// when the user triggers a save. Cmd/Ctrl-S is a no-op when unset.
+    janus: bool,
+    refit_config: sorrel_io::RefitConfig,
+    /// Host state (prefs, screenshots) and classical save target. A Janus
+    /// save publishes the bundle journal, not files under this directory.
     save_dir: Option<PathBuf>,
     stored_snippets: bool,
     session_key: Option<String>,
@@ -365,6 +367,11 @@ enum ConfirmAction {
 }
 
 impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
+    /// Trusted launch override for this Janus tab. An empty config follows Settings.
+    pub fn set_refit_config(&mut self, config: sorrel_io::RefitConfig) {
+        self.refit_config = config;
+    }
+
     /// App over an already seeded and replayed session.
     pub fn new(session: Session<P>, label_str: fn(&P::Label) -> &'static str) -> Self {
         let mut app = Self::build(session, label_str);
@@ -402,6 +409,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         );
         let window_len = (session.provider.sample_rate() as u32).max(1) / 10; // 100 ms
         let stored_snippets = session.provider.stored_snippet_window().is_some();
+        let janus = session.provider.generative().is_some();
         let host = Arc::new(SessionHost::new(session));
         let repaint = Arc::new(std::sync::OnceLock::<egui::Context>::new());
         let host_events = host.subscribe(waker(&repaint));
@@ -418,6 +426,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             target_points: 1024,
             error: None,
             save_dir: None,
+            janus,
+            refit_config: Default::default(),
             stored_snippets,
             session_key: None,
             mcp_registry_key: None,
@@ -518,7 +528,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         if let Some(ms) = prefs.window_ms {
             self.window_len = ((ms / 1000.0) * sr.max(1.0)).round().max(1.0) as u32;
         }
-        let hp = prefs.hp.then_some(TracePreproc::HP_DEFAULT_HZ);
+        // A Janus spike band is already filtered. Never inherit a classical HP setting.
+        let hp = (prefs.hp && !self.janus).then_some(TracePreproc::HP_DEFAULT_HZ);
         self.trace_cfg = TracePreproc::from_flags(hp, prefs.cmr);
         let anchor = prefs.anchor.filter(|&a| {
             a < n_clusters && !read(&self.session).spike_times(ClusterId(a)).is_empty()
@@ -586,6 +597,10 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     }
 
     pub fn set_session_key(&mut self, key: String) {
+        if self.session_key.as_ref().is_some_and(|old| old != &key) {
+            // Do not carry outstanding replies or manifest consent across datasets.
+            self.trace_cache.janus = None;
+        }
         self.session_key = Some(key);
     }
 
@@ -643,7 +658,14 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         let theirs: Vec<HostEvent> = self
             .host_events
             .try_iter()
-            .filter(|e| e.actor != Actor::Human)
+            .filter(|event| {
+                let local_refit = self
+                    .trace_cache
+                    .janus
+                    .as_mut()
+                    .is_some_and(|state| state.refit.observe_event(event));
+                !local_refit && event.actor != Actor::Human
+            })
             .collect();
         if let Some(ev) = theirs.last() {
             self.status = toast(format!("{}: {}", actor_name(&ev.actor), ev.desc));
@@ -827,9 +849,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         }
     }
 
-    /// Configure where Cmd/Ctrl-S writes the curated state. The binary
-    /// typically points this at the kilosort root. Also loads the
-    /// per-dataset UI prefs stored next to the cache.
+    /// Configure the host directory and load its per-dataset UI prefs.
+    /// This is also the save target except for Janus, whose journal belongs
+    /// to the recording rather than the external host directory.
     ///
     /// `reseal` must be `true` only when `dir` is the phy/Kilosort directory
     /// the session was opened from: the save then captures the root and
@@ -883,12 +905,16 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         session.set_refractory(params)
     }
 
-    /// Write the phy artifacts into `dir`, dropping stale derived-cache
-    /// entries, and seal the journal when this backend requires it.
-    fn save_to(&mut self, dir: &Path) -> anyhow::Result<()> {
+    /// Publish the live curation; only classical saves export phy artifacts.
+    fn publish_curation(&mut self) -> anyhow::Result<()> {
         self.cancel_jobs();
         let mut session = write(&self.session);
-        save_session(&mut session, dir, self.reseal_on_save, self.label_str)?;
+        if let Some(dir) = &self.save_dir {
+            save_session(&mut session, dir, self.reseal_on_save, self.label_str)?;
+        } else {
+            // Embedded Janus sessions need no host directory to publish.
+            return session.save_bundle_journal();
+        }
         if let Err(err) = session.invalidate_dataset_caches() {
             log::warn!("cache invalidation after save failed: {err}");
         }
@@ -979,13 +1005,19 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         self.close_state = CloseState::Asking;
         self.pending_confirm = Some(PendingConfirm {
             title: "Quit with unsaved curation?".into(),
-            body: format!(
-                "Edits are journaled, but spike_clusters.npy and cluster_group.tsv in {} \
-                 have not been written since the last save.",
-                self.save_dir
-                    .as_deref()
-                    .map_or_else(|| "the save directory".to_string(), short_path)
-            ),
+            body: if self.janus {
+                "The Janus bundle's journal and notes have unsaved changes. \
+                 Quitting without saving discards unpublished changes."
+                    .into()
+            } else {
+                format!(
+                    "Edits are journaled, but spike_clusters.npy and cluster_group.tsv in {} \
+                     have not been written since the last save.",
+                    self.save_dir
+                        .as_deref()
+                        .map_or_else(|| "the save directory".to_string(), short_path)
+                )
+            },
             action: ConfirmAction::Quit,
             on_success: String::new(),
         });
@@ -1015,6 +1047,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
 
     /// Stop background jobs so the write lock is free at once.
     fn cancel_jobs(&mut self) {
+        if let Some(janus) = &mut self.trace_cache.janus {
+            janus.cancel();
+        }
         self.waveform_cache.cancel();
         self.ccg_cache.cancel();
         self.suggest_cache.cancel();
@@ -1627,23 +1662,23 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     }
 
     fn save(&mut self) {
-        match self.save_dir.as_deref().map(Path::to_path_buf) {
-            Some(dir) => match self.save_to(&dir) {
-                Ok(()) => {
-                    // No toast: the status chip carries the save state, and
-                    // a stale edit message must not outlive the save.
-                    self.status = None;
-                    self.last_save = Some(format!("Saved to {}", dir.display()));
-                    self.error = None;
-                    self.save_prefs();
-                }
-                Err(e) => {
-                    self.error = Some(format!("save failed: {e}"));
-                }
-            },
-            None => {
-                self.error = Some("save target not configured (no kilosort directory)".into());
+        if !self.janus && self.save_dir.is_none() {
+            self.error = Some("save target not configured (no kilosort directory)".into());
+            return;
+        }
+        match self.publish_curation() {
+            Ok(()) => {
+                // The chip carries the save state; clear any stale edit toast.
+                self.status = None;
+                self.last_save = Some(if self.janus {
+                    "Saved the Janus bundle journal (curation_journal.jsonl) and notes".into()
+                } else {
+                    format!("Saved to {}", self.save_dir.as_ref().unwrap().display())
+                });
+                self.error = None;
+                self.save_prefs();
             }
+            Err(e) => self.error = Some(format!("save failed: {e}")),
         }
     }
 
@@ -1848,7 +1883,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         ]
         .map(|(k, v)| (k.to_string(), v))
         .to_vec();
-        let groups = [
+        let mut groups = vec![
             ("Recording", section(Scope::Recording)),
             ("Application", section(Scope::Application)),
             ("Window", section(Scope::Window)),
@@ -1857,6 +1892,9 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             ("Dialogs and text commands", section(Scope::Submit)),
             ("Mouse", mouse),
         ];
+        if self.janus {
+            groups.push((Scope::Janus.name(), section(Scope::Janus)));
+        }
         egui::Window::new("Keyboard & mouse")
             .collapsible(false)
             .resizable(false)
@@ -2252,8 +2290,13 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     "unsaved",
                     theme.warn,
                     format!(
-                        "Unsaved curation — {} writes phy artefacts.",
-                        crate::settings::hint(ui.ctx(), "curation.save")
+                        "Unsaved curation — {} writes {}.",
+                        crate::settings::hint(ui.ctx(), "curation.save"),
+                        if self.janus {
+                            "the Janus bundle journal and notes"
+                        } else {
+                            "phy artefacts"
+                        }
                     ),
                 )
             } else if let Some(tip) = &self.last_save {
@@ -2405,6 +2448,10 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 }
             }
             let save_tip = match self.save_dir.as_deref() {
+                _ if self.janus => format!(
+                    "Write curation_journal.jsonl and notes in the Janus bundle ({})",
+                    crate::settings::hint(ui.ctx(), "curation.save")
+                ),
                 Some(dir) => format!(
                     "Write spike_clusters.npy + cluster_group.tsv to {} ({})",
                     dir.display(),
@@ -2412,10 +2459,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 ),
                 None => "Open sorrel with a kilosort directory to enable saving.".to_string(),
             };
+            let can_save = self.janus || self.save_dir.is_some();
             if ui
-                .add_enabled(dirty && self.save_dir.is_some(), egui::Button::new("Save"))
+                .add_enabled(dirty && can_save, egui::Button::new("Save"))
                 .on_hover_text(&save_tip)
-                .on_disabled_hover_text(if self.save_dir.is_some() {
+                .on_disabled_hover_text(if can_save {
                     "Nothing to save".to_string()
                 } else {
                     save_tip.clone()
@@ -2557,6 +2605,43 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             ViewAction::Intent(it) => {
                 if self.pending_confirm.is_none() || matches!(it, Intent::Cancel) {
                     self.dispatch_intent(it);
+                }
+            }
+            ViewAction::Janus {
+                expected_version,
+                command,
+            } => {
+                let check = |s: &Session<P>| {
+                    anyhow::ensure!(
+                        s.version() == expected_version,
+                        "Janus session changed; review the current evidence and retry"
+                    );
+                    Ok(())
+                };
+                if matches!(
+                    command,
+                    CurationCommand::PromoteAbstention { .. }
+                        | CurationCommand::RequestRescueSpike { .. }
+                        | CurationCommand::RequestDeleteEvent { .. }
+                ) && self
+                    .trace_cache
+                    .janus
+                    .as_ref()
+                    .is_some_and(|s| s.refit.ready())
+                {
+                    // Record first. A failed prepare, RPC or patch leaves the
+                    // human request undoable and available for a later refit.
+                    self.cancel_jobs();
+                    match self.host.apply_if(Actor::Human, command.clone(), check) {
+                        Ok(event) => {
+                            self.status = toast(event.desc);
+                            let state = self.trace_cache.janus.as_mut().unwrap();
+                            state.refit.physical(event.version, event.seq, command);
+                        }
+                        Err(err) => self.error = Some(format!("Janus edit failed: {err:#}")),
+                    }
+                } else {
+                    self.commit_with_follow_if(command, Box::new(|_| Vec::new()), check);
                 }
             }
             ViewAction::Seek(sample) => {
@@ -2935,17 +3020,30 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
     /// The tile tree (when `ui` is given) and the pop-out windows, with the
     /// view actions they queued applied. `ui` is `None` for an inactive
     /// dataset tab, which keeps only its pop-outs alive.
-    fn tiles_and_popouts(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>)
+    fn tiles_and_popouts(&mut self, ctx: &egui::Context, mut ui: Option<&mut egui::Ui>)
     where
         P: HasGeometry,
         P::Label: PartialEq,
     {
+        if self.janus {
+            let state = self.trace_cache.janus.get_or_insert_with(Default::default);
+            state
+                .refit
+                .configure(ctx, &self.refit_config, &self.session);
+            if let Some(fit) = state.refit.poll() {
+                self.cancel_jobs();
+                let state = self.trace_cache.janus.as_mut().unwrap();
+                let applied = state.refit.apply(&self.host, fit);
+                if applied {
+                    self.drop_missing_clusters();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        }
         // Every view is a tile; views only read the session and queue
         // side effects as actions, applied once the read lock is gone.
         let selected: Vec<ClusterId> = self.selection.iter().copied().collect();
         let proposals = self.host.proposals();
-        let closed = self.closed_curation_panes();
-        let active_tabs = layout::active_tabs(&self.tree);
         let jobs = JobCtx {
             session: Arc::clone(&self.session),
             egui: ctx.clone(),
@@ -2960,6 +3058,36 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             if self.reconcile_brushes(session.version()) {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
+            let mut shanks = self.channel_shanks.as_slice();
+            if self.janus {
+                self.per_shank_cmr = true;
+                if shanks.is_empty() {
+                    shanks = session.provider.channel_shanks();
+                }
+                let state = self.trace_cache.janus.get_or_insert_with(Default::default);
+                state.sync(&session);
+                state.refit.frame_seq = self.host.publication_seq();
+                if let Some(ui) = ui.as_deref_mut() {
+                    if let Some(window) = state.side_panel(
+                        ui,
+                        &session,
+                        &jobs,
+                        (self.window_start, self.window_len),
+                        self.selection.anchor(),
+                        &mut self.trace_cfg,
+                    ) {
+                        (self.window_start, self.window_len) = window;
+                        if !self.detached.popped.contains(&Pane::Trace) {
+                            layout::add_pane(&mut self.tree, Pane::Trace, None);
+                            if self.detached.maximized != self.tree.tiles.find_pane(&Pane::Trace) {
+                                self.detached.maximized = None;
+                            }
+                        }
+                    }
+                }
+            }
+            let closed = self.closed_curation_panes();
+            let active_tabs = layout::active_tabs(&self.tree);
             // Depths are backend-specific and walk every spike, so they
             // come from a worker and are memoised per curation version.
             let depths_arc = self.depth_fn.and_then(|f| {
@@ -2977,11 +3105,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             self.waveform_cache.set_preproc(
                 &session.provider,
                 self.trace_cfg,
-                if self.per_shank_cmr {
-                    &self.channel_shanks
-                } else {
-                    &[]
-                },
+                if self.per_shank_cmr { shanks } else { &[] },
             );
             // Colour-scheme colours for unselected clusters, per curation
             // version and scheme.
@@ -3072,7 +3196,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     cfg: &mut self.trace_cfg,
                     gpu: self.gpu_preproc.as_ref(),
                     cache: &mut self.trace_cache,
-                    shanks: &self.channel_shanks,
+                    shanks,
                     per_shank: &mut self.per_shank_cmr,
                     display: self.trace_display,
                 },
@@ -3093,6 +3217,18 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 dataset.as_deref().unwrap_or_default(),
                 &mut behavior,
             );
+            if let Some(command) = behavior
+                .trace
+                .cache
+                .janus
+                .as_mut()
+                .and_then(|state| state.take_command(&session))
+            {
+                behavior.actions.push(ViewAction::Janus {
+                    expected_version: session.version(),
+                    command,
+                });
+            }
             if behavior
                 .brushes
                 .spikes
@@ -3395,6 +3531,7 @@ where
             let shared = crate::settings::shared(&ctx);
             let mut rt = shared.lock().unwrap();
             rt.modal = self.pending_confirm.is_some();
+            rt.janus = self.janus;
             rt.shell_owned
         };
         if !shell_owned {
@@ -3408,6 +3545,9 @@ where
 
     fn on_exit(&mut self) {
         self.cancel_jobs();
+        if let Some(state) = &mut self.trace_cache.janus {
+            state.refit = Default::default();
+        }
         self.rehome.shutdown();
         self.save_prefs();
         if self.loading.is_none() {
@@ -3465,6 +3605,10 @@ where
         self.show_popouts_only(ctx);
     }
 }
+
+#[cfg(test)]
+#[path = "janus_tests.rs"]
+mod janus_tests;
 
 #[cfg(test)]
 #[path = "rehome_tests.rs"]

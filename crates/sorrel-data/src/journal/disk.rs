@@ -411,6 +411,15 @@ impl DiskJournal {
     }
 }
 
+// Direct appends bypass the session gate. Older v3 readers truncate at the
+// first command they cannot decode, even inside a batch.
+fn contains_bundle_command(cmd: &CurationCommand) -> bool {
+    match cmd {
+        CurationCommand::Batch { children } => children.iter().any(contains_bundle_command),
+        _ => cmd.is_bundle_command(),
+    }
+}
+
 impl JournalBackend for DiskJournal {
     fn baseline(&self) -> u64 {
         self.baseline
@@ -435,6 +444,12 @@ impl JournalBackend for DiskJournal {
             "{}: a failed write could not be undone; reopen the journal",
             self.path.display()
         );
+        if let Record::Node { cmd, .. } = rec {
+            ensure!(
+                !contains_bundle_command(cmd),
+                "Janus commands cannot be written to a v3 Phy journal"
+            );
+        }
         let (len, payload) = encode_record(rec)?;
         let mut buf = Vec::with_capacity(4 + payload.len());
         buf.extend_from_slice(&len);
@@ -759,6 +774,56 @@ mod tests {
         assert!(matches!(recs[1], Record::Head { node: None }));
         assert_eq!(j.seals().unwrap(), vec![(None, 7)]);
         assert_eq!(j.n_records(), 3);
+    }
+
+    #[test]
+    fn disk_append_rejects_janus_commands_without_disrupting_the_chain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("j.sorrel");
+        let mut j = Journal::open_or_create(&p, 7, 2)?;
+        j.append(&node(0, None, 0))?;
+        let before = std::fs::read(&p)?;
+        let child = |cmd| Record::Node {
+            id: 1,
+            parent: Some(0),
+            actor: Actor::Human,
+            ts_ms: 2,
+            cmd,
+        };
+        let janus = || CurationCommand::SelectAlternative {
+            component_id: 1,
+            alt_idx: 0,
+        };
+        let batch = |last| CurationCommand::Batch {
+            children: vec![cmd(0, PhyLabelOp::SetMua), last],
+        };
+        for invalid in [janus(), batch(janus()), batch(batch(janus()))] {
+            assert!(j.append(&child(invalid)).is_err());
+            assert_eq!(j.n_records(), 1);
+            assert_eq!(std::fs::read(&p)?, before);
+        }
+
+        j.append(&child(batch(cmd(1, PhyLabelOp::SetGood))))?;
+        assert_eq!(j.n_records(), 2);
+        drop(j);
+        let j = Journal::open_or_create(&p, 7, 2)?;
+        assert!(matches!(
+            j.replay()?.as_slice(),
+            [
+                Record::Node {
+                    id: 0,
+                    parent: None,
+                    ..
+                },
+                Record::Node {
+                    id: 1,
+                    parent: Some(0),
+                    cmd: CurationCommand::Batch { .. },
+                    ..
+                }
+            ]
+        ));
+        Ok(())
     }
 
     #[test]

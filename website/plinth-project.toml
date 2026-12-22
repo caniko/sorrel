@@ -1,6 +1,6 @@
 [site]
 title = "Sorrel"
-description = "Native spike-sorting curation: a high-performance GUI for manual curation of spike-sorted electrophysiology data."
+description = "Inspect waveforms and spike timing, preview merges and trace each curation decision in Sorrel’s native desktop workspace."
 base_url = "/"
 canonical_domain = "sorrel.beloda.co"
 footer_note = "Sorrel is open-source software licensed under MIT OR Apache-2.0."
@@ -8,18 +8,32 @@ stylesheets = ["/site.css"]
 favicon = "/sorrel.svg"
 og_image = "/showcase/social.png"
 
+[family]
+name = "Beloda"
+href = "https://beloda.co/"
+mark_src = "/beloda-mark.svg"
+links = [
+  { label = "Projects", href = "https://beloda.co/projects/" },
+  { label = "Sorrel", href = "https://sorrel.beloda.co" },
+  { label = "Phemus", href = "https://phemus.beloda.co" },
+  { label = "Bekiper", href = "https://bekiper.tartanoglu.com" },
+  { label = "Pink Raven", href = "https://raven.beloda.co" },
+  { label = "Nexus", href = "https://nexus.beloda.co" },
+]
+
 [theme]
-paper = "#0d1117"
-surface = "#161b22"
-ink = "#e6edf3"
-ink_soft = "#8b949e"
-line = "#30363d"
-accent = "#59a14f"
-accent_soft = "rgba(89, 161, 79, 0.16)"
-secondary = "#4e79a7"
-warning = "#f28e2b"
-font_family = "Inter"
-font_url = "/fonts/InterVariable-latin.woff2"
+paper = "#0D141D"
+surface = "#152332"
+ink = "#F1F6F9"
+ink_soft = "#B1C4D5"
+line = "#344B60"
+accent = "#69D8E9"
+accent_soft = "#1C3848"
+secondary = "#FFAD8F"
+warning = "#FFAD8F"
+font_family = "Atkinson Hyperlegible Next"
+font_url = "/fonts/AtkinsonHyperlegibleNext-Variable.woff2"
+mono_font_preset = "ibm-plex-mono"
 
 [[nav]]
 label = "Gallery"
@@ -30,7 +44,7 @@ label = "Documentation"
 href = "/docs/"
 
 [[nav]]
-label = "DANDI Review Ledger"
+label = "Nexus"
 href = "https://nexus.beloda.co/sorrel"
 
 [[nav]]
@@ -79,27 +93,35 @@ source = "../assets/showcase/workspace-mobile.webp"
 target = "showcase/workspace-mobile.webp"
 
 [[assets]]
-source = "fonts/InterVariable-latin.woff2"
-target = "fonts/InterVariable-latin.woff2"
+source = "fonts/AtkinsonHyperlegibleNext-Variable.woff2"
+target = "fonts/AtkinsonHyperlegibleNext-Variable.woff2"
 
 [[assets]]
-source = "fonts/Inter-OFL.txt"
-target = "fonts/Inter-OFL.txt"
+source = "fonts/AtkinsonHyperlegibleNext-OFL.txt"
+target = "fonts/AtkinsonHyperlegibleNext-OFL.txt"
 
 [[assets]]
-source = "../assets/showcase/hero-loop.webp"
-target = "showcase/hero-loop.webp"
+source = "beloda-mark.svg"
+target = "beloda-mark.svg"
+
+[[assets]]
+source = "studio.mjs"
+target = "studio.mjs"
+
+[[assets]]
+source = "posters/desktop.svg"
+target = "posters/desktop.svg"
+
+[[assets]]
+source = "posters/mobile.svg"
+target = "posters/mobile.svg"
 
 [[assets]]
 source = "../assets/showcase/hero-still.webp"
 target = "showcase/hero-still.webp"
 
 [[assets]]
-source = "../assets/showcase/hero-mobile.webp"
-target = "showcase/hero-mobile.webp"
-
-[[assets]]
-source = "../assets/showcase/social.png"
+source = "social.png"
 target = "showcase/social.png"
 
 [[assets]]
@@ -129,43 +151,31 @@ target = "showcase/gallery-history.webp"
 [[pages]]
 slug = "index"
 title = "Spike-sorting curation"
-description = "Native spike-sorting curation: a high-performance GUI for manual curation of spike-sorted electrophysiology data."
+description = "Compare two units from a synthetic recording in Sorrel. Inspect waveforms, check spike timing and see what a merge changes in the NWB Units table."
 
 [[pages.sections]]
 type = "hero"
-eyebrow = "Native spike-sorting curation"
-title = "Spike curation, in full view."
-tagline = "Waveforms, features and timing, linked in one workspace. Inspect the evidence. Merge, split and label with confidence."
+title = "Same neuron or two?"
+tagline = "Compare waveform shape and spike timing. Preview a merge before it changes your spike sort."
 subtitle = ""
-preview_src = "/showcase/workspace.webp"
-preview_mobile_src = "/showcase/workspace-mobile.webp"
-preview_alt = "Sorrel's native curation workspace, with linked views for inspecting clusters, waveforms and spike timing."
-note = "phy · Kilosort · SpikeInterface · NWB"
-
-[[pages.sections.ctas]]
-label = "Download"
-href = "/download/"
-primary = true
-
-[[pages.sections.ctas]]
-label = "Documentation"
-href = "/docs/"
 
 [[pages.sections]]
 type = "widget"
 id = "curation-sandbox"
-eyebrow = "INTERACTIVE CURATION SANDBOX"
-heading = "Same neuron or two?"
-intro = "Inspect real synthetic spike waveforms and cross-correlograms, preview refractory violations before committing, and explore branching curation history—running Sorrel's real Rust compute and session core in WebAssembly."
+heading = ""
 bundle_dir = "widgets/sorrel-curation"
 entry = "index.js"
 wasm = "sorrel_wasm_demo_bg.wasm"
 mount_mode = "click"
-min_height = "560px"
-poster_src = "/showcase/workspace.webp"
-poster_mobile_src = "/showcase/workspace-mobile.webp"
-poster_alt = "Sorrel interactive spike-sort curation sandbox showing overlaid spike waveforms, cross-correlogram refractory window, merge preview, and NWB Units preview."
-cta_label = "Launch Curation Sandbox"
+min_height = "320px"
+poster_src = "/posters/desktop.svg"
+poster_mobile_src = "/posters/mobile.svg"
+poster_alt = "Units 14 and 19 on channel 1 have nearly identical waveforms. Both dip below zero, then rebound. Compare their timing in the sandbox."
+fallback_html = '''
+<div class="scope-label"><strong>Peak waveforms</strong><span>Synthetic recording · 60 s</span></div>
+<p class="scope-note">Both units peak on the same channel. Do their spike trains overlap?</p>
+'''
+cta_label = "Try the sandbox"
 max_wasm_kb = 1200
 
 [[pages.sections]]
@@ -176,30 +186,51 @@ html = '''
   <a href="/download/#downloads">Install on Windows</a>
 </div>
 <script src="/platform.js" defer></script>
+<script type="module" src="/studio.mjs"></script>
 '''
 
 [[pages.sections]]
 type = "content"
 id = "workflow"
-heading = "One selection. Every view."
+heading = "Follow one selection"
 html = '''
-<p>Brush a group of spikes and follow it through waveforms, feature space and time. The evidence stays connected while you decide what belongs together.</p>
+<p>In the desktop app, select spikes in one view to find them in every other view.</p>
 <div class="screenshots-grid">
   <figure class="screenshot-slot">
-    <a href="/showcase/hero-still.webp" class="lightbox-trigger" aria-label="View linked selections" data-lightbox-image="/showcase/hero-loop.webp" data-lightbox-still="/showcase/hero-still.webp" data-lightbox-alt="The same spikes highlighted across waveforms, feature plots, 3D space and the time brush." data-lightbox-caption="Linked selections across waveforms and features.">
+    <a href="/showcase/workspace.webp" class="lightbox-trigger" data-lightbox-image="/showcase/workspace.webp" data-lightbox-alt="Sorrel’s cluster list beside waveforms, features and spike timing." data-lightbox-caption="Choose a cluster to inspect its spikes across the workspace.">
+      <picture>
+        <source media="(max-width: 640px)" srcset="/showcase/workspace-mobile.webp" width="1200" height="1500">
+        <img src="/showcase/workspace.webp" alt="Sorrel’s cluster list beside waveforms, features and spike timing." width="2400" height="1350" loading="lazy">
+      </picture>
+      <span class="lightbox-cue">View workspace</span>
+    </a>
+    <figcaption>Choose a cluster. Compare its waveform shape with the spread of its spikes in feature space.</figcaption>
+  </figure>
+  <figure class="screenshot-slot">
+    <a href="/showcase/hero-still.webp" class="lightbox-trigger" data-lightbox-image="/showcase/hero-still.webp" data-lightbox-alt="The same spikes highlighted across waveforms, feature plots, 3D space and the time brush." data-lightbox-caption="Check when the selected spikes occur.">
       <img src="/showcase/hero-still.webp" alt="The same spikes highlighted across waveforms, feature plots, 3D space and the time brush." width="1824" height="1040" loading="lazy">
       <span class="lightbox-cue">View linked selections</span>
     </a>
-    <figcaption>The viewer plays the linked-selection sequence; with reduced motion it shows this still.</figcaption>
+    <figcaption>Brush a group of spikes. Follow the highlight to the time axis to see when they occur.</figcaption>
   </figure>
 </div>
+<noscript>
+  <nav class="full-size" aria-label="Full-size gallery images">
+    <a href="/showcase/gallery-3d.webp">3D features</a>
+    <a href="/showcase/gallery-kmeans.webp">K-means split</a>
+    <a href="/showcase/gallery-isi-whatif.webp">ISI preview</a>
+    <a href="/showcase/gallery-probe.webp">Probe map</a>
+    <a href="/showcase/gallery-proposals.webp">Proposals</a>
+    <a href="/showcase/gallery-history.webp">History</a>
+  </nav>
+</noscript>
 '''
 
 [[pages.sections]]
 type = "screenshot_grid"
 id = "gallery"
-heading = "Look closer. Make the call."
-intro = "Explore the tools behind a curation decision. These are Sorrel's own UI-test states, composed in OpenPencil—not mock interfaces. Select any image to enlarge it."
+heading = "Six views of a spike sort"
+intro = "Open a view to inspect it at full size. The images use Sorrel’s own UI test states."
 
 [[pages.sections.screenshots]]
 src = "/showcase/gallery-3d.webp"
@@ -229,36 +260,37 @@ caption = "Agent proposals arrive with their evidence, and nothing changes until
 [[pages.sections.screenshots]]
 src = "/showcase/gallery-history.webp"
 alt = "The History pane showing a branching curation journal with entries from you and an agent"
-caption = "Branching history: go back to any point, and nothing is ever discarded"
+caption = "Branching history: revisit an edit without losing the alternatives"
 
 [[pages.sections]]
 type = "feature_grid"
 id = "features"
+show_index = false
 heading = "Built for curation work"
 
 [[pages.sections.features]]
-title = "Linked views, one decision"
-description = "Trace, raster, ISI, CCG, waveform, template, feature, drift, probe, similarity and quality views share a selection, so every merge, split and label is checked against the same spikes."
+title = "Linked views"
+description = "Check a merge, split or label against the same spikes in the raster, waveform, feature and quality views."
 
 [[pages.sections.features]]
-title = "Review agent proposals"
-description = "Agents connect over MCP and can propose relabels, merges and splits with confidence and reasons. In Direct mode their edits are journaled and undoable; in Propose mode nothing changes until you accept."
+title = "Agent proposals"
+description = "In Propose mode, review an MCP agent’s reasoning before accepting a change. In Direct mode, undo its edits from the journal."
 
 [[pages.sections.features]]
-title = "A journal that keeps every edit"
-description = "Every edit from you, an agent or an algorithm lands in a branching journal before the session moves. Undo walks back; editing after undo branches instead of discarding. The tree survives save and reopen."
+title = "Branching journal"
+description = "Make another edit after undo to start a new branch. Save and reopen the session to revisit either decision."
 
 [[pages.sections.features]]
-title = "Optional GPU trace processing"
-description = "wgpu kernels for common-median referencing, high-pass filtering and mean-snippet extraction share the renderer's device and queue. Without a GPU adapter, the trace path falls back to the CPU implementations; headless QC uses them directly."
+title = "Trace processing"
+description = "Filter traces, subtract the common median and extract mean snippets on the GPU. Without a GPU, Sorrel uses the CPU."
 
 [[pages.sections.features]]
-title = "Headless QC export"
-description = "sorrel qc DIR --out DIR runs firing rate, presence, refractory contamination, amplitude stats, ISI violations, isolation distance where PC features exist, and composite quality, writing cluster_qc.tsv and cluster_qc.json without a window."
+title = "Headless quality checks"
+description = "Run sorrel qc DIR --out DIR to write per-cluster firing rates, refractory violations and quality metrics to TSV and JSON."
 
 [[pages.sections.features]]
 title = "Python bridge"
-description = "sorrel.open(recording, sorting) builds a SortingAnalyzer and launches the native GUI; sorrel.Session.open(\"my_run/phy\") edits the same journal from a notebook, with the same save and undo history."
+description = "Launch the desktop workspace with sorrel.open(recording, sorting). Edit the same journal from a notebook with sorrel.Session.open(\"my_run/phy\")."
 
 [[pages.sections]]
 type = "content"
@@ -276,7 +308,7 @@ html = '''
 </details>
 <details>
   <summary>NWB &amp; legacy MATLAB rez <span>*.nwb · rez.mat</span></summary>
-  <p><code>*.nwb</code> via <code>/units/spike_times</code> and the electrodes table; MATLAB v7.3 <code>rez.mat</code> from Kilosort 2, 2.5, and 3 via <code>rez/st3</code> and <code>rez/ops</code>. Both readers ship in 0.5.1. Open Kilosort 4 results as a Phy directory.</p>
+  <p><code>*.nwb</code> via <code>/units/spike_times</code> and the electrodes table; MATLAB v7.3 <code>rez.mat</code> from Kilosort 2, 2.5, and 3 via <code>rez/st3</code> and <code>rez/ops</code>. Both readers ship in 0.6.0. Open Kilosort 4 results as a Phy directory.</p>
 </details>
 <details>
   <summary>Raw recording sources <span>SpikeGLX · Open Ephys · MDA</span></summary>
@@ -287,7 +319,6 @@ html = '''
 [[pages.sections]]
 type = "nexus_highlights"
 id = "nexus-sorrel"
-eyebrow = "PUBLIC EVIDENCE"
 heading = "Sorrel on Nexus"
 endpoint = "https://nexus.beloda.co/api/public/v1/highlights"
 ws_endpoint = "wss://nexus.beloda.co/api/public/v1/highlights/ws"
@@ -328,18 +359,26 @@ command = "cargo build --release -p sorrel"
 [[pages]]
 slug = "download"
 title = "Download Sorrel"
-description = "Download Sorrel for Linux, macOS or Windows, or install through Python or Chocolatey."
+description = "Download Sorrel for Linux, Apple silicon or Windows. Verify the release, install the Python package or build from source."
 
 [[pages.sections]]
 type = "hero"
-eyebrow = "Stable release · 0.5.1"
+eyebrow = "Stable release · 0.6.0"
 title = "Download Sorrel"
 tagline = "Native spike-sorting curation for Linux, macOS, and Windows."
 subtitle = ""
 
 [[pages.sections.ctas]]
 label = "Release notes"
-href = "https://github.com/caniko/sorrel/releases/tag/0.5.1"
+href = "https://github.com/caniko/sorrel/releases/tag/0.6.0"
+
+[[pages.sections.ctas]]
+label = "Checksums"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/SHA256SUMS.txt"
+
+[[pages.sections.ctas]]
+label = "Signature"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/SHA256SUMS.txt.minisig"
 
 [[pages.sections]]
 type = "content"
@@ -347,6 +386,7 @@ id = "download-platform"
 html = '''
 <p id="download-platform-notice" hidden></p>
 <script src="/platform.js" defer></script>
+<script type="module" src="/studio.mjs"></script>
 '''
 
 [[pages.sections]]
@@ -361,7 +401,7 @@ platforms = ["linux", "macos", "windows"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64.AppImage"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64.AppImage"
 link_label = "Download AppImage"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -369,7 +409,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "ARM64"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-linux.tar.gz"
 link_label = "Download Linux ARM64 .tar.gz"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -377,7 +417,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "macOS"
 audience = "Apple silicon"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-darwin.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-darwin.tar.gz"
 link_label = "Download macOS .tar.gz"
 note = "For Apple silicon only, not Intel Macs."
 platforms = ["macos"]
@@ -385,7 +425,7 @@ platforms = ["macos"]
 [[pages.sections.primary_routes]]
 label = "Windows"
 audience = "x64"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows.zip"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows.zip"
 link_label = "Download Windows x64 .zip"
 note = "Includes both the CLI and GUI launcher."
 platforms = ["windows"]
@@ -393,7 +433,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows"
 audience = "ARM64"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows.zip"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows.zip"
 link_label = "Download Windows ARM64 .zip"
 note = "Includes both the CLI and GUI launcher."
 platforms = ["windows"]
@@ -401,23 +441,23 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Linux tarball"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-linux.tar.gz"
 link_label = "Download Linux x86_64 .tar.gz"
 note = "An alternative to the AppImage."
 platforms = ["linux"]
 
 [[pages.sections.secondary_routes]]
-label = "Windows · Chocolatey"
-audience = "PowerShell · x64"
+label = "Windows package managers"
+audience = "Availability"
 href = "/docs/getting-started/installation.html#windows-package-managers"
 link_label = "Package manager notes"
-note = "Use the Windows ZIP for 0.5.1."
+note = "For 0.6.0, use the ZIP instead of Winget or Chocolatey."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
 label = "Windows CLI executable"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows.exe"
 link_label = "Download x64 CLI .exe"
 note = "Rename to sorrel.exe to use with the GUI launcher."
 platforms = ["windows"]
@@ -425,7 +465,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows GUI launcher"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-x86_64-windows-gui.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows-gui.exe"
 link_label = "Download x64 GUI .exe"
 note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
 platforms = ["windows"]
@@ -433,7 +473,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows CLI executable"
 audience = "ARM64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows.exe"
 link_label = "Download ARM64 CLI .exe"
 note = "Rename to sorrel.exe to use with the GUI launcher."
 platforms = ["windows"]
@@ -441,7 +481,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows GUI launcher"
 audience = "ARM64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.5.1/sorrel-0.5.1-aarch64-windows-gui.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows-gui.exe"
 link_label = "Download ARM64 GUI .exe"
 note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
 platforms = ["windows"]

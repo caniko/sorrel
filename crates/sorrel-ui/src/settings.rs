@@ -16,6 +16,7 @@ pub struct Settings {
     pub version: u32,
     pub appearance: Appearance,
     pub refractory: RefractoryParams,
+    pub refit: sorrel_io::RefitConfig,
     #[serde(serialize_with = "serialize_recent_datasets")]
     pub recent_datasets: Vec<PathBuf>,
     pub keybindings: BTreeMap<String, Vec<String>>,
@@ -38,6 +39,7 @@ impl Default for Settings {
             version: 1,
             appearance: Appearance::default(),
             refractory: RefractoryParams::default(),
+            refit: Default::default(),
             recent_datasets: vec![],
             keybindings: BTreeMap::new(),
             extra: BTreeMap::new(),
@@ -87,6 +89,23 @@ impl Settings {
             return Err("appearance.theme must be system, dark or light".into());
         }
         self.refractory.validate()?;
+        if self.refit.cmd.is_some() && self.refit.socket.is_some() {
+            return Err("Choose a refit command or a Unix socket, not both.".into());
+        }
+        if self
+            .refit
+            .cmd
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+            || self
+                .refit
+                .socket
+                .as_deref()
+                .and_then(Path::to_str)
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("Refit endpoint cannot be blank.".into());
+        }
         Keymap::compile(&self.keybindings)
     }
 
@@ -134,6 +153,8 @@ pub struct Runtime {
     pub open: bool,
     pub modal: bool,
     pub shell_owned: bool,
+    /// Set by the active recording for this pass only, never by a background pop-out.
+    pub(crate) janus: bool,
     pub warning: Option<String>,
     path: Option<PathBuf>,
     writable: bool,
@@ -152,6 +173,7 @@ impl Default for Runtime {
             open: false,
             modal: false,
             shell_owned: false,
+            janus: false,
             warning: None,
             path: None,
             writable: true,
@@ -433,10 +455,39 @@ pub fn refractory(ctx: &Context) -> RefractoryParams {
     shared(ctx).lock().unwrap().settings.refractory
 }
 
+fn refit_settings(ui: &mut egui::Ui, config: &mut sorrel_io::RefitConfig) {
+    ui.collapsing("Janus refit service", |ui| {
+        ui.label("Use one trusted endpoint for Janus recordings. Launch options take precedence.");
+        ui.horizontal(|ui| {
+            let label = ui.label("Refit command");
+            let cmd = config.cmd.get_or_insert_with(String::new);
+            ui.text_edit_singleline(cmd).labelled_by(label.id);
+            if cmd.is_empty() {
+                config.cmd = None;
+            }
+            let label = ui.label("Unix socket");
+            let mut socket = config
+                .socket
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or_default()
+                .to_owned();
+            if ui
+                .text_edit_singleline(&mut socket)
+                .labelled_by(label.id)
+                .changed()
+            {
+                config.socket = (!socket.is_empty()).then(|| socket.into());
+            }
+        });
+    });
+}
+
 /// `Some((before, after))` when a save changed the refractory settings.
 pub fn show(ctx: &Context) -> Option<(RefractoryParams, RefractoryParams)> {
     let shared = shared(ctx);
     let mut rt = shared.lock().unwrap();
+    let janus = std::mem::take(&mut rt.janus);
     if !rt.open {
         return None;
     }
@@ -474,6 +525,12 @@ pub fn show(ctx: &Context) -> Option<(RefractoryParams, RefractoryParams)> {
                 *rp = RefractoryParams::default();
             }
         });
+        if janus
+            || rt.draft.as_ref().unwrap().refit.cmd.is_some()
+            || rt.draft.as_ref().unwrap().refit.socket.is_some()
+        {
+            refit_settings(ui, &mut rt.draft.as_mut().unwrap().refit);
+        }
         ui.separator();
         ui.heading("Keyboard shortcuts");
         ui.label("Defaults follow phy. Primary means Ctrl on Windows/Linux and Cmd on macOS. Mouse gestures are unchanged.");
@@ -486,7 +543,7 @@ pub fn show(ctx: &Context) -> Option<(RefractoryParams, RefractoryParams)> {
             });
         }
         let search = rt.search.to_ascii_lowercase();
-        let mut commands: Vec<_> = COMMANDS.iter().collect();
+        let mut commands: Vec<_> = COMMANDS.iter().filter(|c| janus || c.scope != Scope::Janus).collect();
         commands.sort_by_key(|c| (c.scope as u8, c.id));
         let mut previous_scope = None;
         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.48).max(100.0))
@@ -556,12 +613,19 @@ mod tests {
         let mut settings: Settings = toml::from_str("version = 1\n[other]\nvalue = 42\n").unwrap();
         assert_eq!(settings.refractory, RefractoryParams::default());
         settings.refractory.fixed_ms = 2.0;
+        settings.refit.cmd = Some("janus-refit --stdio".into());
         settings
             .keybindings
             .insert("curation.split".into(), vec!["F8".into()]);
         settings.save(&path).unwrap();
         let back = Settings::load(&path).unwrap();
         assert_eq!(back.refractory, settings.refractory);
+        assert_eq!(back.refit, settings.refit);
+        settings.refit.socket = Some("refit.sock".into());
+        assert!(settings.validate().is_err());
+        settings.refit.cmd = None;
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().refit, settings.refit);
         assert_eq!(back.extra["other"]["value"].as_integer(), Some(42));
         assert_eq!(back.validate().unwrap().hint("curation.split"), "F8");
     }
@@ -807,6 +871,55 @@ mod tests {
         assert_eq!(applied.get(), Some((defaults, custom)));
         assert_eq!(refractory(&h.ctx), custom);
         assert_eq!(Settings::load(&path).unwrap().refractory, custom);
+    }
+
+    #[test]
+    fn refit_settings_reject_conflicts_and_publish_only_on_save() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut h = egui_kittest::Harness::new_ui(|ui| {
+            shared(ui.ctx()).lock().unwrap().janus = true;
+            show(ui.ctx());
+        });
+        h.set_size(egui::vec2(1200.0, 1000.0));
+        install(&h.ctx, Ok(path.clone()), vec![]);
+        open(&h.ctx);
+        h.run_steps(20);
+        h.get_by_label("Janus refit service").click();
+        h.run_ok();
+        let command = "refit --stdio";
+        h.get_by_label("Refit command").focus();
+        h.run_ok();
+        h.get_by_label("Refit command").type_text(command);
+        h.run_ok();
+        h.get_by_label("Unix socket").focus();
+        h.run_ok();
+        h.get_by_label("Unix socket").type_text("refit.sock");
+        h.run_ok();
+        h.get_by_label_contains("not both");
+        h.get_by_label("Save settings").click();
+        h.run_ok();
+        assert!(!path.exists());
+        assert_eq!(shared(&h.ctx).lock().unwrap().settings.refit.cmd, None);
+        h.get_by_label("Unix socket").focus();
+        h.run_ok();
+        h.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ctrl: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+            egui::Key::A,
+        );
+        h.key_press(egui::Key::Backspace);
+        h.run_ok();
+        h.get_by_label("Save settings").click();
+        h.run_ok();
+        let saved = Settings::load(&path).unwrap().refit;
+        assert_eq!(saved.cmd.as_deref(), Some(command));
+        assert_eq!(saved.socket, None);
+        assert_eq!(shared(&h.ctx).lock().unwrap().settings.refit, saved);
     }
 
     #[test]

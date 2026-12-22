@@ -62,6 +62,19 @@ pub fn history_view<P: DataProvider>(
     let theme = crate::theme::Theme::from_ui(ui);
     let head = session.head();
     let saved: Vec<Option<u64>> = session.seals().iter().map(|s| s.0).collect();
+    if session.provider.generative().is_some() {
+        ui.collapsing("Applied Janus journal", |ui| {
+            for record in session.bundle_records() {
+                ui.label(format!(
+                    "#{} · {} · {} · {:?} · {}",
+                    record.seq, record.timestamp_utc, record.author, record.class, record.kind
+                ))
+                .on_hover_ui(|ui| {
+                    ui.monospace(record.payload.to_string());
+                });
+            }
+        });
+    }
     ui.weak("click a row to go back to it · nothing is ever discarded");
     let mut picked = None;
     let mut hovered = None;

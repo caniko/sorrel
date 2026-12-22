@@ -6,6 +6,7 @@
 //!   see `sorrel_io::RootView`), and the files on disk must be the root or
 //!   one of sorrel's saves (`Seal` records): anything else is an external
 //!   edit that the next save would overwrite, so the open fails closed;
+//! - Janus uses its own append-only JSONL, no Sorrel journal, lock or disk cache;
 //! - every other backend reloads its original sort on open, so the seal is
 //!   the provider's identity.
 //!
@@ -129,6 +130,7 @@ fn open_phy_inner(
     opts: &JournalOpts,
     read_only: bool,
 ) -> Result<Session<KilosortProvider>> {
+    anyhow::ensure!(!is_janus_bundle(root), "Janus bundles are read-only");
     let path = journal_path(opts, root, "sorrel");
     // Held from here (before anything is set aside) until the session drops.
     let lock = if read_only {
@@ -302,6 +304,89 @@ pub fn seed_phy(session: &mut Session<KilosortProvider>) -> Result<()> {
     session.replay_journal()
 }
 
+/// Probe for a bundle where a caller would otherwise treat any directory
+/// as a phy root. Preserve the detector's precedence.
+pub fn is_janus_bundle(root: &Path) -> bool {
+    root.join("manifest.json").is_file()
+        && matches!(sorrel_io::detect_backend(root), Ok(Backend::Janus))
+}
+
+/// Open the fitted baseline only. The producer's journal is not a Sorrel journal.
+/// Run [`seed_janus`] on the loader thread before using the session.
+pub fn open_janus(root: &Path) -> Result<Session<sorrel_io::JanusBundleProvider>> {
+    let provider = sorrel_io::JanusBundleProvider::open(root)?;
+    let journal = Journal::bundle(
+        root,
+        baseline_hash(&provider.identity_bytes()),
+        provider.n_clusters(),
+    )?;
+    Ok(Session::new(provider, journal))
+}
+
+/// Load the fitted rows, then replay the v1 journal in Sorrel spike order.
+pub fn seed_janus(session: &mut Session<sorrel_io::JanusBundleProvider>) -> Result<()> {
+    session.seed_bundle()
+}
+
+impl<P: DataProvider> Session<P> {
+    /// Generative exports must leave the mapped bundle untouched, even via
+    /// a symlink or when the output directory has not been created yet.
+    pub fn ensure_export_path(&self, path: &Path) -> Result<()> {
+        let Some(model) = self.provider.generative() else {
+            return Ok(());
+        };
+        let root = self
+            .journal()
+            .bundle_root()
+            .context("use open_janus to export from a Janus bundle")?;
+        let absolute = std::path::absolute(path)?;
+        for ancestor in absolute.ancestors() {
+            match ancestor.canonicalize() {
+                Ok(resolved) => {
+                    anyhow::ensure!(
+                        !resolved.starts_with(root),
+                        "Janus bundles are read-only; export outside {}",
+                        root.display()
+                    );
+                    // A segment can also reference an external voltage file.
+                    if ancestor == absolute && resolved.is_file() {
+                        for segment in model.segments() {
+                            anyhow::ensure!(
+                                root.join(&segment.path).canonicalize()? != resolved,
+                                "Janus recordings are read-only"
+                            );
+                        }
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    anyhow::ensure!(
+                        !ancestor.is_symlink() && ancestor.file_name().is_some(),
+                        "unresolved output path {}",
+                        ancestor.display()
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "refusing output link {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        if let Ok(meta) = path.metadata() {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                !meta.is_file() || meta.nlink() == 1,
+                "refusing linked output file {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Open a SortingAnalyzer `binary_folder`. Unseeded: call `replay_journal`.
 ///
 /// `curation.json` seeds the initial labels. Sorrel's own save rewrites it
@@ -329,6 +414,7 @@ fn open_sorting_analyzer_inner(
     opts: &JournalOpts,
     read_only: bool,
 ) -> Result<Session<SortingAnalyzerProvider>> {
+    anyhow::ensure!(!is_janus_bundle(root), "Janus bundles are read-only");
     let path = journal_path(opts, root, "sorrel");
     // Held from here (before the journal or its snapshot is touched) until
     // the session drops; `--discard-journal` sets both aside.
@@ -389,6 +475,10 @@ pub fn open_identity_sealed<P: DataProvider>(
     journal_path: &Path,
     opts: &JournalOpts,
 ) -> Result<Session<P>> {
+    anyhow::ensure!(
+        provider.generative().is_none(),
+        "Janus bundles are read-only"
+    );
     let baseline = baseline_hash(&provider.identity_bytes());
     let journal = open_journal(opts, journal_path, baseline, provider.n_clusters())?;
     Ok(Session::new(provider, journal))

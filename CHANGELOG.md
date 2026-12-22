@@ -5,10 +5,13 @@ All notable changes to Sorrel are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-17
 
 ### Added
 
+- **Janus bundle inspection.** Open a `janus-bundle/v1` directory to compare the recorded signal, fitted model and residual in spike-band or per-shank CMR view. Preview alternative events without editing the recording. `sorrel qc` and `sorrel report` show ambiguity and abstention rates, count truncated components and rank windows by unexplained energy.
+- **Generative curation.** Save and replay bundle edits in `curation_journal.jsonl` without losing notes. Use `sorrel suggest` to find generative edits, work headlessly through the CLI or MCP, or call `sorrel.open_bundle()` in Python to get a `BundleSession`.
+- **Live Janus refits.** Refit a window without blocking the GUI. Connect to a `janus-refit/v1` server with `--refit-cmd` or `--refit-socket`, or register a Python callback with `BundleSession.set_refit_handler()`. Sorrel records the result as an undoable `ApplyRefitPatch` edit.
 - **Fragment re-homing (`sorrel rehome`, MCP, and **Re-home** pane).** Score split-out or suspect fragments against nearby units using live shank-referenced waveforms, cross-fitted time-local templates, and donor-specific cross-refractory / observation-opportunity checks. Commits whole moves as `Merge` and coherent subsets as one atomic, undoable `Batch([Split, Merge])` bound to dataset, donor, destination, and shortlist freshness.
 - **Advisory bounded local sorter rerun (`sorrel rerun` and **Second opinion** UI).** Runs modern non-MATLAB SpikeInterface sorters (`lupin`, `kilosort4`, `dartsort`, `vanillasort`, `rtsort`, `spykingcircus2`, `tridesclous2`, `mountainsort5`, `simple`) on a verified padded crop with explicit GPU/CPU/MPS device routing, global one-to-one core correspondence, Unix process-group and Windows Job Object cancellation, and core-only handoff back into `apply_rehome`.
 - **Multi-platform Harbor sorter environments.** `nix/sorters.nix` and `nix/hm-module.nix` expose Linux (`x86_64-linux`) and Apple Silicon (`aarch64-darwin`) sorter packages and dev shells (including `lupin-mps`, `sorters-*`, `kilosort4-*`, `vanillasort-*`, and CPU sorters) and optional Home Manager `programs.sorrel.sorterEnv` wiring.
@@ -16,6 +19,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- The waveform preview keeps unit numbers and axis labels visible as the sweep crosses the plot.
 - **SpikeInterface equal-frame split export guard.** Mark splits that separate equal-timestamp spikes originating from different units as unrepresentable in `curation.json` rather than silently exporting an order-dependent split.
 - Chocolatey packaging uses a Simit revision that understands the release configuration's ARM64 Winget field.
 
@@ -781,7 +785,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Downstream dry-runs can fail until their local path dependencies have been
   published in order. See `RELEASE.md` for the publish sequence.
 
-[Unreleased]: https://github.com/caniko/sorrel/compare/0.5.1...HEAD
+[Unreleased]: https://github.com/caniko/sorrel/compare/0.6.0...HEAD
+[0.6.0]: https://github.com/caniko/sorrel/compare/0.5.1...0.6.0
 [0.5.1]: https://github.com/caniko/sorrel/compare/0.5.0...0.5.1
 [0.5.0]: https://github.com/caniko/sorrel/compare/0.4.0...0.5.0
 [0.4.0]: https://github.com/caniko/sorrel/compare/0.3.0...0.4.0

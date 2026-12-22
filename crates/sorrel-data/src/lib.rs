@@ -9,6 +9,9 @@ pub mod blind;
 #[cfg(feature = "native")]
 pub mod brief;
 #[cfg(feature = "native")]
+#[path = "journal/bundle.rs"]
+pub mod bundle;
+#[cfg(feature = "native")]
 pub mod cache;
 pub mod cluster_index;
 pub mod command;
@@ -24,6 +27,8 @@ pub mod evaluate;
 #[cfg(feature = "dev")]
 pub mod feature_oracle;
 pub mod feature_subspace;
+#[cfg(feature = "native")]
+pub mod generative;
 #[cfg(feature = "native")]
 pub mod host;
 #[cfg(feature = "native")]
@@ -78,6 +83,8 @@ pub use cache::correlograms::{acg_or_compute, ccg_or_compute};
 pub use cluster_index::{ClusterIndex, MergeRecord, SplitRecord};
 pub use command::{describe_command, Actor, CurationCommand, Method, PhyLabelOp, UnitOrigin};
 #[cfg(feature = "native")]
+pub use command::{CommandClass, DuplicateMode, GenerativeEvent, NoteTarget};
+#[cfg(feature = "native")]
 pub use curation_json::write_curation_json;
 #[cfg(feature = "dev")]
 pub use devdb::DevDb;
@@ -98,8 +105,8 @@ pub use journal::artifacts_hash;
 pub use journal::{baseline_hash, InMemoryJournal, Journal, JournalBackend, Record};
 #[cfg(feature = "native")]
 pub use open::{
-    journal_path, open_identity_sealed, open_journal, open_phy, open_sorting_analyzer,
-    retire_snapshot, seed_phy, JournalOpts,
+    journal_path, open_identity_sealed, open_janus, open_journal, open_phy, open_sorting_analyzer,
+    retire_snapshot, seed_janus, seed_phy, JournalOpts,
 };
 #[cfg(feature = "phy-export")]
 pub use phy_export::export_phy;

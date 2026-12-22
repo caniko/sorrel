@@ -2,11 +2,11 @@
 //!
 //! Mirrors [`sorrel_compute::subtract_channel_median`] but launches one
 //! workgroup per time step and bitonic-sorts the row in workgroup-local
-//! memory. Practical channel-count cap is 512 (Neuropixels = 384) — beyond
-//! that the caller should fall back to CPU.
+//! memory. The channel-count cap of 512 applies to each shank independently.
 
 use crate::{block_on_map, GpuContext, GpuInitError};
 use bytemuck::{Pod, Zeroable};
+use sorrel_compute::cmr::GroupedCmr;
 use std::num::NonZeroU64;
 
 const SHADER: &str = include_str!("shaders/cmr_median.wgsl");
@@ -174,6 +174,37 @@ impl GpuCmr {
         readback.unmap();
         Ok(())
     }
+
+    /// Gather interleaved channels into one time-major tile per shank. Don't
+    /// scatter until every dispatch has succeeded: on error the CPU can still
+    /// reference the original samples exactly once.
+    pub fn run_grouped(&self, samples: &mut [f32], cmr: &GroupedCmr) -> Result<(), GpuCmrError> {
+        let nc = cmr.n_channels();
+        let groups = cmr.members();
+        if groups.len() <= 1 || samples.is_empty() {
+            return self.run(samples, nc as u32);
+        }
+        if !samples.len().is_multiple_of(nc) {
+            return Err(GpuCmrError::ShapeMismatch);
+        }
+        let mut packed = Vec::with_capacity(samples.len());
+        for group in groups {
+            let start = packed.len();
+            for row in samples.chunks_exact(nc) {
+                packed.extend(group.iter().map(|&ch| row[ch]));
+            }
+            self.run(&mut packed[start..], group.len() as u32)?;
+        }
+        let mut values = packed.into_iter();
+        for group in groups {
+            for row in samples.chunks_exact_mut(nc) {
+                for &ch in group {
+                    row[ch] = values.next().unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -201,7 +232,7 @@ impl std::error::Error for GpuCmrError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sorrel_compute::subtract_channel_median;
+    use sorrel_compute::{cmr::trace_residual, subtract_channel_median};
 
     fn ctx() -> Option<crate::test_support::TestGpuContext> {
         crate::test_support::ctx()
@@ -212,6 +243,40 @@ mod tests {
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
             assert!((x - y).abs() < tol, "i={i}: {x} vs {y}");
         }
+    }
+
+    #[test]
+    fn interleaved_odd_even_shanks_match_cpu_and_non_additive_residual() {
+        let Some(ctx) = ctx() else { return };
+        let gpu = GpuCmr::new(&ctx).unwrap();
+        let mut groups = GroupedCmr::new(5, &[17, 3, 17, 3, 17]);
+        let mut tile = [1., 10., 5., 15., 9., 0., 4., 8., 10., 7.];
+        let mut cpu = tile;
+        groups.subtract(&mut cpu);
+        gpu.run_grouped(&mut tile, &groups).unwrap();
+        approx_eq(&tile, &cpu, 1e-4);
+
+        let mut residual = Vec::new();
+        let energy = trace_residual(&tile[..5], &tile[5..], Some(&mut residual));
+        approx_eq(&residual, &[3., 0.5, -1., -0.5, 4.], 1e-4);
+        assert!((energy - 26.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejected_shank_leaves_all_samples_unreferenced_for_cpu_fallback() {
+        let Some(ctx) = ctx() else { return };
+        let gpu = GpuCmr::new(&ctx).unwrap();
+        let mut ids = vec![1; MAX_CHANNELS as usize + 2];
+        ids[0] = 0;
+        let mut groups = GroupedCmr::new(ids.len(), &ids);
+        let mut samples = vec![5.; ids.len()];
+        assert!(matches!(
+            gpu.run_grouped(&mut samples, &groups),
+            Err(GpuCmrError::TooManyChannels(_))
+        ));
+        assert!(samples.iter().all(|&x| x == 5.));
+        groups.subtract(&mut samples);
+        assert!(samples.iter().all(|&x| x == 0.));
     }
 
     #[test]

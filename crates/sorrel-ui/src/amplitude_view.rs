@@ -9,7 +9,7 @@
 //! the peak channel. Raw amplitudes come from snippets, so only a sample
 //! is read until a split needs every spike.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -17,7 +17,9 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui};
 use rayon::prelude::*;
 use sorrel_compute::epochs::{stable_epochs, Epoch};
 use sorrel_data::Session;
-use sorrel_io::{ClusterId, DataProvider};
+use sorrel_io::{
+    janus::Event, ClusterId, DataProvider, GenerativeProvider, SampleIndex, TraceSamples,
+};
 use sorrel_render::{extract_snippet, TracePreproc};
 
 use crate::brush::{BrushSource, Brushes, HoverSpike, SpikeBrush, TimeBrush};
@@ -25,6 +27,7 @@ use crate::jobs::{JobCtx, Memo};
 use crate::lasso::Lasso;
 use crate::theme::{selection_colour, Theme};
 use crate::views::{axes_data_rect, draw_axes_grid, waveform_window_samples};
+use crate::waveform_view::version_colour;
 use crate::wgpu_raster::pack_rgba;
 use crate::wgpu_scatter::{ScatterCallback, ScatterVertex};
 use crate::widgets::{
@@ -57,6 +60,63 @@ impl AmpKind {
             AmpKind::Feature => "feature",
             AmpKind::Raw => "raw",
             AmpKind::TemplateFeature => "template feature",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PointColour {
+    #[default]
+    Cluster,
+    Version,
+    Flags,
+}
+
+const FLAG_LABELS: [&str; 4] = ["neither", "ambiguous", "truncated", "ambiguous + truncated"];
+
+fn flag_colour(flags: u16) -> Color32 {
+    let mask = flags & (Event::AMBIGUOUS | Event::TRUNCATED);
+    selection_colour([0, 5, 6, 2][mask as usize])
+}
+
+/// Parallel to the displayed set before vertex thinning/sorting. Colour
+/// changes do not re-read voltage, change the axes, or invalidate a brush.
+#[derive(Default)]
+struct FitColours {
+    tags: Vec<(u32, u16)>,
+    versions: BTreeSet<u32>,
+}
+
+impl FitColours {
+    fn legend(&self, ui: &mut Ui, model: &dyn GenerativeProvider, colour: PointColour) {
+        let swatch = |ui: &mut Ui, colour: Color32, text: &str| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(r, 2.0, colour);
+            ui.label(text);
+        };
+        match colour {
+            PointColour::Cluster => {}
+            PointColour::Version => {
+                egui::ScrollArea::horizontal()
+                    .id_salt("amplitude-versions")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for &idx in &self.versions {
+                                let v = &model.template_versions()[idx as usize];
+                                let label =
+                                    format!("v{idx} {} / {}", v.unit_id, v.template_version);
+                                swatch(ui, version_colour(idx), &label);
+                            }
+                        });
+                    });
+            }
+            PointColour::Flags => {
+                ui.horizontal_wrapped(|ui| {
+                    for (bits, label) in FLAG_LABELS.iter().enumerate() {
+                        swatch(ui, flag_colour(bits as u16), label);
+                    }
+                });
+            }
         }
     }
 }
@@ -106,6 +166,7 @@ impl AmpKey {
 
 struct AmpSet {
     points: Vec<AmpPoint>,
+    fits: Option<FitColours>,
     /// Every selected spike is present (splits need that).
     full: bool,
     /// Raw type: the channel amplitudes were read on.
@@ -121,6 +182,8 @@ type Vertices = Arc<Vec<ScatterVertex>>;
 #[derive(Default)]
 pub struct AmplitudeViewState {
     pub kind: AmpKind,
+    generative: bool,
+    colour: PointColour,
     lasso: Lasso,
     /// Amplitude threshold from Alt+right-drag (phy v2.1).
     threshold: Option<f32>,
@@ -142,9 +205,24 @@ pub struct AmplitudeViewState {
     ink: InkLayer,
 }
 
-type VertexKey = (u64, bool, Option<u32>, u64, Option<(u32, u32, bool)>);
+type VertexKey = (
+    u64,
+    bool,
+    Option<u32>,
+    u64,
+    Option<(u32, u32, bool)>,
+    PointColour,
+);
 
 impl AmplitudeViewState {
+    fn kinds(&self) -> &'static [AmpKind] {
+        if self.generative {
+            &[AmpKind::Template, AmpKind::Raw]
+        } else {
+            &AmpKind::ALL
+        }
+    }
+
     /// Highlight a proposed split (`(cluster, local spike indices)` as in
     /// `CurationCommand::Split`) until it is cleared with `None`.
     pub fn set_split_preview(&mut self, preview: Option<(ClusterId, Vec<u32>)>) {
@@ -154,11 +232,9 @@ impl AmplitudeViewState {
 
     /// phy `next_amplitudes_type` / `previous_amplitudes_type` (`a`).
     pub fn cycle(&mut self, delta: i32) -> AmpKind {
-        let i = AmpKind::ALL
-            .iter()
-            .position(|&k| k == self.kind)
-            .unwrap_or(0) as i32;
-        self.kind = AmpKind::ALL[(i + delta).rem_euclid(AmpKind::ALL.len() as i32) as usize];
+        let kinds = self.kinds();
+        let i = kinds.iter().position(|&k| k == self.kind).unwrap_or(0) as i32;
+        self.kind = kinds[(i + delta).rem_euclid(kinds.len() as i32) as usize];
         self.cancel_split();
         self.kind
     }
@@ -234,14 +310,44 @@ pub fn amplitude_view<P: DataProvider>(
     brushes: &mut Brushes,
 ) -> Option<AmpAction> {
     let theme = Theme::from_ui(ui);
+    let model = session.provider.generative();
+    state.generative = model.is_some();
+    if !state.kinds().contains(&state.kind) {
+        state.kind = AmpKind::Template;
+        state.cancel_split();
+    }
     if selection.is_empty() {
         state.pending_split = None;
         state.want_full = false;
         ui.label("no selection");
         return None;
     }
+    ui.horizontal_wrapped(|ui| {
+        for &kind in state.kinds() {
+            let label = match (model.is_some(), kind) {
+                (true, AmpKind::Template) => "Fitted Forward-Model Amplitude",
+                (true, AmpKind::Raw) => "Raw Snippet (µV)",
+                _ => kind.label(),
+            };
+            if ui.selectable_value(&mut state.kind, kind, label).changed() {
+                state.cancel_split();
+            }
+        }
+        ui.weak(format!(
+            "({})",
+            crate::settings::hint(ui.ctx(), "amplitudes.next")
+        ));
+    });
+    if model.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Colour by");
+            ui.selectable_value(&mut state.colour, PointColour::Cluster, "cluster");
+            ui.selectable_value(&mut state.colour, PointColour::Version, "template version");
+            ui.selectable_value(&mut state.colour, PointColour::Flags, "event flags");
+        });
+    }
     let raw = state.kind == AmpKind::Raw;
-    let preprocess = raw && session.provider.stored_snippet_window().is_none();
+    let preprocess = raw && model.is_none() && session.provider.stored_snippet_window().is_none();
     let mut key = AmpKey {
         selection: selection.to_vec(),
         version: session.version(),
@@ -281,25 +387,9 @@ pub fn amplitude_view<P: DataProvider>(
         })
         .cloned();
 
-    ui.horizontal_wrapped(|ui| {
-        for kind in AmpKind::ALL {
-            if ui
-                .selectable_label(state.kind == kind, kind.label())
-                .clicked()
-                && state.kind != kind
-            {
-                state.kind = kind;
-                state.cancel_split();
-            }
-        }
-        ui.weak(format!(
-            "({})",
-            crate::settings::hint(ui.ctx(), "amplitudes.next")
-        ));
-        if current.is_none() {
-            ui.spinner();
-        }
-    });
+    if current.is_none() {
+        ui.spinner();
+    }
     let hint = match (state.lasso.is_active(), state.can_split()) {
         (_, true) => crate::settings::split_hint(ui.ctx()),
         (true, false) => "Ctrl+click to add points".into(),
@@ -312,9 +402,24 @@ pub fn amplitude_view<P: DataProvider>(
              Shift+drag: time range · Shift+click clears it",
         );
 
-    let set = current.clone().or_else(|| state.memo.last().cloned())?;
+    // Never label stale fitted values as measured µV (or vice versa), or
+    // resolve another selection's local indices against the current one.
+    let set = if let Some(model) = model {
+        let set = current.clone()?;
+        if let Some(fits) = &set.fits {
+            fits.legend(ui, model, state.colour);
+        }
+        if let Some(ch) = set.channel {
+            ui.weak(format!("Peak-to-peak · ch{ch} · clipped at segment edges"));
+        }
+        set
+    } else {
+        state.colour = PointColour::Cluster;
+        current.clone().or_else(|| state.memo.last().cloned())?
+    };
     if set.points.iter().all(|p| p.slot == BACKGROUND) {
         ui.label(match state.kind {
+            AmpKind::Template if model.is_some() => "no fitted events in this selection",
             AmpKind::Template => "amplitudes.npy not loaded for this backend",
             AmpKind::Feature => "feature amplitudes need pc_features.npy",
             AmpKind::Raw => "no raw data around these spikes",
@@ -340,18 +445,15 @@ pub fn amplitude_view<P: DataProvider>(
     let x = (set.start_s - 0.05 * d, set.start_s + 1.05 * d);
     let y = set.range;
     let (x, y) = state.pz.apply(x, y);
-    draw_axes_grid(
-        &painter,
-        plot,
-        x,
-        y,
-        "time (s)",
-        &format!("amplitude ({})", state.kind.label()),
-        &theme,
-    );
+    let axis = match (model.is_some(), state.kind) {
+        (true, AmpKind::Template) => "amplitude_rel (relative)".into(),
+        (true, AmpKind::Raw) => "peak-to-peak (µV)".into(),
+        _ => format!("amplitude ({})", state.kind.label()),
+    };
+    draw_axes_grid(&painter, plot, x, y, "time (s)", &axis, &theme);
 
     let dark = ui.visuals().dark_mode;
-    if current.is_some() && !reorder {
+    if current.is_some() && !reorder && model.is_none() {
         let (version, cache) = &mut state.epochs;
         let cur_version = session.version();
         if *version != Some(cur_version) {
@@ -386,6 +488,7 @@ pub fn amplitude_view<P: DataProvider>(
         state.threshold.map(f32::to_bits),
         state.preview_gen,
         time_key(brushes.time),
+        state.colour,
     );
     if !matches!(&state.vertices, Some((k, ..)) if *k == key) {
         let preview = state
@@ -393,7 +496,14 @@ pub fn amplitude_view<P: DataProvider>(
             .as_ref()
             .and_then(|(c, idx)| Some((selection.iter().position(|s| s == c)? as u16, idx)));
         state.vertices_gen += 1;
-        let v = vertices(&set, dark, state.threshold, preview, brushes.time);
+        let v = vertices(
+            &set,
+            dark,
+            state.threshold,
+            preview,
+            brushes.time,
+            state.colour,
+        );
         state.vertices = Some((key, state.vertices_gen, Arc::new(v)));
     }
     if let Some((_, upload_gen, v)) = &state.vertices {
@@ -609,6 +719,7 @@ fn vertices(
     threshold: Option<f32>,
     preview: Option<(u16, &std::collections::HashSet<u32>)>,
     time: Option<TimeBrush>,
+    colour: PointColour,
 ) -> Vec<ScatterVertex> {
     let grey = if dark { 150 } else { 110 };
     let previewed =
@@ -617,20 +728,23 @@ fn vertices(
     for p in &set.points {
         *counts.entry(p.slot).or_default() += 1;
     }
-    let mut order: Vec<&AmpPoint> = set
-        .points
-        .iter()
-        .filter(|p| {
+    let mut order: Vec<usize> = (0..set.points.len())
+        .filter(|&i| {
+            let p = &set.points[i];
             p.slot == BACKGROUND
                 || previewed(p)
                 || (p.local as usize).is_multiple_of((counts[&p.slot] / N_DISPLAY).max(1))
         })
         .collect();
-    order.sort_by_key(|p| (p.slot != BACKGROUND, previewed(p)));
+    order.sort_by_key(|&i| {
+        let p = &set.points[i];
+        (p.slot != BACKGROUND, previewed(p))
+    });
     // Points outside the time brush fade (or vanish with `only`).
     order
         .into_iter()
-        .filter_map(|p| {
+        .filter_map(|i| {
+            let p = &set.points[i];
             let a = |a| time_alpha(time, p.t, a);
             let color = if p.slot == BACKGROUND {
                 pack_rgba(grey, grey, grey, a(110)?)
@@ -643,7 +757,11 @@ fn vertices(
             } else if threshold.is_some_and(|th| p.a < th) {
                 pack_rgba(255, 140, 0, a(230)?)
             } else {
-                let c = selection_colour(p.slot as usize);
+                let c = match (&set.fits, colour) {
+                    (Some(fits), PointColour::Version) => version_colour(fits.tags[i].0),
+                    (Some(fits), PointColour::Flags) => flag_colour(fits.tags[i].1),
+                    _ => selection_colour(p.slot as usize),
+                };
                 pack_rgba(c.r(), c.g(), c.b(), a(220)?)
             };
             Some(ScatterVertex {
@@ -685,6 +803,9 @@ fn histograms(painter: &egui::Painter, set: &AmpSet, rect: Rect, y: (f32, f32)) 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn compute<P: DataProvider>(s: &Session<P>, key: &AmpKey, cancel: &AtomicBool) -> AmpSet {
+    if let Some(model) = s.provider.generative() {
+        return model_amplitudes(s, model, key, cancel);
+    }
     let sr = s.provider.sample_rate().max(1.0);
     let clusters = s.spike_clusters_global();
     let slot_of: HashMap<ClusterId, u16> = key
@@ -785,6 +906,121 @@ fn compute<P: DataProvider>(s: &Session<P>, key: &AmpKey, cancel: &AtomicBool) -
             a,
         })
         .collect();
+    amplitude_set(s, points, !raw || key.full.is_some(), channel, None)
+}
+
+/// Spike-band voltages are already float32 µV. Clip the half-open window
+/// before converting to display coordinates; adjacent segments are unrelated.
+fn voltage<'a, P: DataProvider>(
+    provider: &'a P,
+    model: &dyn GenerativeProvider,
+    event: Event,
+) -> Option<TraceSamples<'a>> {
+    let w = model.template_window();
+    let segment = &model.segments()[event.segment_id as usize];
+    let lo = event.sample_index.saturating_sub(w.pre_samples as u64);
+    let hi = (event.sample_index + w.post_samples as u64).min(segment.n_samples);
+    let len = u32::try_from(hi - lo).ok()?;
+    if len < 2 {
+        return None;
+    }
+    let start = SampleIndex(segment.start_sample + lo);
+    let trace = provider.trace(start, len);
+    (trace.samples.len() == len as usize * provider.n_channels() as usize).then_some(trace.samples)
+}
+
+fn peak_to_peak(trace: &TraceSamples<'_>, nc: usize, ch: usize) -> f32 {
+    let TraceSamples::F32(values) = trace.borrow() else {
+        return f32::NAN;
+    };
+    let (lo, hi) = values[ch..]
+        .iter()
+        .step_by(nc)
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    hi - lo
+}
+
+fn model_amplitudes<P: DataProvider>(
+    s: &Session<P>,
+    model: &dyn GenerativeProvider,
+    key: &AmpKey,
+    cancel: &AtomicBool,
+) -> AmpSet {
+    let raw = key.kind == AmpKind::Raw;
+    let full = !raw || key.full.is_some();
+    let sr = s.provider.sample_rate().max(1.0);
+    let nc = s.provider.n_channels() as usize;
+    let rows = |cluster| {
+        let rows = s.cluster_index().global_indices(cluster);
+        let step = if full { 1 } else { (rows.len() / N_RAW).max(1) };
+        rows.iter().enumerate().step_by(step)
+    };
+    // Same channel rule as classical Raw: largest summed peak-to-peak on
+    // the primary cluster. A full split reuses the displayed channel.
+    let mut channel = key.full;
+    if raw && channel.is_none() {
+        let mut sums = vec![0.0f32; nc];
+        for (_, &row) in rows(key.selection[0]) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(trace) = model
+                .event_for_spike(row as usize)
+                .and_then(|event| voltage(&s.provider, model, event))
+            else {
+                continue;
+            };
+            for (ch, sum) in sums.iter_mut().enumerate() {
+                *sum += peak_to_peak(&trace, nc, ch);
+            }
+        }
+        channel = (0..nc)
+            .max_by(|&a, &b| sums[a].total_cmp(&sums[b]))
+            .map(|ch| ch as u32);
+    }
+    let mut points = Vec::new();
+    let mut fits = FitColours::default();
+    for (slot, &cluster) in key.selection.iter().enumerate() {
+        for (local, &row) in rows(cluster) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(event) = model.event_for_spike(row as usize) else {
+                continue;
+            };
+            let a = if let Some(ch) = channel {
+                let Some(trace) = voltage(&s.provider, model, event) else {
+                    continue;
+                };
+                peak_to_peak(&trace, nc, ch as usize)
+            } else {
+                event.amplitude_rel as f32
+            };
+            if !a.is_finite() {
+                continue;
+            }
+            let segment = &model.segments()[event.segment_id as usize];
+            points.push(AmpPoint {
+                local: local as u32,
+                slot: slot as u16,
+                t: (segment.start_sample + event.sample_index) as f32 / sr,
+                a,
+            });
+            fits.tags.push((event.template_version_idx, event.flags));
+            fits.versions.insert(event.template_version_idx);
+        }
+    }
+    amplitude_set(s, points, full, channel, Some(fits))
+}
+
+fn amplitude_set<P: DataProvider>(
+    s: &Session<P>,
+    points: Vec<AmpPoint>,
+    full: bool,
+    channel: Option<u32>,
+    fits: Option<FitColours>,
+) -> AmpSet {
+    let sr = s.provider.sample_rate().max(1.0);
     let (lo, hi) = points
         .iter()
         .filter(|p| p.slot != BACKGROUND)
@@ -793,7 +1029,8 @@ fn compute<P: DataProvider>(s: &Session<P>, key: &AmpKey, cancel: &AtomicBool) -
         });
     let pad = ((hi - lo) * 0.05).max(1e-3);
     AmpSet {
-        full: !raw || key.full.is_some(),
+        full,
+        fits,
         channel,
         range: if lo <= hi {
             (lo.min(0.0) - pad, hi + pad)
@@ -956,6 +1193,7 @@ mod tests {
             a,
         };
         let set = AmpSet {
+            fits: None,
             points: vec![
                 pt(0, 0, 5.0),
                 pt(1, 0, 50.0),

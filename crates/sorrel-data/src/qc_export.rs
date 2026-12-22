@@ -6,19 +6,24 @@
 //!   names. Compatible with `pandas.read_csv(..., sep='\t')` and
 //!   `spikeinterface.curation.read_qm_csv`.
 //! * `cluster_qc.json`: an array of rows with the same fields as the TSV.
-//! * `cluster_qc.provenance.json`: versioned session span, trace provenance, and composite terms.
+//! * `cluster_qc.provenance.json`: versioned session span, trace provenance, composite terms,
+//!   and `generative` component statistics for Janus bundles only.
 //!
 //! Both row formats use the same quality + isolation pipeline so even 1k+
 //! cluster sessions export in a few seconds.
 
 #[cfg(feature = "native")]
-use crate::cache::correlograms::acg_or_compute;
-use crate::quality_ext::cluster_quality_with;
+use crate::cache::correlograms::cluster_acg;
+use crate::quality_ext::{cluster_quality_with, segment_breaks};
 use crate::refractory::RefractoryWindows;
 use crate::session::Session;
 #[cfg(feature = "native")]
 use anyhow::{Context, Result};
 use sorrel_compute::epochs::{stable_epochs, Epoch};
+use sorrel_compute::metrics::isi_violation_rate_from_count;
+#[cfg(feature = "native")]
+use sorrel_compute::metrics::sliding_refractory_argmin_with_exposure;
+use sorrel_compute::refractory::SpikeSegments;
 use sorrel_compute::QualityBreakdown;
 use sorrel_io::{ClusterId, DataProvider};
 #[cfg(feature = "native")]
@@ -364,8 +369,8 @@ fn collect_qc<P: DataProvider>(
     mut record_terms: impl FnMut(ClusterId, &QualityBreakdown),
 ) -> Vec<QcRow> {
     use sorrel_compute::{
-        amplitude_drift_slope, burst_index, footprint, hartigan_dip, isi_violation_rate,
-        isi_violations, mean_amplitude, peak_channel, refractory_evidence, waveform_landmarks,
+        amplitude_drift_slope, burst_index, footprint, hartigan_dip, mean_amplitude, peak_channel,
+        refractory_evidence, waveform_landmarks,
     };
     let sample_rate = session.provider.sample_rate();
     let sr = sample_rate.max(1.0);
@@ -384,11 +389,14 @@ fn collect_qc<P: DataProvider>(
         let total_seconds = span.duration_seconds(sample_rate);
         let exposed = span.metric_spikes(times);
         let amps = session.spike_amplitudes(c);
-        let q = cluster_quality_with(session, c, refractory_samples, use_cache);
+        let breaks = segment_breaks(&session.provider, times);
+        let segments = SpikeSegments(&breaks);
+        let q = cluster_quality_with(session, c, refractory_samples, use_cache, segments);
         record_terms(c, &q);
         let firing_rate = exposed.len() as f32 / total_seconds;
-        let isi_v = isi_violations(&exposed, refractory_samples) as u32;
-        let isi_ratio = isi_violation_rate(&exposed, refractory_samples, sr);
+        let isi_v = q.raw_isi_violations;
+        let isi_ratio =
+            isi_violation_rate_from_count(&exposed, refractory_samples, sr, || isi_v as usize);
         let (iso2, l_ratio, nn, d_prime, silhouette) = match q.isolation {
             Some(iso) => (
                 iso.isolation_distance_sq,
@@ -412,11 +420,25 @@ fn collect_qc<P: DataProvider>(
             .and_then(|(w, p)| footprint(w, tpl_samples, tpl_channels, p, sr));
         let nan = f32::NAN;
         // (0, 0) means there is no estimate.
-        let (rp_contam, rp) = windows.sweep(&exposed, &span, sr);
+        let exposure = || segments.exposure(&span);
+        let (rp_contam, rp) = match windows {
+            _ if breaks.is_empty() => windows.sweep(&exposed, &span, sr),
+            RefractoryWindows::Session(params) => params.sweep(&exposed, exposure(), sr),
+            #[cfg(feature = "native")]
+            RefractoryWindows::Learn => sliding_refractory_argmin_with_exposure(
+                &exposed,
+                (sr * 0.0005) as u64,
+                (sr * 0.010) as u64,
+                20,
+                exposure(),
+                sr,
+            ),
+        };
         let (srp_contamination, srp_rp_ms, rpv_post_mean, rpv_post_lo95, rpv_post_hi95) =
             match windows {
                 RefractoryWindows::Session(params) => {
-                    let (srp, post) = refractory_evidence(&exposed, &span, sample_rate, params);
+                    let (srp, post) =
+                        refractory_evidence(&exposed, exposure(), sample_rate, params);
                     (
                         srp.min_contamination,
                         srp.rp_ms,
@@ -434,23 +456,14 @@ fn collect_qc<P: DataProvider>(
             #[cfg(feature = "native")]
             RefractoryWindows::Learn => Vec::new(), // not a versioned model feature
         };
-        let compute_acg = || {
-            sorrel_compute::auto_correlogram(
-                times,
-                acg_window as u64,
-                (2 * u64::from(acg_window)).div_ceil(u64::from(acg_bin)) as usize,
-            )
-        };
         #[cfg(feature = "native")]
-        let acg = if use_cache {
-            acg_or_compute(session, c, acg_bin, acg_window)
-        } else if times.is_empty() || acg_window == 0 {
-            Vec::new()
-        } else {
-            compute_acg()
-        };
+        let acg = cluster_acg(session, c, acg_bin, acg_window, use_cache, segments);
         #[cfg(not(feature = "native"))]
-        let acg = compute_acg();
+        let acg = sorrel_compute::auto_correlogram(
+            times,
+            acg_window as u64,
+            (2 * u64::from(acg_window)).div_ceil(u64::from(acg_bin)) as usize,
+        );
         // ponytail: evenly strided to <= 5000 points to bound the O(n log n)
         // sort per cluster; a rare second mode in a huge cluster can thin out.
         let dip_amps: Vec<f32> = amps
@@ -504,8 +517,17 @@ fn collect_qc<P: DataProvider>(
             },
             epoch_amp_ratio: epoch_amp_ratio(&epochs),
             epoch_rate_ratio: epoch_ratio(&epochs, |e| e.rate_hz),
-            duplicate_spikes: sorrel_compute::duplicate_spike_indices(times, amps, tol_samples)
-                .len() as u32,
+            // Each run of k spikes discards k - 1, independent of which
+            // amplitude wins. Count the inclusive gaps without building indices.
+            duplicate_spikes: segments
+                .trains(times)
+                .map(|train| {
+                    train
+                        .windows(2)
+                        .filter(|w| w[1].0.saturating_sub(w[0].0) <= tol_samples)
+                        .count()
+                })
+                .sum::<usize>() as u32,
         });
     }
     rows
@@ -573,6 +595,16 @@ pub fn export_qc<P: DataProvider>(
     positions: Option<&[[f32; 2]]>,
 ) -> Result<usize> {
     let dir = out_dir.as_ref();
+    if session.provider.generative().is_some() {
+        for name in [
+            "cluster_qc.tsv",
+            "cluster_qc.json",
+            "cluster_qc.provenance.json",
+        ] {
+            session.ensure_export_path(&dir.join(name))?;
+        }
+    }
+    let generative = crate::generative::GenerativeSummary::for_provider(&session.provider)?;
     std::fs::create_dir_all(dir).context("creating QC output dir")?;
     let mut terms = BTreeMap::new();
     let rows = collect_qc(
@@ -602,6 +634,9 @@ pub fn export_qc<P: DataProvider>(
         "provenance": p.trace_provenance(),
         "composite_terms": terms,
     });
+    if let Some(summary) = generative {
+        sidecar["generative"] = serde_json::to_value(summary)?;
+    }
     let unit_spans = || {
         rows.iter()
             .map(|row| (row.cluster_id, session.unit_span(ClusterId(row.cluster_id))))
@@ -631,10 +666,96 @@ pub fn export_qc<P: DataProvider>(
 pub(crate) mod tests {
     use super::*;
     use crate::journal::Journal;
+    use crate::raw_waveform::janus_session;
     use sorrel_io::{
         ClusterId, DataProvider, HasAmplitudes, SampleIndex, SessionSpan, SpanSource, TraceSamples,
         TraceSlice,
     };
+
+    #[test]
+    fn janus_qc_excludes_pairs_across_recordings() {
+        let (_dir, session) = janus_session();
+        let c = ClusterId(0);
+        let rows = collect_qc_rows(&session);
+        let row = &rows[0];
+        assert_eq!(
+            session.spike_times(c),
+            [1024, 4096, 8189, 8192, 12288].map(SampleIndex)
+        );
+        assert_eq!(row.n_spikes, 5);
+        assert_eq!(row.firing_rate_hz, 5.0 / (18432.0 / 20000.0));
+        assert_eq!((row.isi_violations, row.duplicate_spikes), (0, 0));
+        assert_eq!(row.isi_violation_ratio, 0.0);
+        assert_eq!(row.rp_contamination, 0.0);
+        assert_eq!(row.rpv_post_lo95, 0.0);
+        let q = crate::cluster_quality(&session, c);
+        assert_eq!(q.raw_isi_violations, 0);
+        assert_eq!(q.contamination_score, 1.0);
+        assert_eq!(row.composite_quality, q.composite());
+        assert_eq!(
+            collect_qc_rows_read_only(&session, None)[0].to_json(),
+            row.to_json()
+        );
+        let learned = collect_qc_rows_with_windows(&session, None, RefractoryWindows::Learn);
+        assert_eq!(learned[0].rp_contamination, 0.0);
+
+        for plots in [
+            crate::render_cluster_svgs(&session, c),
+            crate::report::render_cluster_svgs_read_only(&session, c),
+        ] {
+            // The nearest real pair is more than 50 ms apart.
+            assert!(!plots.isi.contains("<rect"));
+            assert!(!plots.acg.contains("<rect"));
+        }
+    }
+
+    #[test]
+    fn janus_qc_keeps_same_segment_pairs() {
+        // Pool the fixture's real events without editing the immutable bundle.
+        // Segment 0 has a tie at 1024 and a pair at 8189/8191. Segment 1
+        // starts at 8192, one sample after the latter pair.
+        struct Pooled(Session<sorrel_io::JanusBundleProvider>);
+        impl DataProvider for Pooled {
+            type Label = u8;
+            fn generative(&self) -> Option<&dyn sorrel_io::GenerativeProvider> {
+                self.0.provider.generative()
+            }
+            fn sample_rate(&self) -> f32 {
+                self.0.provider.sample_rate()
+            }
+            fn n_channels(&self) -> u32 {
+                self.0.provider.n_channels()
+            }
+            fn n_samples(&self) -> SampleIndex {
+                self.0.provider.n_samples()
+            }
+            fn n_clusters(&self) -> u32 {
+                1
+            }
+            fn spike_times(&self, _: ClusterId) -> &[SampleIndex] {
+                self.0.cluster_index().all_spike_times()
+            }
+            fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+                self.0.provider.trace(start, len)
+            }
+            fn initial_labels(&self) -> Vec<u8> {
+                vec![0]
+            }
+        }
+
+        let (_dir, source) = janus_session();
+        let session = Session::in_memory(Pooled(source));
+        let row = &collect_qc_rows(&session)[0];
+        assert_eq!(row.n_spikes, 8);
+        assert_eq!((row.isi_violations, row.duplicate_spikes), (2, 2));
+        assert_eq!(
+            row.isi_violation_ratio,
+            2.0 / ((15360.0 - 1024.0) / 20000.0)
+        );
+        assert!(row.rpv_post_lo95 > 0.0);
+        let acg = crate::cache::correlograms::acg_or_compute(&session, ClusterId(0), 20, 1000);
+        assert_eq!(acg.iter().sum::<u32>(), 4); // both directions, no self-pairs
+    }
 
     /// Shared with `report::tests`.
     pub(crate) struct MockProvider {
@@ -1164,6 +1285,7 @@ pub(crate) mod tests {
         );
         assert_eq!(sidecar["provenance"]["mode"], "trace");
         assert!(sidecar.get("unit_recorded_s").is_none());
+        assert!(sidecar.get("generative").is_none());
         // Each row contains its cluster id.
         assert!(json.contains("\"cluster_id\": 0"));
         assert!(json.contains("\"cluster_id\": 2"));

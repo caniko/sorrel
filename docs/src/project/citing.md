@@ -11,7 +11,7 @@ key):
 ```bibtex
 @misc{YourReferenceHere,
 author = {Tartanoglu, Can H.},
-month = {11},
+month = {12},
 title = {Sorrel},
 url = {https://sorrel.beloda.co/},
 year = {2026}

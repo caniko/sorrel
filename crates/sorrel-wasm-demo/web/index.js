@@ -1,75 +1,118 @@
 import init, { SorrelDemo } from "./sorrel_wasm_demo.js";
 
 const dark = {
-  scheme: "dark", paper: "#0d1117", surface: "#161b22", ink: "#e6edf3",
-  inkSoft: "#8b949e", line: "#30363d", accent: "#59a14f",
-  accentSoft: "rgba(89, 161, 79, 0.16)", secondary: "#4e79a7",
+  scheme: "dark", paper: "#0D141D", surface: "#152332", ink: "#F1F6F9",
+  inkSoft: "#B1C4D5", line: "#344B60", accent: "#69D8E9",
+  accentSoft: "#1C3848", secondary: "#FFAD8F",
 };
 const light = {
-  ...dark, scheme: "light", paper: "#f6f8fa", surface: "#fff", ink: "#18212c",
-  inkSoft: "#495563", line: "#c7cfd7", accent: "#28672b", secondary: "#315f92",
+  scheme: "light", paper: "#fff", surface: "#f0f5f8", ink: "#102131",
+  inkSoft: "#465667", line: "#b1bdc8", accent: "#006675",
+  accentSoft: "#d8eff2", secondary: "#a13915",
 };
+
 const styles = `
-  :host { display: block; }
-  * { box-sizing: border-box; }
+  :host { display:block; container-type:inline-size }
+  * { box-sizing:border-box }
   article {
-    color-scheme: var(--scheme); color: var(--ink); background: var(--paper);
-    font: 14px/1.5 Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums;
-    border: 1px solid var(--line); border-radius: 12px; padding: clamp(12px, 3vw, 24px);
-    container-type: inline-size;
+    --mono:var(--pp-font-mono,monospace);
+    background:var(--surface); color:var(--ink); color-scheme:var(--scheme);
+    padding:clamp(16px,2.2cqi,32px); line-height:1.55; font-size:1rem;
+    font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
   }
-  h2, h3, p, figure { margin: 0; }
-  h2 { font-size: clamp(1.4rem, 4vw, 2rem); }
-  h3 { font-size: 1rem; }
-  p { margin-block: .35rem; }
-  header, .toolbar, .choices, .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  header { justify-content: space-between; margin-block-end: 12px; }
-  header > div:first-child { flex: 1 1 250px; }
-  .kicker { color: var(--accent); letter-spacing: .1em; font-size: .75rem; font-weight: 700; }
-  .muted, .caption, small { color: var(--inkSoft); }
-  .block { margin-block-start: 16px; }
+  h2,h3,p,figure,ul { margin:0 }
+  h2 { font-size:1.5rem; letter-spacing:-.025em; line-height:1.2 }
+  h3 { font-size:1.16rem; line-height:1.3; margin-bottom:12px }
+  p,small,summary { color:var(--inkSoft) }
+  summary { cursor:pointer; padding-block:10px; color:var(--accent) }
+  header,.choices,.toolbar,.legend { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+  .toolbar { scroll-margin-block:160px 16px }
+  header { gap:16px; margin-bottom:24px }
+  header > div:first-child { margin-right:auto }
   button {
-    background: var(--surface); color: var(--ink); border: 1px solid var(--line);
-    border-radius: 6px; padding: 7px 10px; min-height: 36px; cursor: pointer; font: inherit;
+    background:var(--paper); color:var(--ink); font:inherit; font-weight:650;
+    border:1px solid var(--inkSoft); border-radius:5px; padding:8px 16px;
+    min-height:44px; cursor:pointer;
   }
-  button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-  button:hover:not(:disabled), [aria-pressed="true"], [aria-current="true"], .primary {
-    border-color: var(--accent); background: var(--accentSoft);
+  button:disabled { opacity:.55; cursor:not-allowed }
+  button:enabled:hover,button[aria-current=true],button[aria-pressed=true] {
+    color:var(--accent); background:var(--accentSoft); border-color:currentColor;
   }
-  button:disabled { opacity: .55; cursor: default; }
-  .grid, .metrics { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .panel, .metric, #feedback:not(:empty) {
-    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px;
+  .primary { color:var(--paper); background:var(--accent); border-color:var(--accent) }
+  .primary:enabled:hover { background:var(--ink); color:var(--paper); border-color:var(--ink) }
+  :focus-visible { outline:3px solid var(--secondary); outline-offset:3px }
+  .choices { flex-wrap:nowrap; position:relative }
+  .choices button { font:500 .94rem var(--mono); padding:8px 12px 8px 28px }
+  .choices::before,h3 .marker {
+    display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--accent);
   }
-  svg { width: 100%; height: auto; display: block; }
-  svg text { fill: var(--inkSoft); font-size: 15px; }
-  svg path, svg line { vector-effect: non-scaling-stroke; }
-  .axis { stroke: var(--line); }
-  .wave-a { stroke: var(--secondary); }
-  .wave-b { stroke: var(--orange); }
-  .ccg { fill: var(--secondary); }
-  .window { fill: var(--accentSoft); }
-  .cutoff, .baseline { stroke-dasharray: 5 3; stroke: var(--accent); }
-  .baseline { stroke: var(--inkSoft); }
-  .dot { display: inline-block; width: .65em; height: .65em; border-radius: 50%; background: var(--secondary); }
-  .dot.b { background: var(--orange); }
-  .badge { border-radius: 5px; background: var(--accentSoft); padding: 2px 6px; }
-  #feedback[data-kind="correct"] { border-inline-start: 3px solid var(--accent); }
-  #feedback[data-kind="info"] { border-inline-start: 3px solid var(--secondary); }
-  #feedback[data-kind="incorrect"], .warning { border-inline-start: 3px solid var(--orange); padding-inline-start: 8px; }
-  .metric strong { display: block; font: 600 1.1rem ui-monospace, monospace; overflow-wrap: anywhere; }
-  #history { list-style: none; padding: 0; margin-block: 8px 0; }
-  #history li + li { margin-block-start: 5px; }
-  #history button { text-align: start; }
-  #history li[data-active] { border-inline-start: 2px solid var(--accent); padding-inline-start: 5px; }
-  .table { overflow: auto; }
-  table { width: 100%; border-collapse: collapse; text-align: start; }
-  th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: start; white-space: nowrap; }
-  [hidden] { display: none !important; }
-  @container (max-width: 720px) {
-    .grid { grid-template-columns: 1fr; }
-    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .choices::before {
+    content:""; position:absolute; left:12px; pointer-events:none; width:calc(50% + 4px); border-radius:0;
+    background:radial-gradient(circle at 4px, var(--accent) 4px, transparent 4.5px);
+  }
+  .choices:has([data-act=decoy][aria-pressed=true])::before { transform:translateX(100%) }
+  h3 .marker { margin:0 20px 3px 0 }
+  article:has([data-act=decoy][aria-pressed=true]) .marker { transform:translateX(10px); background:var(--secondary) }
+  @media (prefers-reduced-motion:no-preference) {
+    article:not([data-paused]) .choices::before, article:not([data-paused]) .marker {
+      transition:transform 240ms cubic-bezier(.22,1,.36,1);
+    }
+    article:not([data-paused]) button { transition:background-color 140ms,border-color 140ms }
+  }
+  .grid,.metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+  .metrics { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .metrics p { grid-column:1/-1 }
+  .panel,.metric { background:var(--paper); border:1px solid var(--line); padding:16px; border-radius:6px; min-width:0 }
+  .block { margin-top:24px }
+  .metric strong { display:block; font:500 clamp(1rem,1.8cqi,1.4rem)/1.5 var(--mono); color:var(--accent) }
+  small { font-size:.875rem; line-height:1.4; display:block }
+  svg { display:block; width:100%; overflow:visible }
+  text { fill:var(--inkSoft); font:16px var(--mono) }
+  .axis { stroke:var(--inkSoft) }
+  .ccg,.dot { fill:var(--accent); background:var(--accent) }
+  .window { fill:var(--secondary); opacity:.2 }
+  .wave-a { stroke:var(--accent); stroke-width:4 }
+  .wave-b,.cutoff { stroke:var(--secondary); stroke-width:2 }
+  .wave-b { stroke-dasharray:6 4 }
+  .baseline { stroke:var(--ink); stroke-dasharray:4 4 }
+  .caption { margin-top:12px; font-size:.94rem }
+  .dot { display:inline-block; width:14px; height:3px; vertical-align:middle }
+  .dot.b { background:none; border-top:3px dashed var(--secondary) }
+  .legend { gap:4px 16px }
+  .badge,b { color:var(--ink); font-weight:650 }
+  .warning,#feedback:not(:empty) { margin-top:12px; border-left:3px solid; padding-left:12px; color:var(--secondary) }
+  #feedback[data-kind=correct] { color:var(--accent) }
+  [data-act=undo] { margin-left:auto }
+  ul { padding:0; list-style:none }
+  li { margin-top:8px }
+  li button { text-align:left; border-color:var(--line); font-weight:450 }
+  li[data-active] { border-left:2px solid var(--accent); padding-left:8px }
+  code,#digests { font:400 .875rem/1.5 var(--mono) }
+  table { width:100%; margin-top:16px; text-align:left; border-collapse:collapse; font-size:.94rem }
+  th,td { vertical-align:top; border-top:1px solid var(--line); padding:10px }
+  td { color:var(--inkSoft) }
+  tbody th { width:20% }
+  tr[data-changed] { background:var(--accentSoft) }
+  tr[data-changed] small { color:var(--accent) }
+  @container (max-width:900px) {
+    .metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    header > div:first-child { width:100% }
+    .grid { grid-template-columns:minmax(0,1fr) }
+    .toolbar button { flex:auto }
+  }
+  @container (max-width:520px) {
+    header { gap:12px 8px }
+    .metrics { gap:8px }
+    .panel,.metric { padding:12px }
+    .metric:last-child { grid-column:1/-1 }
+    .metric:nth-child(3) { grid-column:1/-1 }
+    .toolbar button,header > button { padding-inline:10px }
+    .choices button { font-size:.81rem; padding-right:8px; padding-left:24px }
+    .choices::before { margin-left:-4px }
+    th,td { padding:8px 4px }
+    tbody th { width:27% }
+    table,small { font-size:.85rem }
+    text { font-size:18px }
   }
 `;
 
@@ -84,7 +127,7 @@ const plot = (label, body) => `<svg viewBox="0 0 470 200" role="img" aria-label=
 
 function waveforms(p, [a, b]) {
   const amplitude = Math.max(0.01, ...p.waves.flat().map(Math.abs));
-  return plot(`Peak-channel waveforms for units ${a} and ${b}; cosine ${number(p.cosine)}`,
+  return plot(`Peak-channel waveforms for units ${a} and ${b}; cosine ${number(p.cosine, 3)}`,
     `${axes("Time (ms)", "Template amplitude (a.u.)")}
     <path class="axis" d="M42 88H457"/>
     <text x="37" y="93" text-anchor="end">0</text>
@@ -117,10 +160,12 @@ function metric(label, value, detail) {
   return `<div class="metric"><small>${label}</small><strong>${value}</strong><small>${detail}</small></div>`;
 }
 
-function unitCells(row) {
-  return row
-    ? `<td>${escape(row.label)}</td><td>${row.spikes}</td><td>${number(row.isi_per_second)}</td><td>${number(row.quality)}</td>`
-    : "<td>—</td><td>—</td><td>—</td><td>—</td>";
+function unitCell(row) {
+  if (!row) return "<td>—</td>";
+  return `<td><b>${escape(row.label)}</b> · ${row.spikes} spikes
+    <small>${number(row.isi_per_second)} ISI/s · ${number(row.quality)} quality</small>
+    ${row.parents.length ? `<small>Parents: ${row.parents.join(", ")}</small>` : ""}
+    ${row.tags.map(tag => `<small>${escape(tag)}</small>`).join("")}</td>`;
 }
 
 let initialized;
@@ -148,43 +193,41 @@ export async function mount(container, ctx = {}) {
   root.innerHTML = `<style>${styles}</style>
     <article aria-labelledby="title">
       <header>
-        <div><div class="kicker">SORREL / CURATION SANDBOX</div><h2 id="title">Same Neuron or Two?</h2>
-          <p class="muted">Compare two spike trains from a 60-second simulation. Would you merge them?</p></div>
+        <div><h2 id="title">Compare units</h2>
+          <p>60 s synthetic recording · Choose a pair</p></div>
         <div class="choices" role="group" aria-label="Candidate pair">
-          <button data-act="same" aria-pressed="false">Unit 14 + Unit 19</button>
-          <button data-act="decoy" aria-pressed="false">Unit 14 + Unit 27</button>
+          <button data-act="same" aria-pressed="false">14 + 19</button>
+          <button data-act="decoy" aria-pressed="false">14 + 27</button>
         </div>
         <button data-act="reset">Reset</button>
       </header>
       <div class="grid">
-        <figure class="panel"><h3>Overlaid Waveforms</h3><div id="waves"></div></figure>
-        <figure class="panel"><h3>Cross-Correlogram (CCG)</h3><div id="ccg"></div>
+        <figure class="panel"><h3><span class="marker"></span>Overlaid waveforms</h3><div id="waves"></div></figure>
+        <figure class="panel"><h3><span class="marker"></span>Cross-correlogram</h3><div id="ccg"></div>
           <details><summary>Individual autocorrelograms</summary><div id="acgs"></div></details></figure>
       </div>
-      <section class="block" aria-labelledby="preview"><h3 id="preview">Live Merge Preview</h3>
-        <div id="metrics" class="metrics"></div><p id="warning" class="warning" hidden></p>
+      <section class="block" aria-labelledby="preview"><h3 id="preview">Merge preview</h3>
+        <div id="metrics" class="metrics"></div><p id="warning" class="warning" role="status" hidden></p>
         <p id="feedback" role="status" aria-atomic="true"></p>
       </section>
       <div class="toolbar block" role="group" aria-label="Curation actions">
-        <button class="primary" data-act="commit-merge">Commit Merge</button>
+        <button class="primary" data-act="commit-merge">Merge</button>
         <button data-act="keep-separate">Keep Separate</button><button data-act="label-good">Label Good</button>
         <button data-act="undo">Undo</button><button data-act="redo">Redo</button>
       </div>
-      <section class="panel block" aria-labelledby="journal"><h3 id="journal">Branching History</h3>
+      <section class="panel block" aria-labelledby="journal"><h3 id="journal">Branching history</h3>
         <p class="muted">Undo and make a different edit to create a branch. Select any entry to check it out.</p>
         <ul id="history"></ul>
       </section>
-      <section class="panel block" aria-labelledby="nwb"><h3 id="nwb">NWB Units Preview</h3>
+      <section class="panel block" aria-labelledby="nwb"><h3 id="nwb">NWB Units preview</h3>
         <p id="digests" class="muted"></p>
-        <div class="table" tabindex="0" role="region" aria-label="Before and after NWB Units">
-          <table aria-label="NWB Units before and after curation"><thead>
-            <tr><th rowspan="2" scope="col">Unit</th><th colspan="4" scope="colgroup">Before</th><th colspan="4" scope="colgroup">After</th><th rowspan="2" scope="col">Change</th></tr>
-            <tr>${"<th scope=\"col\">Label</th><th scope=\"col\">Spikes</th><th scope=\"col\">ISI/s</th><th scope=\"col\">Quality</th>".repeat(2)}</tr>
-          </thead><tbody id="rows"></tbody></table>
-        </div>
+        <table aria-label="NWB Units before and after curation"><thead>
+          <tr><th scope="col">Unit</th><th scope="col">Before</th><th scope="col">After</th></tr>
+        </thead><tbody id="rows"></tbody></table>
       </section>
     </article>`;
   const find = (id) => root.getElementById(id);
+  const article = root.querySelector("article");
   const actionButton = (action) => root.querySelector(`button[data-act="${action}"]`);
   const demo = new SorrelDemo();
   let visible = true;
@@ -196,14 +239,16 @@ export async function mount(container, ctx = {}) {
     const p = state.preview;
     const [a, b] = state.candidate_ids;
     for (const pair of ["same", "decoy"]) actionButton(pair).setAttribute("aria-pressed", state.pair === pair);
+    const active = root.activeElement;
     for (const [action, allowed] of Object.entries({
       "commit-merge": state.can_merge, "keep-separate": state.can_keep, "label-good": state.can_label,
       undo: state.can_undo, redo: state.can_redo,
     })) actionButton(action).disabled = !allowed;
+    if (active?.disabled) actionButton(state.can_undo ? "undo" : "redo").focus({ preventScroll: true });
     find("waves").innerHTML = p ? `${waveforms(p, [a, b])}
       <p class="legend caption"><span><i class="dot"></i> Unit ${a} · ch ${p.peak_channels[0]}</span>
       <span><i class="dot b"></i> Unit ${b} · ch ${p.peak_channels[1]}</span>
-      <span class="badge">Cosine ${number(p.cosine)}</span><span>${number(p.distance_um, 1)} µm apart</span></p>`
+      <span class="badge">Cosine ${number(p.cosine, 3)}</span><span>${number(p.distance_um, 1)} µm apart</span></p>`
       : `<p class="muted">${state.blocked_by == null
         ? `Unit ${b} is no longer separate. Undo or check out a prior edit to compare the pair.`
         : `Unit ${a} already includes unit ${state.blocked_by}. Undo or check out an earlier entry to compare units ${a} and ${b}.`}</p>`;
@@ -240,27 +285,33 @@ export async function mount(container, ctx = {}) {
         <small>from ${node.parent === null ? "root" : `#${node.parent}`}${node.branch ? " · branch" : ""}${node.head ? " · HEAD" : ""}</small></button></li>`).join("");
     if (focused) actionButton(focused)?.focus({ preventScroll: true });
     find("digests").textContent = `Journal digest · before ${state.nwb.before_digest.slice(0, 10)} · after ${state.nwb.after_digest.slice(0, 10)}`;
-    find("rows").innerHTML = state.nwb.rows.map(({ before, after, status, merged_into }) => `<tr>
-      <th scope="row">${before.id}</th>${unitCells(before)}${unitCells(after)}
-      <td><span class="badge">${merged_into == null ? escape(status) : `Merged into ${merged_into}`}</span></td></tr>`).join("");
+    find("rows").innerHTML = state.nwb.rows.map(({ before, after, status, merged_into }) =>
+      `<tr${status !== "unchanged" ? " data-changed" : ""}>
+        <th scope="row">${before.id}<small>${merged_into == null ? (status === "unchanged" ? "No change" : escape(status)) : `Merged into ${merged_into}`}</small></th>
+        ${unitCell(before)}${unitCell(after)}</tr>`).join("");
   }
 
-  function repaint() {
+  function repaint(toolbar) {
     if (disposed || !visible || frame) return;
-    frame = requestAnimationFrame(() => { frame = 0; draw(); });
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      draw();
+      // Applying a merge collapses both plots above the focused controls.
+      toolbar?.scrollIntoView({ block: "nearest", behavior: "instant" });
+    });
   }
 
   function onThemeChange(theme = {}) {
     if (disposed) return;
     const base = theme?.scheme === "light" ? light : dark;
-    const style = root.querySelector("article").style;
+    const style = article.style;
     for (const [key, fallback] of Object.entries(base)) style.setProperty(`--${key}`, theme?.[key] || fallback);
-    style.setProperty("--orange", base === light ? "#9b4b00" : "#f28e2b");
   }
 
   function onVisibilityChange(next) {
     if (disposed) return;
     visible = next;
+    article.toggleAttribute("data-paused", !visible);
     if (visible) repaint();
     else { cancelAnimationFrame(frame); frame = 0; }
   }
@@ -270,7 +321,7 @@ export async function mount(container, ctx = {}) {
     if (!button || button.disabled) return;
     try {
       demo.act(button.dataset.act);
-      repaint();
+      repaint(button.closest(".toolbar"));
     } catch (error) {
       find("feedback").textContent = error.message;
     }
@@ -288,7 +339,6 @@ export async function mount(container, ctx = {}) {
 
   try {
     if (ctx.props?.initialPair === "decoy") demo.act("decoy");
-    if (ctx.reducedMotion) host.setAttribute("data-reduced-motion", "");
     onThemeChange(ctx.theme);
     draw();
     root.addEventListener("click", click);

@@ -582,6 +582,10 @@ pub fn window_shortcuts(ctx: &egui::Context) {
 pub enum ViewAction {
     /// Seek the trace window to this sample (Raster click).
     Seek(u64),
+    Janus {
+        expected_version: u64,
+        command: sorrel_data::CurationCommand,
+    },
     /// Lasso and k-means keep the hits in the original cluster; a threshold moves them out.
     Split {
         expected_version: u64,
@@ -776,9 +780,28 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
         let session = self.session;
         let sr = session.provider.sample_rate().max(1.0);
         let n_samples = session.provider.n_samples().0;
-        // Zoom bounds: 1 ms to 5 s.
-        let min_len = ((sr * 0.001) as u32).max(1);
+        let janus = session.provider.generative().is_some();
+        // A padded component can be shorter than the classical minimum,
+        // especially where a recording ends. Do not expand it on the next frame.
+        let min_len = if janus {
+            1
+        } else {
+            ((sr * 0.001) as u32).max(1)
+        };
         let max_len = ((sr * 5.0) as u32).max(min_len);
+        if janus {
+            self.trace
+                .cache
+                .janus
+                .get_or_insert_with(Default::default)
+                .toolbar(
+                    ui,
+                    self.trace.cfg,
+                    session,
+                    self.focused_cluster,
+                    (*self.trace.window_start, *self.trace.window_len),
+                );
+        }
         ui.horizontal(|ui| {
             let window_ms = *self.trace.window_len as f32 * 1000.0 / sr;
             ui.label(format!(
@@ -788,7 +811,7 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
             ))
             .on_hover_text(format!(
                 "Window start sample: {}\nWindow length samples: {}\n\
-                 Sample rate: {:.1} kHz\nH/L or Left/Right pan by one window · drag or wheel \
+                 Sample rate: {:.1} kHz\nAlt+Left/Right pan by one window · drag or wheel \
                  pans · Ctrl-wheel zooms",
                 *self.trace.window_start,
                 *self.trace.window_len,
@@ -800,11 +823,24 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
                 egui::Slider::new(&mut new_ms, 1.0..=5000.0)
                     .logarithmic(true)
                     .text("ms")
-                    .clamping(egui::SliderClamping::Always),
+                    .clamping(if janus {
+                        egui::SliderClamping::Edits
+                    } else {
+                        egui::SliderClamping::Always
+                    }),
             );
             if resp.changed() {
                 *self.trace.window_len =
                     (((new_ms / 1000.0) * sr).round() as u32).clamp(min_len, max_len);
+            }
+            if janus {
+                let len = (*self.trace.window_len)
+                    .max(1)
+                    .min(n_samples.min(u32::MAX as u64) as u32);
+                *self.trace.window_len = len;
+                *self.trace.window_start =
+                    (*self.trace.window_start).min(n_samples.saturating_sub(len as u64));
+                return;
             }
             ui.separator();
             let mut hp_on = self.trace.cfg.hp().is_some();
@@ -921,7 +957,7 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
             self.trace.gpu,
             &markers,
             self.trace.display,
-            if *self.trace.per_shank {
+            if janus || *self.trace.per_shank {
                 self.trace.shanks
             } else {
                 &[]

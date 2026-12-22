@@ -17,6 +17,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 flate2 = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 dunce = { version = "1", optional = true }
+sha2 = { version = "0.11.1", default-features = false, optional = true }
 
 # Optional HDF5 support for NWB and legacy MATLAB v7.3 `rez.mat`.
 # Bundle HDF5 and the gzip/deflate and LZF filters used by NWB/h5py.
@@ -63,6 +64,7 @@ native-io = [
   "dep:flate2",
   "dep:log",
   "dep:memmap2",
+  "dep:sha2",
   "dep:thiserror",
 ]
 hdf5 = [

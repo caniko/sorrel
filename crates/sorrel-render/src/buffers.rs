@@ -2,7 +2,7 @@ use crate::vertex::{ScatterVertex, TraceVertex};
 use sorrel_compute::{lttb_downsample, subtract_channel_median_grouped, Biquad, BiquadState};
 use sorrel_data::Session;
 use sorrel_gpu::{GpuBiquad, GpuCmr, GpuContext, GpuInitError};
-use sorrel_io::{ClusterId, DataProvider, SampleIndex, TraceSamples};
+use sorrel_io::{ClusterId, DataProvider, GenerativeProvider, SampleIndex, TraceSamples};
 
 /// Optional pre-processing applied to the trace window before LTTB.
 ///
@@ -210,7 +210,7 @@ pub fn build_trace_vertices_gpu_shanked<P: DataProvider>(
 /// one Biquad pipeline so we don't recompile shaders every frame. `Err` when the
 /// backend rejects a kernel; the caller stays on the CPU path.
 pub struct GpuTracePreproc {
-    cmr: GpuCmr,
+    pub(crate) cmr: GpuCmr,
     biquad: GpuBiquad,
 }
 
@@ -234,12 +234,8 @@ impl GpuTracePreproc {
         self.apply_shanked(buf, n_channels, cfg, sample_rate, &[])
     }
 
-    /// [`Self::apply`] with per-shank CMR. The CMR kernel is global, so a
-    /// multi-shank request reports failure and the caller runs the CPU
-    /// path.
-    // ponytail: CPU fallback for shanked CMR; gather per-shank sub-buffers
-    // and run GpuCmr per shank if 384-ch multi-shank traces show up in
-    // frame time.
+    /// [`Self::apply`] with per-shank CMR. Keep the classical multi-shank
+    /// CMR/HP chain on CPU; Janus tiles use [`GpuCmr::run_grouped`] directly.
     pub fn apply_shanked(
         &self,
         buf: &mut [f32],
@@ -272,6 +268,7 @@ impl GpuTracePreproc {
 /// `(start, len, margin)`, where the first `margin` samples only let the
 /// causal HP filter settle (~7 time constants of the Butterworth poles,
 /// 5.3 ms at 300 Hz) and are trimmed after preprocessing.
+/// For Janus, `t` and `start` here are relative to the containing segment.
 pub fn snippet_window(
     sample_rate: f32,
     t: SampleIndex,
@@ -291,20 +288,53 @@ pub fn snippet_window(
     )
 }
 
+/// An aligned Janus snippet must fit in the center tick's segment. The HP
+/// settling margin is optional and is computed relative to this origin.
+fn snippet_segment_start(
+    model: &dyn GenerativeProvider,
+    t: SampleIndex,
+    pre: u32,
+    post: u32,
+) -> Option<u64> {
+    let segment = model.segment_at(t)?;
+    let local = t.0 - segment.start_sample;
+    (local >= u64::from(pre) && u64::from(post) < segment.n_samples - local)
+        .then_some(segment.start_sample)
+}
+
+/// Whether an aligned snippet can exist, independent of trace residency.
+/// A read at a segment edge must not schedule retries for missing data.
+pub fn snippet_in_bounds<P: DataProvider>(
+    provider: &P,
+    t: SampleIndex,
+    (pre, post): (u32, u32),
+) -> bool {
+    if let Some(window) = provider.stored_snippet_window() {
+        return window == (pre, post);
+    }
+    if let Some(model) = provider.generative() {
+        return snippet_segment_start(model, t, pre, post).is_some();
+    }
+    t.0 >= u64::from(pre)
+        && t.0
+            .checked_add(u64::from(post))
+            .is_some_and(|last| last < provider.n_samples().0)
+}
+
 /// The provider's stored window, or a symmetric window for continuous data.
 pub fn spike_window<P: DataProvider>(provider: &P, half: u32) -> (u32, u32) {
     provider.stored_snippet_window().unwrap_or((half, half))
 }
 
-/// Batch the continuous reads for a series of snippet extractions. Stored
-/// snippets do not need trace windows.
+/// Batch continuous reads. Stored snippets and local Janus segment mmaps
+/// need no trace prefetch.
 pub fn prefetch_snippets<P: DataProvider>(
     provider: &P,
     times: impl Iterator<Item = SampleIndex>,
     (pre, post): (u32, u32),
     cfg: TracePreproc,
 ) {
-    if provider.stored_snippet_window().is_none() {
+    if provider.stored_snippet_window().is_none() && provider.generative().is_none() {
         let sr = provider.sample_rate();
         let windows: Vec<_> = times
             .map(|t| {
@@ -327,26 +357,64 @@ pub fn extract_snippet<P: DataProvider>(
     cfg: TracePreproc,
     shanks: &[u32],
 ) -> Option<Vec<f32>> {
+    let mut buf = Vec::new();
+    extract_snippet_into(provider, t, pre, post, cfg, shanks, &mut buf).then_some(buf)
+}
+
+/// Like [`extract_snippet`], reusing storage across spikes. On failure the
+/// buffer is empty.
+pub fn extract_snippet_into<P: DataProvider>(
+    provider: &P,
+    t: SampleIndex,
+    pre: u32,
+    post: u32,
+    cfg: TracePreproc,
+    shanks: &[u32],
+    buf: &mut Vec<f32>,
+) -> bool {
+    buf.clear();
     let nc = provider.n_channels() as usize;
+    if nc == 0 {
+        return false;
+    }
     if let Some(window) = provider.stored_snippet_window() {
-        if nc == 0 || window != (pre, post) {
-            return None;
+        if window != (pre, post) {
+            return false;
         }
-        let mut buf = vec![0.0; (pre as usize + post as usize + 1) * nc];
-        return provider.stored_snippet(t, &mut buf).then_some(buf);
+        buf.resize((pre as usize + post as usize + 1) * nc, 0.0);
+        if !provider.stored_snippet(t, buf) {
+            buf.clear();
+            return false;
+        }
+        return true;
     }
     let sr = provider.sample_rate();
-    let (start, len, margin) = snippet_window(sr, t, pre, post, cfg);
-    let slice = provider.trace(start, len);
-    if nc == 0 || slice.samples.len() != len as usize * nc {
-        return None;
+    let origin = if let Some(model) = provider.generative() {
+        let Some(start) = snippet_segment_start(model, t, pre, post) else {
+            return false;
+        };
+        start
+    } else {
+        0
+    };
+    let (start, len, margin) = snippet_window(sr, SampleIndex(t.0 - origin), pre, post, cfg);
+    let slice = provider.trace(SampleIndex(origin + start.0), len);
+    if slice.samples.len() != len as usize * nc {
+        return false;
     }
-    let mut buf = slice.samples.to_f32_centred();
+    match slice.samples {
+        TraceSamples::I16(s) => buf.extend(s.iter().copied().map(f32::from)),
+        TraceSamples::U16(s) => buf.extend(s.iter().map(|&v| f32::from(v) - f32::from(i16::MAX))),
+        TraceSamples::I32(s) => buf.extend(s.iter().map(|&v| v as f32)),
+        TraceSamples::F32(s) => buf.extend_from_slice(s),
+        TraceSamples::OwnedI16(v) => buf.extend(v.into_iter().map(f32::from)),
+        TraceSamples::OwnedF32(v) => *buf = v,
+    }
     if !cfg.is_off() {
-        apply_preproc_cpu(&mut buf, nc, cfg, sr, shanks);
+        apply_preproc_cpu(buf, nc, cfg, sr, shanks);
+        buf.drain(..margin as usize * nc);
     }
-    buf.drain(..margin as usize * nc);
-    Some(buf)
+    true
 }
 
 /// CMR (per shank when `shanks` is non-empty) then causal HP, in place.
@@ -375,7 +443,7 @@ pub fn apply_preproc_cpu(
     }
 }
 
-fn lttb_per_channel<S>(
+pub(crate) fn lttb_per_channel<S>(
     samples: &[S],
     nc: usize,
     target: usize,
@@ -387,6 +455,20 @@ where
     S: Copy + Into<f32>,
 {
     let n_samples = samples.len() / nc;
+    // Short strips (notably clipped event footprints) need no LTTB buckets
+    // or per-channel scratch. Match lttb_downsample's pass-through thresholds.
+    if target >= n_samples || target < 3 {
+        let mut out = Vec::with_capacity(samples.len());
+        for ch in 0..nc {
+            for (i, row) in samples.chunks_exact(nc).enumerate() {
+                out.push(TraceVertex {
+                    pos: [x_origin + x_step * i as f32, row[ch].into()],
+                    channel: ch as u32,
+                });
+            }
+        }
+        return out;
+    }
     let mut out = Vec::with_capacity(cap);
     let mut tmp: Vec<S> = Vec::with_capacity(n_samples);
     for ch in 0..nc {
