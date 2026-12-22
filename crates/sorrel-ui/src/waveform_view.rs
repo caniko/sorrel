@@ -23,8 +23,8 @@ use crate::feature_view::{ChannelEdit, FeatureLink};
 use crate::jobs::{Job, JobCtx, JobPoll, Memo, TraceRetries};
 use crate::layout::ViewAction;
 use crate::prefs::{WaveformMode, WaveformParams, WaveformSource};
-use crate::theme::{selection_colour, Theme};
-use crate::views::{alloc_plot, grid_colour, nice_ticks, pad_range, tick_label, TICK_PX};
+use crate::theme::{plot_colour, Theme};
+use crate::views::{alloc_plot, grid_colour, pad_range, TICK_PX};
 use crate::widgets::time_key;
 
 #[path = "waveform_all.rs"]
@@ -2225,6 +2225,9 @@ fn waveform_view_impl<P: DataProvider>(
             .started()
             .map_or(0.0, |start| start.elapsed().as_secs_f32());
         if let Some(all) = all.filter(|all| !all.raster_complete) {
+            if mode == WaveformMode::Waveforms {
+                crate::profile::view_pending();
+            }
             // Pass 1 landed: show the exact full-set mean while pass 2 paints
             // the density images. This is progress, not a sampled fallback.
             let mut line = match mode {
@@ -2274,6 +2277,7 @@ fn waveform_view_impl<P: DataProvider>(
                 ));
             } else if mode == WaveformMode::Waveforms {
                 if cache.texture_uploads_pending(all, &chans) {
+                    crate::profile::view_pending();
                     line.push_str(" · uploading all-spike images");
                 } else {
                     line.push_str(&format!(" · drawing all {}", all.drawn));
@@ -2299,6 +2303,7 @@ fn waveform_view_impl<P: DataProvider>(
                 all.elapsed_ms as f32 / 1000.0
             ));
         } else if let Some(progress) = progress {
+            crate::profile::view_pending();
             ui.horizontal(|ui| {
                 ui.spinner();
                 if progress.stage == waveform_all::STAGE_RASTER {
@@ -2357,7 +2362,8 @@ fn waveform_view_impl<P: DataProvider>(
     ui.horizontal_wrapped(|ui| {
         for (slot, c) in selection.iter().enumerate() {
             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-            ui.painter().rect_filled(r, 2.0, selection_colour(slot));
+            ui.painter()
+                .rect_filled(r, 2.0, plot_colour(slot, theme.dark));
             let all_now = all_source.then(|| cache.all_current()).flatten();
             let raster_complete = all_now.is_some_and(|all| all.raster_complete);
             let counts = all_now.and_then(|all| all.cluster(slot));
@@ -2407,7 +2413,12 @@ fn waveform_view_impl<P: DataProvider>(
         mode,
         nc,
         pre,
-        snippet_len,
+        // Classical templates need not have the raw snippet's sample count.
+        snippet_len: if mode == WaveformMode::Templates && session.provider.generative().is_none() {
+            session.template_shape().1
+        } else {
+            snippet_len
+        },
         sr,
     };
     let fallback;
@@ -2564,7 +2575,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                 }
             }
         }
-        let sub_w = ((min_dx / x_span) * panel_w).clamp(60.0, panel_w * 0.45) * p.box_scale[0];
+        let sub_w = ((min_dx / x_span) * panel_w).max(60.0).min(panel_w * 0.45) * p.box_scale[0];
         let sub_h = ((min_dy / y_span) * panel_h).clamp(40.0, panel_h * 0.45) * p.box_scale[1];
 
         let scale_x = (panel_w - sub_w).max(1.0) / x_span * p.probe_scale[0];
@@ -2574,6 +2585,10 @@ impl<P: DataProvider> Ctx<'_, P> {
 
         let mut boxes: Vec<(usize, egui::Rect)> = Vec::with_capacity(chans.len());
         let present: Vec<usize> = (0..self.selection.len()).collect();
+        let full = painter;
+        let mut tiles = rect;
+        tiles.max.y -= 30.0;
+        let painter = full.with_clip_rect(tiles);
         for &ch in chans {
             let g = geometry[ch];
             // y is flipped (probes have y increasing upward; egui downward).
@@ -2582,9 +2597,9 @@ impl<P: DataProvider> Ctx<'_, P> {
                 centre.y - (g[1] - y_mid) * scale_y,
             );
             let sub = egui::Rect::from_center_size(c, egui::vec2(sub_w, sub_h));
-            boxes.push((ch, sub));
+            boxes.push((ch, sub.intersect(tiles)));
             ui.interact(
-                sub.intersect(rect),
+                sub.intersect(tiles),
                 ui.id().with(("waveform-channel", ch)),
                 Sense::hover(),
             )
@@ -2619,41 +2634,32 @@ impl<P: DataProvider> Ctx<'_, P> {
                 );
                 let chip =
                     egui::Rect::from_min_size(sub.left_top(), g.size() + egui::vec2(6.0, 2.0));
-                painter.rect_filled(chip, 2.0, theme.panel.gamma_multiply(0.85));
-                painter.galley(chip.min + egui::vec2(3.0, 1.0), g, col);
+                let reserve = if mark.badge.is_some() { 18.0 } else { 0.0 };
+                if chip.right() + reserve <= sub.right()
+                    && sub.contains_rect(chip)
+                    && painter.clip_rect().contains_rect(chip)
+                {
+                    painter.rect_filled(chip, 2.0, theme.panel.gamma_multiply(0.85));
+                    painter.galley(chip.min + egui::vec2(3.0, 1.0), g, col);
+                }
             }
             self.draw_link_frame(&painter, sub, mark, ui.visuals().selection);
         }
 
         // One shared scale bar for every tile (same x and y scale).
         let tile_y_scale = sub_h / (hi - lo) * p.amp_scale;
-        let amp = nice_ticks(0.0, (hi - lo) * 0.5 / p.amp_scale, 2)
-            .last()
-            .copied()
-            .filter(|&a| a > 0.0)
-            .unwrap_or((hi - lo) * 0.25 / p.amp_scale);
         let slot_w = if p.overlap {
             1.0
         } else {
             overlap_slot(0, present.len()).1
         };
         let span_ms = (self.snippet_len as f32 - 1.0).max(1.0) * 1000.0 / self.sr;
-        let (ms, unit) = if self.session.provider.generative().is_some() {
-            ((span_ms * 0.5).min(1.0), "µV")
-        } else {
-            (1.0, "amp")
-        };
-        let ms_px = sub_w * slot_w * ms / span_ms;
         scale_bar(
-            &painter,
-            Pos2::new(rect.left() + 10.0, rect.bottom() - 8.0),
-            ms_px,
-            amp * tile_y_scale,
-            &format!(
-                "{} ms / {} {unit}",
-                tick_label(ms, ms),
-                tick_label(amp, amp)
-            ),
+            &full,
+            rect.left_bottom() + egui::vec2(8.0, -6.0),
+            sub_w * slot_w / span_ms,
+            tile_y_scale,
+            self.session.provider.generative().is_some(),
             theme,
         );
 
@@ -2693,11 +2699,17 @@ impl<P: DataProvider> Ctx<'_, P> {
         if mark.highlighted {
             painter.rect_stroke(sub, 0.0, Stroke::new(2.0_f32, self.theme.text), Inside);
         }
-        if let Some(letter) = mark.badge {
+        if let Some(letter) = mark
+            .badge
+            .filter(|_| sub.width() >= 18.0 && sub.height() >= 18.0)
+        {
             let badge = egui::Rect::from_min_size(
                 sub.right_top() + egui::vec2(-15.0, 3.0),
                 egui::vec2(12.0, 12.0),
             );
+            if !painter.clip_rect().contains_rect(badge) {
+                return;
+            }
             painter.rect_filled(badge, 2.0, sel.bg_fill);
             painter.text(
                 badge.center(),
@@ -2797,7 +2809,7 @@ impl<P: DataProvider> Ctx<'_, P> {
             }
             let (_, ns, nch) = self.session.template_shape();
             for (k, &ci) in present.iter().enumerate() {
-                let c = selection_colour(ci);
+                let c = plot_colour(ci, theme.dark);
                 // Smallest share first so the dominant template ends on top.
                 for &(tid, share) in cache.templates.get(ci).into_iter().flatten().rev() {
                     let Some(w) = self.session.template_waveform(tid) else {
@@ -2820,7 +2832,7 @@ impl<P: DataProvider> Ctx<'_, P> {
         }
         if self.mode == WaveformMode::Waveforms {
             let draw_preview = |k: usize, ci: usize| {
-                let c = selection_colour(ci);
+                let c = plot_colour(ci, theme.dark);
                 let faint = Stroke::new(
                     0.75_f32,
                     Color32::from_rgba_unmultiplied(
@@ -2857,7 +2869,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                             texture,
                             rect,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            selection_colour(ci).gamma_multiply(fade),
+                            plot_colour(ci, theme.dark).gamma_multiply(fade),
                         );
                     }
                 }
@@ -2946,7 +2958,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                     None
                 };
                 if let Some(sd) = sd {
-                    let col = selection_colour(ci);
+                    let col = plot_colour(ci, theme.dark);
                     let ribbon_alpha = ((if theme.dark { 52.0 } else { 46.0 }) * fade) as u8;
                     let ribbon_col =
                         Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), ribbon_alpha);
@@ -2964,7 +2976,10 @@ impl<P: DataProvider> Ctx<'_, P> {
                 .collect();
             painter.add(egui::Shape::line(
                 pts,
-                Stroke::new(mean_width, selection_colour(ci).gamma_multiply(fade)),
+                Stroke::new(
+                    mean_width,
+                    crate::theme::plot_colour(ci, theme.dark).gamma_multiply(fade),
+                ),
             ));
             // Time-brush overlay: dashed mean of in-time-range spikes over the
             // full-recording mean.
@@ -2974,7 +2989,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                 .filter(|(_, count)| *count > 0)
             {
                 if let Some(m) = tb_mean.get(ch) {
-                    let col = selection_colour(ci).gamma_multiply(fade);
+                    let col = plot_colour(ci, theme.dark).gamma_multiply(fade);
                     let pts: Vec<Pos2> = m
                         .iter()
                         .enumerate()
@@ -2991,7 +3006,7 @@ impl<P: DataProvider> Ctx<'_, P> {
             // Split what-if: inside dashed, outside dotted, same colour.
             if let Some((key, slot, [inside, outside], _)) = &cache.whatif {
                 if *slot == ci {
-                    let col = selection_colour(ci).gamma_multiply(fade);
+                    let col = crate::theme::candidate(theme.dark).gamma_multiply(fade);
                     let line = |m: Option<&Vec<f32>>| -> Vec<Pos2> {
                         m.map(|m| {
                             m.iter()
@@ -3021,7 +3036,7 @@ impl<P: DataProvider> Ctx<'_, P> {
                     ));
                 }
             }
-            // Merge ghost: its mean, grey and dashed, in every slot.
+            // Merge ghost: longer dashes than the proposed cut.
             if let Some(gm) = cache.ghost_mean().and_then(|m| m.get(ch)) {
                 let pts: Vec<Pos2> = gm
                     .iter()
@@ -3030,12 +3045,9 @@ impl<P: DataProvider> Ctx<'_, P> {
                     .collect();
                 painter.extend(egui::Shape::dashed_line(
                     &pts,
-                    Stroke::new(
-                        mean_width,
-                        Color32::from_gray(if theme.dark { 150 } else { 120 }),
-                    ),
-                    5.0,
-                    3.0,
+                    Stroke::new(mean_width, crate::theme::candidate(theme.dark)),
+                    9.0,
+                    4.0,
                 ));
             }
         }
@@ -3097,29 +3109,70 @@ fn density_image_rect(
     )
 }
 
-/// L-shaped scale bar with its label to the right.
+/// Fit a 1/2/5 scale to the reserved strip. Change the labelled value,
+/// never shorten the bar independently of the data transform.
 pub(crate) fn scale_bar(
     painter: &egui::Painter,
     origin: Pos2,
-    w: f32,
-    h: f32,
-    label: &str,
+    points_per_ms: f32,
+    points_per_unit: f32,
+    calibrated: bool,
     theme: &Theme,
 ) {
+    let nice = |max: f32| {
+        let decade = 10f32.powf(max.log10().floor());
+        let n = max / decade;
+        decade
+            * if n >= 5.0 {
+                5.0
+            } else if n >= 2.0 {
+                2.0
+            } else {
+                1.0
+            }
+    };
+    use egui::emath::GuiRounding;
+    let origin = origin.round_to_pixels(painter.pixels_per_point());
+    let width = painter.clip_rect().right() - origin.x - 4.0;
+    if width < 60.0 || !(points_per_ms > 0.0 && points_per_unit > 0.0) {
+        return;
+    }
+    let ms = nice((width * 0.25).min(60.0) / points_per_ms);
+    let amp = nice(18.0 / points_per_unit);
+    let w = ms * points_per_ms;
+    let h = amp * points_per_unit;
+    let number = |x: f32| {
+        if (0.001..10000.0).contains(&x) {
+            crate::views::tick_label(x, x)
+        } else {
+            format!("{x:.0e}")
+        }
+    };
+    let unit = if calibrated { "µV" } else { "a.u." };
+    let label = format!("{} ms / {} {unit}", number(ms), number(amp));
+    let text = painter.layout_no_wrap(label, egui::FontId::proportional(TICK_PX), theme.text);
+    if w + 6.0 + text.size().x > width
+        || !h.is_finite()
+        || !w.is_finite()
+        || !painter
+            .clip_rect()
+            .contains(origin - egui::vec2(0.0, h.max(text.size().y)))
+        || !painter.clip_rect().contains(origin)
+    {
+        return;
+    }
     painter.add(egui::Shape::line(
         vec![
-            Pos2::new(origin.x, origin.y - h),
+            origin - egui::vec2(0.0, h),
             origin,
-            Pos2::new(origin.x + w, origin.y),
+            origin + egui::vec2(w, 0.0),
         ],
         Stroke::new(1.5_f32, theme.text),
     ));
-    painter.text(
-        Pos2::new(origin.x + w + 8.0, origin.y),
-        egui::Align2::LEFT_BOTTOM,
-        label,
-        egui::FontId::proportional(TICK_PX),
-        theme.caption,
+    painter.galley(
+        origin + egui::vec2(w + 6.0, -text.size().y),
+        text,
+        theme.text,
     );
 }
 

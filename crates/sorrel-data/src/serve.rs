@@ -19,17 +19,19 @@
 //! always queues. `select` and `selection` need a GUI ([`Ui`]).
 //! reaches the client as a `notifications/message` after its next reply.
 //!
-//! Plots come back as SVG resources (see `report`); PNG needs a GPU
-//! surface and is deliberately out of scope.
+//! Text only unless the server enables CPU plots (`SORREL_MCP_PLOTS=1`).
+//! `SORREL_MCP_TEXT_ONLY=1` forbids them even on an opted-in connection.
 
 use crate::brief::{render_brief, rle, BriefOpts};
 use crate::command::{Actor, CommandClass, CurationCommand, Method};
 use crate::host::{AgentPolicy, HostEvent, SessionHost};
+use crate::probe::{Cut, Plot, PlotConfig};
 use crate::proposals::{self, Action, Proposal, Source};
 use crate::qc_export::{collect_qc_rows_with, QcRow};
 use crate::rehome::{
     analyze_rehome, apply_rehome_with_event, capture_with_labels, RehomeCommitPlan, RehomeConfig,
 };
+use crate::rerun;
 use crate::rules::{apply_rules, eval_report, op_name, RuleSet};
 use crate::save::save_session;
 use crate::session::{ApplyPhyLabel, Session};
@@ -108,9 +110,9 @@ split. When the precomputed evidence does not settle a hypothesis, test it with 
 probe (acg, ccg, compare, window, epochs, split by=amp|time|pc|kmeans|core|robust|axis, eval): one short \
 answer per query, and probe split gives a new s handle you can decide on. \
 select moves the human's selection so they see what you discuss.
-4. Call rules_apply, then decide for the exceptions, the merges (by m handle, or \
-by ids after eval) and the splits (by s handle). decide takes \
-[target, action, confidence, reasons] items and applies them as one undo step, \
+4. Call rules_apply, then decide for exceptions, merges (m handles) and splits \
+(s handles). Send decisions as objects with target (a decimal id string or \
+handle), action, confidence and reasons. Sorrel applies them as one undo step, \
 or queues one proposal per item when the human chose propose-only. Reasons are \
 codes (flag codes or rule names), at most three; free text only as a last resort, \
 at most eight words.
@@ -154,6 +156,12 @@ pub struct Env<'a, F> {
     rules: Option<(String, RuleSet)>,
     /// `s12.1` / `m3` handles to suggestions; see [`crate::evaluate::Handles`].
     handles: crate::evaluate::Handles,
+    plots: bool,
+    plot_config: PlotConfig,
+    plot_epoch: Option<(u64, u64, u64, Option<u64>)>,
+    plot_cuts: std::collections::HashMap<String, Cut>,
+    sorter_python: Option<PathBuf>,
+    rerun: Option<rerun::Advisory>,
     /// `HostEvent::seq` of this connection's own edits, not yet seen on
     /// its event stream. Two clients can share a display name, so the
     /// name alone cannot tell whose edit an event is.
@@ -176,9 +184,46 @@ impl<'a, F> Env<'a, F> {
             suggest: None,
             rules: None,
             handles: Default::default(),
+            plots: std::env::var("SORREL_MCP_PLOTS").as_deref() == Ok("1"),
+            plot_config: PlotConfig {
+                gain_to_uv: std::env::var("SORREL_MCP_GAIN_TO_UV")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                censor_ms: 0.2,
+            },
+            plot_epoch: None,
+            plot_cuts: Default::default(),
+            sorter_python: None,
+            rerun: None,
             client: None,
             own: Default::default(),
         }
+    }
+
+    /// Trusted local interpreter with SpikeInterface and the desired backends.
+    pub fn with_sorter_python(mut self, python: impl Into<PathBuf>) -> Self {
+        self.sorter_python = Some(python.into());
+        self
+    }
+
+    /// Host capability, not a model argument. A text-only host never renders.
+    pub fn with_plots(mut self, enabled: bool) -> Self {
+        self.plots = enabled;
+        self
+    }
+
+    /// Microvolts per raw trace unit and the diagnostic censor line in ms.
+    /// Use gain 1 for already calibrated traces, None for uncalibrated ADC.
+    pub fn with_plot_calibration(mut self, gain_to_uv: Option<f64>, censor_ms: f64) -> Self {
+        self.plot_config = PlotConfig {
+            gain_to_uv,
+            censor_ms,
+        };
+        self
+    }
+
+    fn plots_enabled(&self) -> bool {
+        self.plots && std::env::var("SORREL_MCP_TEXT_ONLY").as_deref() != Ok("1")
     }
 
     /// The local host will be dropped after this request, before any explicit save.
@@ -286,7 +331,8 @@ fn read_tools(janus: bool) -> Vec<Value> {
         json!({"name": "suggest", "description": "Merge components and split candidates for the current curation, each with a handle (m<k>, s<cluster>.<k>) and a one-line counterfactual; pass the handle as candidate to split/propose/eval",
          "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "brief", "description": "Token-lean text review of the whole sort: header (population quantiles, flag legend), ledger of flagged units, and with level 2 or clusters per-unit cards (metrics, ACG/amplitude SAX strings, auto evidence). Numbers are quantised so flag decisions match the raw metrics. Level 3 adds relations: one line per merge component (handle m<k>) and split candidate (handle s<cluster>.<k>) with the counterfactual metrics of the result; act on them by handle (split/propose {candidate}), never by spike index",
-         "inputSchema": {"type": "object", "properties": {"level": {"type": "integer", "default": 1}, "clusters": {"type": "array", "items": {"type": "integer"}}, "budget": {"type": "integer"}}}}),
+         "inputSchema": {"type": "object", "properties": {"level": {"type": "integer","enum":[0,1,2,3]}, "clusters": {"type": "array", "items": {"type": "integer","minimum":0}}, "budget": {"type": "integer","minimum":0,"description":"Estimated tokens at 3.5 UTF-8 bytes/token, including header and omissions"}}}}),
+        json!({"name":"brief_stats","description":"Measure unbounded L0–L3 UTF-8 bytes and estimated tokens versus raw QC JSON and check all flag and active rule predicates.","inputSchema":{"type":"object","properties":{}}}),
         json!({"name": "rules_eval", "description": "Review a POLICY, not units: run a threshold rule set (TOML) on every unit and get only what needs attention, so review cost is O(rules + margin units), not O(units). Workflow: write rules -> rules_eval -> inspect margin and disagreement units with brief{clusters} / eval -> adjust rules -> rules_apply. Rules: default = \"good\"; [[rule]] metric, op (< <= > >= == !=, prefix | for absolute value), value, label (good|mua|noise|unsorted), optional name (reason code) and all = [{metric, op, value}] ANDed in; first match wins. Output: units decided per rule, label transitions vs current (ids RLE), margin units (a condition within `margin` x IQR of its threshold, closest first), and disagreements with `sorrel auto` Bombcell/UnitRefine labels. Without `rules` uses the last given or <save_dir>/.sorrel/review_rules.toml. Metric names are those of `metrics`; brief quantises around these thresholds",
          "inputSchema": {"type": "object", "properties": {"rules": {"type": "string"}, "margin": {"type": "number", "default": 0.1}}}}),
         json!({"name": "evidence", "description": "What `sorrel auto` recorded for a cluster: classifier outputs, Bombcell failures, Claude verdicts and merge records (brief cards carry a summary)",
@@ -298,9 +344,9 @@ fn read_tools(janus: bool) -> Vec<Value> {
         json!({"name": "merge_candidates", "description": "Merge candidates involving a cluster with their evidence (CCG dip, amplitude KS); brief level 3 shows all of them as components (m<k>)",
          "inputSchema": cluster}),
         json!({"name": "rehome_candidates", "description": "Analyze which current unit, if any, fits a donor's live spikes. Read-only; returns a checked basis and global rows only for a supported whole or partial move",
-         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"donor": {"type": "integer", "minimum": 0}, "config": {"type": "object"}}, "required": ["donor"]}}),
-        json!({"name": "probe", "description": "Closed-grammar computations for hypotheses the brief did not anticipate, one compact answer per query. q = one string or a list. acg C [win=50] [bin=1] (refractory estimate, contamination, burst, SAX of log lags, first bin rates); ccg A B [win=50] [bin=1] (dip_z, sync_z, +/- lag asymmetry, SAX); compare A B (template cosine on shared channels, peak-channel distance um, trough-to-peak/half-width deltas, amplitude ratio); waveform C (up to 128 current-membership raw snippets on up to 8 channels, SNR, early/late waveform cosine and landmarks; unlike template metrics it changes after splits; DC subtraction only, so do not apply filtered-template shape cutoffs to hp_input=false/unknown raw); window C T0 T1 (seconds: n, rate, rpc, amplitude, presence of the slice vs the whole unit); epochs C (one line per fitted epoch: start/end seconds, spike count, rate in Hz, mean stored amplitude, fit=rate|rate+amp; boundaries are change points of a piecewise-constant fit, so a ramp or slow modulation gives a staircase whose edges are not transition times, and epoch ratios compare segment means; fit=rate+amp units need a larger rate change to split than fit=rate units; a rate-only change is not evidence of dropout by itself; use a boundary in split C by=time at=T to propose a split); split C by=amp|time|pc|kmeans|core|robust|axis [at=X] (core = small clean refractory core of a contaminated unit, minor part, or cleanup = the contaminated minority whose removal leaves a clean majority, minor part; robust = covariance-aware majority cleanup whose refractory checks only veto the offer; axis lists up to 30 alternative PC/amplitude mixture handles, no at=; the handle line says which part is the minor one; creates a NEW split handle s<C>.<k> with its counterfactual line: minor part = spikes above/at or after X, default the GMM boundary / the biggest amplitude jump / PC1 sign; act on it with split {candidate}, decide or eval); eval merge A B .. | eval s12.1 | eval m3. Read-only except that split registers a handle",
-         "inputSchema": {"type": "object", "properties": {"q": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}, "required": ["q"]}}),
+         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"donor": {"type": "integer", "minimum": 0}, "config": config_schema(&json!(RehomeConfig::default()))}, "required": ["donor"]}}),
+        json!({"name": "probe", "description": "One read-only query: acg C or ccg A B [win=50] [bin=1] (ms); compare A B; waveform C (bounded DC-only raw); window C T0 T1 (seconds); epochs C; split C by=amp|time|pc|kmeans|core|robust|axis [at=X] (time in seconds; axis/robust take no at; returns s<C>.<k>); eval merge A B .. | eval s12.1 | eval m3.",
+         "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}),
         json!({"name": "eval", "description": "Counterfactual of a merge or split without applying it: per-part and merged contamination, presence and cutoff, plus per-pair CCG dip/synchrony z and amplitude KS. {merge:[ids]} tests any merge; {candidate:\"s12.1\"|\"m3\"} a handle from brief level 3 or suggest",
          "inputSchema": {"type": "object", "properties": {"merge": {"type": "array", "items": {"type": "integer"}}, "candidate": {"type": "string"}}}}),
     ]);
@@ -328,8 +374,8 @@ fn add_janus_tools(tools: &mut Vec<Value>) {
         json!({"name": "suggest", "description": "Ranked generative suggestions for the active Janus model.", "inputSchema": empty}),
         json!({"name": "apply_command", "description": "Apply one undoable Janus v1 command in memory; save_journal persists it. Preserve signed 64-bit IDs. Physical requests are deferred, not fitted. Requires direct mode.",
             "inputSchema": {"type": "object", "required": ["kind", "payload"], "properties": {
-                "kind": {"type": "string", "description": "PascalCase command name or snake_case alias (also label, merge, split)."},
-                "payload": {"type": "object", "description": "LabelUnit {unit_idx,label:good|mua|noise|unsorted}; MergeUnits {source_unit_idxs,target_unit_idx}; SplitUnit {source_unit_idx,event_ids,new_unit_idx}; SelectAlternative {component_id,alt_idx}; ResolveDuplicate {component_id,keep_event_ids,drop_event_ids,mode:single_unit|superposition} (exact disjoint active partition); SetNote {target_kind:unit|component|event,target_id,text}; PromoteAbstention {component_id,rejected_seed_id,target_unit_idx}; RequestRescueSpike {segment_id,sample_index (segment-local),channel_hint (nullable),target_unit_idx}; RequestDeleteEvent {event_id}; ApplyRefitPatch {refit_id,component_id (nullable),replaced_event_ids,new_events,new_residual_l2,patch_sha256}."}
+                "kind": {"type": "string", "enum":["LabelUnit","MergeUnits","SplitUnit","SelectAlternative","ResolveDuplicate","SetNote","PromoteAbstention","RequestRescueSpike","RequestDeleteEvent","ApplyRefitPatch"]},
+                "payload": {"type": "object", "description": "LabelUnit {unit_idx,label}; MergeUnits {source_unit_idxs,target_unit_idx}; SplitUnit {source_unit_idx,event_ids,new_unit_idx}; SelectAlternative {component_id,alt_idx}; ResolveDuplicate {component_id,keep_event_ids,drop_event_ids,mode} (exact disjoint active partition); SetNote {target_kind,target_id,text}; PromoteAbstention {component_id,rejected_seed_id,target_unit_idx}; RequestRescueSpike {segment_id,sample_index (segment-local),channel_hint (optional),target_unit_idx}; RequestDeleteEvent {event_id}; ApplyRefitPatch {refit_id,component_id (optional),replaced_event_ids,new_events,new_residual_l2,patch_sha256}."}
             }}}),
         json!({"name": "undo", "description": "Undo the last Janus command in memory. Requires direct mode.", "inputSchema": empty}),
         json!({"name": "redo", "description": "Redo an undone Janus command in memory. Requires direct mode.", "inputSchema": empty}),
@@ -347,6 +393,7 @@ fn curation_tool(name: &str) -> bool {
             | "split"
             | "remove_duplicates"
             | "apply_rehome"
+            | "propose_rerun"
             | "tag"
             | "rules_apply"
             | "decide"
@@ -359,31 +406,47 @@ fn curation_tool(name: &str) -> bool {
 fn add_curation_tools(tools: &mut Vec<Value>) {
     tools.extend([
         json!({"name": "relabel", "description": "Set a cluster's label (good | mua | noise | unsorted); journaled and undoable. Queued as a proposal instead when the human chose propose-only",
-         "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "label": {"type": "string"}}, "required": ["cluster", "label"]}}),
+         "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "label": {"type": "string","enum":["good","mua","noise","unsorted"]}}, "required": ["cluster", "label"]}}),
         json!({"name": "merge", "description": "Merge source clusters into target; journaled and undoable. Queued as a proposal instead when the human chose propose-only",
          "inputSchema": {"type": "object", "properties": {"sources": {"type": "array", "items": {"type": "integer"}}, "target": {"type": "integer"}}, "required": ["sources", "target"]}}),
         json!({"name": "split", "description": "Split a cluster. Preferred: candidate = a split handle (\"s12.1\") from brief level 3, suggest or split_proposals; it is refused as stale once that cluster changed. Alternatively cluster + spike_idx (positions in the cluster's time-sorted spikes) move into a new cluster. Queued as a proposal instead when the human chose propose-only",
          "inputSchema": {"type": "object", "properties": {"candidate": {"type": "string"}, "cluster": {"type": "integer"}, "spike_idx": {"type": "array", "items": {"type": "integer"}}}}}),
         json!({"name": "remove_duplicates", "description": "Split duplicate spikes into a noise cluster tagged duplicate in one undoable edit. Unavailable in propose-only mode",
          "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "tol_ms": {"type": "number", "minimum": 0, "default": 0.2}}, "required": ["cluster"]}}),
+        json!({"name":"rerun_crop","description":"Advisory local sorter on the donor shank. Up to 60 s scored, 5 s padding per side. No edit. Pass an r handle to propose_rerun for human review.",
+            "inputSchema":{"type":"object","required":["donor","sorter"],"properties":{
+                "donor":{"type":"integer","minimum":0},
+                "sorter":{"type":"string","enum":crate::sorters::SorterId::ALL},
+                "start_s":{"type":"number","minimum":0},
+                "duration_s":{"type":"integer","minimum":10,"maximum":rerun::MAX_SECONDS},
+                "max_channels":{"type":"integer","minimum":4,"maximum":rerun::MAX_CHANNELS},
+                "radius_um":{"type":"integer","minimum":1,"maximum":rerun::MAX_RADIUS_UM},
+                "timeout_ms":{"type":"integer","minimum":1,"maximum":rerun::MAX_TIMEOUT_MS}
+            }}}),
+        json!({"name":"propose_rerun","description":"Queue a checked core rehome batch from the last rerun_crop on this connection. Always requires human approval. Does not apply.",
+            "inputSchema":{"type":"object","required":["candidate"],"properties":{"candidate":{"type":"string"},"confidence":{"type":"number","minimum":0,"maximum":1}}}}),
         json!({"name": "apply_rehome", "description": "Apply the basis and selected_global_rows returned by rehome_candidates as one checked, undoable edit. Refuses stale data and propose-only mode",
-         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"basis": {"type": "object"}, "selected_global_rows": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}}, "required": ["basis", "selected_global_rows"]}}),
+         "inputSchema": {"type": "object", "properties": {"basis": basis_schema(), "selected_global_rows": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}}, "required": ["basis", "selected_global_rows"]}}),
         json!({"name": "tag", "description": "Replace a cluster's tag set (provenance/review markers, e.g. drop review:* once decided); journaled and undoable",
          "inputSchema": {"type": "object", "properties": {"cluster": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["cluster", "tags"]}}),
         json!({"name": "rules_apply", "description": "Apply a rule set (TOML, as in rules_eval; default: the last evaluated or <save_dir>/.sorrel/review_rules.toml) as relabels in ONE undoable edit, and remember it in <save_dir>/.sorrel/review_rules.toml. Evaluate with rules_eval first. Queued as one proposal per relabel (reason rule:<name>) instead when the human chose propose-only",
          "inputSchema": {"type": "object", "properties": {"rules": {"type": "string"}}}}),
-        json!({"name": "decide", "description": "Many decisions in one call. decisions = [[target, action, confidence, reasons], ...] (or objects {target, action, confidence, reasons, note}). target: cluster id | split handle \"s12.1\" | merge handle \"m3\" | id list (merge; first is the target). action: good|mua|noise|unsorted (relabel) | merge | split (needs an s handle) | accept (drops review:* tags). reasons: at most 3 short codes (flag codes, rule names, or at most 8 words). Everything is validated first: one invalid item applies nothing and the reply lists the item errors. Direct: one undo step. Propose-only: one proposal per item",
-         "inputSchema": {"type": "object", "properties": {"decisions": {"type": "array", "items": {}}}, "required": ["decisions"]}}),
+        json!({"name":"decide","description":"Validate all decisions first. One undo step in direct mode, one proposal per decision in propose-only. Use decimal cluster strings, s handles for split, m handles for merge. Reasons: ≤8 words each.",
+         "inputSchema":{"type":"object","properties":{"decisions":{"type":"array","minItems":1,"items":{
+            "type":"object","additionalProperties":false,"required":["target","action","confidence","reasons"],"properties":{
+            "target":{"type":"string"},"action":{"type":"string","enum":["good","mua","noise","unsorted","accept","split","merge"]},
+            "confidence":{"type":"number","minimum":0,"maximum":1},"reasons":{"type":"array","maxItems":3,"items":{"type":"string"}},"note":{"type":"string"}
+         }}}},"required":["decisions"]}}),
         json!({"name": "undo", "description": "Undo the last curation command (it stays in the history as a branch)", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "save", "description": "Write spike_clusters.npy, cluster_group.tsv and curation.json", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "propose", "description": "Stage a curation proposal for the human to accept or reject; nothing is applied. action: relabel (clusters=[c], label) | merge (clusters, first is the target) | split (clusters=[c], spike_idx, or candidate \"s12.1\") | accept (clusters=[c]). A split or merge may instead name a handle from brief level 3 / suggest as candidate (\"s12.1\", \"m3\") with no clusters. confidence in [0,1]; at most 3 reasons.",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["relabel", "merge", "split", "accept"]},
             "clusters": {"type": "array", "items": {"type": "integer"}},
-            "label": {"type": "string"},
+            "label": {"type": "string","enum":["good","mua","noise","unsorted"]},
             "spike_idx": {"type": "array", "items": {"type": "integer"}},
             "candidate": {"type": "string"},
-            "confidence": {"type": "number"},
+            "confidence": {"type": "number","minimum":0,"maximum":1},
             "reasons": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
           "required": ["action", "confidence", "reasons"]}}),
     ]);
@@ -392,6 +455,66 @@ fn add_curation_tools(tools: &mut Vec<Value>) {
 /// Catalogue without an open session (the classical tools).
 pub fn tool_list() -> Value {
     session_tools(false, false)
+}
+
+// Match the serde wire representation, including the nested scoring and
+// temporal knobs. RehomeConfig has only numeric and boolean leaves.
+fn config_schema(value: &Value) -> Value {
+    if let Some(fields) = value.as_object() {
+        let props: serde_json::Map<_, _> = fields
+            .iter()
+            .filter(|(k, _)| *k != "allow_notmerge_override")
+            .map(|(k, v)| (k.clone(), config_schema(v)))
+            .collect();
+        json!({"type":"object","properties":props,"additionalProperties":false,"required":[]})
+    } else if value.is_boolean() {
+        json!({"type":"boolean"})
+    } else if value.is_u64() {
+        json!({"type":"integer","minimum":0})
+    } else {
+        json!({"type":"number"})
+    }
+}
+
+fn basis_schema() -> Value {
+    let rows = json!({"type":"array","items":{"type":"integer","minimum":0}});
+    let props = json!({"dataset_identity":rows,"donor":{"type":"integer"},"destination":{"type":"integer"},
+        "selection_basis":{"type":"string"},"donor_basis":{"type":"string"},"dest_basis":{"type":"string"},
+        "config_hash":{"type":"string"},"shortlist_digest":{"type":"string"},"shortlist":rows,
+        "allow_notmerge_override":{"type":"boolean","enum":[false]}});
+    let required: Vec<_> = props.as_object().unwrap().keys().collect();
+    json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
+}
+
+fn janus_fields() -> Value {
+    let ids = json!({"type":"array","items":{"type":"integer"}});
+    let mut fields = json!({"label":{"type":"string","enum":["good","mua","noise","unsorted"]},
+        "source_unit_idxs":ids,"event_ids":ids,"keep_event_ids":ids,"drop_event_ids":ids,"replaced_event_ids":ids,
+        "mode":{"type":"string","enum":["single_unit","superposition"]},"target_kind":{"type":"string","enum":["unit","component","event"]},
+        "text":{"type":"string"},"refit_id":{"type":"string"},"new_residual_l2":{"type":"number"},"patch_sha256":{"type":"string"},
+        "new_events":{"type":"array","items":{"type":"object","additionalProperties":false,
+          "required":["event_id","segment_id","sample_index","fractional_offset","amplitude_rel","unit_idx","template_version_idx"],
+          "properties":{"event_id":{"type":"integer"},"segment_id":{"type":"integer"},"sample_index":{"type":"integer"},
+             "fractional_offset":{"type":"number"},"amplitude_rel":{"type":"number"},"unit_idx":{"type":"integer"},
+             "template_version_idx":{"type":"integer"},"component_id":{"type":"integer"},"flags":{"type":"integer"}}}}
+    });
+    for key in [
+        "unit_idx",
+        "source_unit_idx",
+        "target_unit_idx",
+        "new_unit_idx",
+        "component_id",
+        "alt_idx",
+        "target_id",
+        "rejected_seed_id",
+        "segment_id",
+        "sample_index",
+        "channel_hint",
+        "event_id",
+    ] {
+        fields[key] = json!({"type":"integer"});
+    }
+    fields
 }
 
 fn session_tools(janus: bool, read_only: bool) -> Value {
@@ -412,6 +535,25 @@ fn session_tools(janus: bool, read_only: bool) -> Value {
         {"name": "export_phy", "description": "Write the curated session as a complete phy directory at out (params.py references the raw file unless copy_raw)",
          "inputSchema": {"type": "object", "properties": {"out": {"type": "string"}, "copy_raw": {"type": "boolean"}}, "required": ["out"]}}
     ));
+    for tool in &mut tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        let janus_edit = name == "apply_command";
+        let edit = matches!(name, "split" | "merge" | "relabel");
+        let schema = &mut tool["inputSchema"];
+        schema["additionalProperties"] = json!(false);
+        if schema.get("required").is_none() {
+            schema["required"] = json!([]);
+        }
+        if edit {
+            schema["properties"]["confidence"] = json!({"type":"number","minimum":0,"maximum":1});
+        }
+        if janus_edit {
+            let payload = &mut schema["properties"]["payload"];
+            payload["properties"] = janus_fields();
+            payload["additionalProperties"] = json!(false);
+            payload["required"] = json!([]);
+        }
+    }
     Value::Array(tools)
 }
 
@@ -529,7 +671,18 @@ where
             "serverInfo": {"name": "sorrel", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": session_tools(janus(), P::READ_ONLY)})),
+        "tools/list" => {
+            let mut tools = session_tools(janus(), P::READ_ONLY);
+            if env.plots_enabled() {
+                if let Some(tool) = tools
+                    .as_array_mut()
+                    .and_then(|list| list.iter_mut().find(|t| t["name"] == "probe"))
+                {
+                    tool["description"] = json!(format!("{} PNG: plot C | plot-split s<C>.<k> | plot-merge A B. One per call, current journal head only.",tool["description"].as_str().unwrap_or_default()));
+                }
+            }
+            Ok(json!({"tools":tools}))
+        }
         "prompts/list" if janus() => Ok(json!({"prompts": []})),
         "prompts/list" => Ok(prompts_list()),
         "prompts/get" => {
@@ -549,13 +702,28 @@ where
                 .get_mut("arguments")
                 .map(Value::take)
                 .unwrap_or_else(|| json!({}));
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            match call_tool(host, env, name, args) {
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    "tools/call requires a non-empty string params.name; see tools/list",
+                ));
+            };
+            // The crop acquires its own nonblocking session guard under the
+            // deadline. Don't block here on a writer before starting it.
+            match validate_arguments(name, &args, name != "rerun_crop" && janus())
+                .and_then(|()| call_tool(host, env, name, args))
+            {
                 Ok(content) => Ok(json!({"content": content, "isError": false})),
                 Err(ToolError::Unknown) => Err((-32601, format!("unknown tool {name}"))),
-                Err(ToolError::Failed(msg)) => {
-                    Ok(json!({"content": [{"type": "text", "text": msg}], "isError": true}))
-                }
+                Err(ToolError::Failed(msg)) => Ok(
+                    json!({"content": [{"type": "text", "text": msg}], "isError": true,
+                        "structuredContent":{"error":{"tool":name,"message":msg,"hint":"Check tools/list for the accepted arguments and bounds."}}}),
+                ),
             }
         }
         other => Err((-32601, format!("unknown method {other}"))),
@@ -582,8 +750,124 @@ fn fail<T>(msg: impl Into<String>) -> Result<T, ToolError> {
     Err(ToolError::Failed(msg.into()))
 }
 
+// Validate the closed, single-type subset advertised by tools/list. Keep
+// legacy compact probe/decide batches and Janus aliases on their own parsers.
+fn validate_arguments(name: &str, args: &Value, janus: bool) -> Result<(), ToolError> {
+    use std::sync::LazyLock;
+    static CLASSIC: LazyLock<Value> = LazyLock::new(|| session_tools(false, false));
+    static JANUS: LazyLock<Value> = LazyLock::new(|| session_tools(true, false));
+    let tools = if janus { &JANUS } else { &CLASSIC };
+    let Some(tool) = tools.as_array().unwrap().iter().find(|t| t["name"] == name) else {
+        return Ok(());
+    };
+    if args.get("candidate").is_some()
+        && ["clusters", "cluster", "spike_idx", "merge"]
+            .iter()
+            .any(|k| args.get(k).is_some())
+    {
+        return fail(format!(
+            "{name}: supply a candidate or explicit targets, not both"
+        ));
+    }
+    validate_field(name, args, &tool["inputSchema"])
+}
+
+fn validate_field(path: &str, v: &Value, schema: &Value) -> Result<(), ToolError> {
+    let kind = schema["type"].as_str().unwrap();
+    let valid = match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_string(),
+        "integer" => v.is_i64() || v.is_u64(),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        _ => false,
+    };
+    if !valid {
+        return fail(format!("{path}: expected {kind}"));
+    }
+    if let Some(fields) = v.as_object() {
+        for field in schema["required"].as_array().into_iter().flatten() {
+            let key = field.as_str().unwrap();
+            if !fields.contains_key(key) {
+                return fail(format!("{path}: missing required field {key}"));
+            }
+        }
+        for (key, value) in fields {
+            let Some(sub) = schema["properties"].get(key) else {
+                return fail(format!("{path}: unknown field {key}"));
+            };
+            if (path == "probe" && key == "q" && value.is_array())
+                || (path == "apply_command" && key == "kind" && value.is_string())
+                || (path == "apply_command.payload"
+                    && matches!(key.as_str(), "channel_hint" | "component_id")
+                    && value.is_null())
+            {
+                continue;
+            }
+            validate_field(&format!("{path}.{key}"), value, sub)?;
+        }
+    }
+    if let Some(list) = v.as_array() {
+        if let Some(min) = schema["minItems"]
+            .as_u64()
+            .filter(|&n| list.len() < n as usize)
+        {
+            return fail(format!("{path}: expected at least {min} items"));
+        }
+        if let Some(max) = schema["maxItems"]
+            .as_u64()
+            .filter(|&n| list.len() > n as usize)
+        {
+            return fail(format!("{path}: expected at most {max} items"));
+        }
+        if path != "decide.decisions" {
+            for (i, item) in list.iter().enumerate() {
+                if let Err(e) = validate_field(path, item, &schema["items"]) {
+                    return fail(format!("item {i}: {}", err_msg(e)));
+                }
+            }
+        }
+    }
+    if let Some(options) = schema["enum"].as_array() {
+        if !options.contains(v) {
+            return fail(format!("{path}: expected one of {}", schema["enum"]));
+        }
+    }
+    if let Some(n) = v.as_f64() {
+        if let Some(min) = schema["minimum"].as_f64().filter(|&min| n < min) {
+            return fail(format!("{path}: minimum is {min}"));
+        }
+        if let Some(max) = schema["maximum"].as_f64().filter(|&max| n > max) {
+            return fail(format!("{path}: maximum is {max}"));
+        }
+    }
+    Ok(())
+}
+
 fn text(v: Value) -> Value {
     json!([{"type": "text", "text": v.to_string()}])
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let bits = u32::from_be_bytes([
+            0,
+            group[0],
+            group.get(1).copied().unwrap_or_default(),
+            group.get(2).copied().unwrap_or_default(),
+        ]);
+        for i in 0..4 {
+            out.push(if i > group.len() {
+                '='
+            } else {
+                DIGITS[((bits >> (18 - 6 * i)) & 63) as usize] as char
+            });
+        }
+    }
+    out
 }
 
 fn arg_u32(args: &Value, key: &str) -> Result<u32, ToolError> {
@@ -705,10 +989,23 @@ fn call_janus_edit<P: DataProvider + ApplyPhyLabel, F>(
         "undo" => CurationCommand::Undo,
         "redo" => CurationCommand::Redo,
         "apply_command" => {
-            let payload = args.get_mut("payload").context("missing payload")?.take();
+            let mut payload = args.get_mut("payload").context("missing payload")?.take();
             let kind = args["kind"]
                 .as_str()
                 .context("missing string argument kind")?;
+            // The wire codec requires an explicit null; decoders that only
+            // implement single-type properties can omit an optional integer.
+            if let Some(fields) = payload.as_object_mut() {
+                match kind {
+                    "RequestRescueSpike" | "request_rescue_spike" => {
+                        fields.entry("channel_hint").or_insert(Value::Null);
+                    }
+                    "ApplyRefitPatch" | "apply_refit_patch" => {
+                        fields.entry("component_id").or_insert(Value::Null);
+                    }
+                    _ => {}
+                }
+            }
             crate::bundle::decode_command(kind, payload)?
         }
         _ => return Err(ToolError::Unknown),
@@ -744,7 +1041,13 @@ where
 {
     if !matches!(
         name,
-        "list_clusters" | "metrics" | "refractory" | "select" | "selection" | "export_phy"
+        "list_clusters"
+            | "metrics"
+            | "refractory"
+            | "select"
+            | "selection"
+            | "export_phy"
+            | "rerun_crop"
     ) {
         let session = host.read();
         if let Some(model) = session.provider.generative() {
@@ -763,6 +1066,60 @@ where
     }
     if P::READ_ONLY && curation_tool(name) {
         return fail("Janus bundles are read-only");
+    }
+    if name == "rerun_crop" {
+        if P::READ_ONLY {
+            return fail("rerun_crop requires a classical local recording");
+        }
+        let crop = serde_json::from_value(args)
+            .map_err(|e| ToolError::Failed(format!("rerun_crop arguments: {e}")))?;
+        let (analysis, summary) =
+            rerun::rerun_crop(host, crop, env.sorter_python.as_deref(), |l| {
+                (env.label_str)(l) == "noise"
+            })
+            .map_err(|e| ToolError::Failed(format!("{e:#}")))?;
+        env.rerun = Some(analysis);
+        return Ok(text(summary));
+    }
+    if name == "propose_rerun" {
+        let id = args["candidate"]
+            .as_str()
+            .ok_or_else(|| ToolError::Failed("expected candidate from rerun_crop".into()))?;
+        let advisory = env
+            .rerun
+            .as_ref()
+            .ok_or_else(|| ToolError::Failed("stale handle; call rerun_crop first".into()))?;
+        let s = host.read();
+        let (plan, evidence) = advisory
+            .resolve(&s, host.publication_seq(), id)
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        let donor = plan.basis.donor;
+        let dest = plan.basis.destination;
+        let live = s.cluster_index().global_indices(donor);
+        let rows = &plan.selected_global_rows;
+        let spike_idx =
+            rerun::local_indices(live, rows).map_err(|e| ToolError::Failed(e.to_string()))?;
+        let mut p = Proposal::new(
+            Source::Agent,
+            Action::Split {
+                cluster: donor,
+                spike_idx,
+            },
+            args["confidence"].as_f64().unwrap_or(1.) as f32,
+            vec![
+                format!("Rehome {} core spikes from {donor} into {dest}", rows.len()),
+                "Atomic batch: use rerun::accept_rerun".into(),
+            ],
+            json!({"action":"rerun_rehome","plan":plan,"evidence":evidence,
+                "provenance":[format!("Sorrel[LLM:{}]",actor_name(&env.agent())),"Sorrel[Algo:rerun+rehome]"]}),
+        );
+        // The ordinary UI's single-action split acceptor must fail closed:
+        // a move has a two-unit basis and cannot be accepted as just a split.
+        p.basis = Some(format!(
+            "rehome:{}:{}",
+            plan.basis.donor_basis, plan.basis.dest_basis
+        ));
+        return queue(host, env, p);
     }
     let args = &args;
     let agent = env.agent();
@@ -787,6 +1144,11 @@ where
                     "the human set agents to propose-only: re-home requires a direct or human edit",
                 )
             }
+            "refractory" if args.as_object().is_some_and(|o| !o.is_empty()) => {
+                return fail(
+                    "the human set agents to propose-only: refractory settings cannot be modified",
+                )
+            }
             "remove_duplicates" | "tag" | "undo" | "save" | "export_phy" => {
                 return fail("the human set agents to propose-only: use propose")
             }
@@ -803,6 +1165,7 @@ where
                 *host.read().refractory()
             } else {
                 let mut s = host.write();
+                refuse_if_propose_only(host)?;
                 let mut p = *s.refractory();
                 for (key, value) in args {
                     let field = match key.as_str() {
@@ -840,7 +1203,20 @@ where
             if !tags.iter().any(|t| t == "src:agent") {
                 tags.push("src:agent".into());
             }
-            ok(env.mine(host.apply(agent, CurationCommand::Tag { cluster, tags })?))
+            let event = host
+                .apply_built(agent, |s| {
+                    refuse_if_propose_only(host)?;
+                    for tag in s.tags(cluster) {
+                        if (tag == "notsplit" || tag.starts_with("notmerge:"))
+                            && !tags.contains(tag)
+                        {
+                            bail!("only a human may remove {tag}");
+                        }
+                    }
+                    Ok(Some(CurationCommand::Tag { cluster, tags }))
+                })?
+                .context("no tag command")?;
+            ok(env.mine(event))
         }
         "relabel" => {
             let cluster = check(&host.read(), arg_u32(args, "cluster")?)?;
@@ -890,6 +1266,9 @@ where
             }
             let Args { donor, config } = serde_json::from_value(args.clone())
                 .map_err(|e| ToolError::Failed(format!("invalid re-home arguments: {e}")))?;
+            if config.allow_notmerge_override {
+                return fail("notmerge overrides are human-only");
+            }
             let snapshot = {
                 let session = host.read();
                 capture_with_labels(&session, donor, &config, |label| {
@@ -936,6 +1315,8 @@ where
                     "re-home plan does not match a recommendation issued by rehome_candidates for this session",
                 );
             }
+            rerun::feedback(&host.read(), &basis, selected_global_rows.len())
+                .map_err(|e| ToolError::Failed(e.to_string()))?;
             let plan = RehomeCommitPlan {
                 basis,
                 selected_global_rows,
@@ -997,12 +1378,9 @@ where
         "rules_apply" => rules_apply(host, env, args)?,
         "decide" => decide(host, env, args)?,
         "save" => {
-            save_session(
-                &mut host.write(),
-                env.save_dir,
-                env.reseal_on_save,
-                &env.label_str,
-            )?;
+            let mut s = host.write();
+            refuse_if_propose_only(host)?;
+            save_session(&mut s, env.save_dir, env.reseal_on_save, &env.label_str)?;
             text(json!({"ok": true, "save_dir": env.save_dir.display().to_string()}))
         }
         #[cfg(feature = "phy-export")]
@@ -1015,7 +1393,9 @@ where
                 .get("copy_raw")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            crate::phy_export::export_phy(&host.read(), Path::new(out), copy_raw, &env.label_str)?;
+            let s = host.read();
+            refuse_if_propose_only(host)?;
+            crate::phy_export::export_phy(&s, Path::new(out), copy_raw, &env.label_str)?;
             text(json!({"ok": true, "out": out}))
         }
         "propose" => {
@@ -1050,6 +1430,17 @@ where
         }
         _ => {
             let session = host.read();
+            // Version alone returns to its old value after undo/checkout.
+            let epoch = (
+                session.metrics_version(),
+                session.journal().n_records(),
+                host.publication_seq(),
+                session.head(),
+            );
+            if env.plot_epoch != Some(epoch) {
+                env.plot_cuts.clear();
+                env.plot_epoch = Some(epoch);
+            }
             return call_read(
                 &session,
                 env,
@@ -1526,6 +1917,22 @@ fn decision<P: DataProvider>(
     handles: &crate::evaluate::Handles,
     item: &Value,
 ) -> Result<(Proposal, Option<String>), String> {
+    if let Some(fields) = item.as_object() {
+        if let Some(key) = fields.keys().find(|k| {
+            !matches!(
+                k.as_str(),
+                "target" | "action" | "confidence" | "reasons" | "note"
+            )
+        }) {
+            return Err(format!("unknown decision field {key}"));
+        }
+        if fields.get("note").is_some_and(|n| !n.is_string()) {
+            return Err("note must be a string".into());
+        }
+        if !fields.contains_key("reasons") {
+            return Err("missing reasons; use [] if none".into());
+        }
+    }
     let get = |i: usize, key: &str| match item {
         Value::Array(a) => a.get(i).cloned(),
         o => o.get(key).cloned(),
@@ -1582,6 +1989,9 @@ fn decision<P: DataProvider>(
             args["action"] = json!("relabel");
             args["label"] = json!(label);
         }
+    }
+    if let Some(ref text) = note {
+        args["note"] = json!(text);
     }
     let p = parse_proposal(session, &args).map_err(err_msg)?;
     Ok((p, note))
@@ -1800,7 +2210,8 @@ where
             let (unit, merges) = unit_evidence(&doc, uid);
             text(json!({"unit": unit, "merges": merges, "tags": session.tags(c)}))
         }
-        "brief" => {
+        "brief" | "brief_stats" => {
+            let rules = active_rules(env.save_dir, &env.rules).unwrap_or_default();
             let opts = BriefOpts {
                 level: args
                     .get("level")
@@ -1815,9 +2226,7 @@ where
                     .get("budget")
                     .and_then(Value::as_u64)
                     .map(|b| b as usize),
-                extra: active_rules(env.save_dir, &env.rules)
-                    .map(|r| r.thresholds())
-                    .unwrap_or_default(),
+                extra: rules.thresholds(),
             };
             refresh_handles(session, env);
             let version = session.metrics_version();
@@ -1827,12 +2236,23 @@ where
             let (Some((_, rows)), Some((_, merges, splits))) = (&env.qc, &env.suggest) else {
                 return fail("brief caches missing");
             };
-            let relations = match opts.level >= 3 {
+            let relations = match opts.level >= 3 || name == "brief_stats" {
                 true => env
                     .handles
                     .relations(session, merges, opts.clusters.as_deref()),
                 false => Vec::new(),
             };
+            if name == "brief_stats" {
+                return Ok(text(json!(crate::brief::BriefCompressionStats::measure(
+                    session,
+                    rows,
+                    (merges, splits),
+                    &relations,
+                    &env.label_str,
+                    env.save_dir,
+                    &rules
+                ))));
+            }
             let brief = render_brief(
                 session,
                 rows,
@@ -1843,6 +2263,17 @@ where
                 env.save_dir,
                 &opts,
             );
+            if env.plots_enabled() && !relations.is_empty() {
+                for id in brief
+                    .lines()
+                    .filter_map(|line| line.split_whitespace().next())
+                    .filter(|id| id.starts_with('s') && id.contains('.'))
+                {
+                    env.plot_cuts
+                        .entry(id.to_owned())
+                        .or_insert(Cut::Membership);
+                }
+            }
             json!([{"type": "text", "text": brief}])
         }
         "rules_eval" => {
@@ -1886,6 +2317,13 @@ where
             let (comps, splits): (Vec<_>, Vec<_>) = (env.handles.relations(session, merges, None))
                 .into_iter()
                 .partition(|r| r.handle.starts_with('m'));
+            if env.plots_enabled() {
+                for r in splits.iter().take(20) {
+                    env.plot_cuts
+                        .entry(r.handle.clone())
+                        .or_insert(Cut::Membership);
+                }
+            }
             text(json!({
                 "components": comps.into_iter().take(20).collect::<Vec<_>>(),
                 "splits": splits.into_iter().take(20).collect::<Vec<_>>(),
@@ -1915,10 +2353,14 @@ where
             json!([{"type": "text", "text": line}])
         }
         "probe" => {
-            use crate::probe::{parse, run, Query, GRAMMAR, MAX_QUERIES};
+            use crate::probe::{parse, run_tracked, Query, GRAMMAR, MAX_QUERIES};
             let qs: Vec<&str> = match args.get("q") {
                 Some(Value::String(s)) => vec![s.as_str()],
-                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| ToolError::Failed("probe queries must all be strings".into()))?,
                 _ => {
                     return fail(format!(
                         "probe takes {{q: string | [string, ..]}}\n{GRAMMAR}"
@@ -1929,6 +2371,31 @@ where
                 return fail(format!("probe takes 1..={MAX_QUERIES} queries"));
             }
             let parsed: Vec<_> = qs.iter().map(|q| parse(q)).collect();
+            let plots = env.plots_enabled();
+            if let Some(plot) = parsed.iter().find_map(|p| match p {
+                Ok(Query::Plot(plot)) => Some(plot),
+                _ => None,
+            }) {
+                if !plots {
+                    return fail("image probes disabled (text-only); use waveform, acg or eval");
+                }
+                if qs.len() != 1 {
+                    return fail("send one plot per probe call");
+                }
+                let cut = match plot {
+                    Plot::Split(h) => *env.plot_cuts.get(h).ok_or_else(|| {
+                        ToolError::Failed(format!(
+                            "stale handle {h}; request a split on the current journal head"
+                        ))
+                    })?,
+                    _ => Cut::Membership,
+                };
+                let (caption, png) =
+                    crate::probe::render_plot(session, &env.handles, plot, cut, env.plot_config)
+                        .map_err(ToolError::Failed)?;
+                return Ok(json!([{"type":"text","text":caption.to_string()},
+                    {"type":"image","mimeType":"image/png","data":base64(&png)}]));
+            }
             sync_thresholds(env);
             if parsed
                 .iter()
@@ -1941,7 +2408,25 @@ where
             let mut bad = false;
             for (q, p) in qs.iter().zip(parsed) {
                 bad |= p.is_err();
-                let a = p.and_then(|p| run(session, &mut env.handles, merges, positions, &p));
+                let a = p.and_then(|p| {
+                    run_tracked(
+                        session,
+                        &mut env.handles,
+                        merges,
+                        positions,
+                        &p,
+                        |id, cut| {
+                            if plots {
+                                env.plot_cuts.insert(id.to_owned(), cut);
+                            }
+                        },
+                    )
+                });
+                if qs.len() == 1 {
+                    if let Err(e) = &a {
+                        return fail(format!("{e}\n{GRAMMAR}"));
+                    }
+                }
                 let a = a.unwrap_or_else(|e| format!("error: {e}"));
                 out += &format!("> {q}\n{a}\n");
             }
@@ -1973,6 +2458,7 @@ where
             // TODO(lead): the k-means / outlier proposers (p2-stats) join
             // `rank_split_candidates`; their `method` field arrives with them.
             refresh_handles(session, env);
+            let plots = env.plots_enabled();
             let Some((_, _, splits)) = &env.suggest else {
                 return fail("suggest cache missing");
             };
@@ -1991,6 +2477,11 @@ where
                         part_stats(amps, (0..n).filter(|i| !minor.contains(i))),
                     ]);
                     if let Some((handle, line)) = env.handles.split_for(session, c) {
+                        if plots {
+                            env.plot_cuts
+                                .entry(handle.clone())
+                                .or_insert(Cut::Membership);
+                        }
                         v["handle"] = json!(handle);
                         v["eval"] = json!(line);
                     }
@@ -4862,5 +5353,44 @@ mod tests {
         assert_ne!(h.read().version(), v);
         run(8, "undo", json!({}));
         assert_eq!(h.read().version(), v, "rules_apply reverted by one undo");
+    }
+
+    #[test]
+    fn propose_only_blocks_refractory_mutation_and_preserves_decide_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let h = SessionHost::new(mock_session(d.path()));
+        let mut e = Env::new(d.path(), false, label);
+        h.set_policy(AgentPolicy::ProposeOnly);
+        let mut run = |id, name, args| handle_line(&h, &mut e, &call(id, name, args)).unwrap();
+        // Reading refractory settings remains allowed under ProposeOnly.
+        let read_r = run(1, "refractory", json!({}));
+        assert_eq!(read_r["result"]["isError"], false, "{read_r}");
+        let mv_before = h.read().metrics_version();
+        // Mutating refractory settings under ProposeOnly must be refused so
+        // queued rerun proposals cannot be invalidated.
+        let mut_r = run(2, "refractory", json!({"fixed_ms": 30.0}));
+        assert_eq!(mut_r["result"]["isError"], true, "{mut_r}");
+        assert_eq!(h.read().metrics_version(), mv_before);
+        // decide with a note under ProposeOnly preserves the note in the queued
+        // proposal so human acceptance applies it identically to Direct mode.
+        let dec_r = run(
+            3,
+            "decide",
+            json!({"decisions": [[0, "good", 0.9, ["clean"], "verified good unit"]]}),
+        );
+        assert_eq!(dec_r["result"]["isError"], false, "{dec_r}");
+        let props = h.proposals();
+        assert_eq!(props.len(), 1);
+        let cmds = props[0].to_commands(&h.read());
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CurationCommand::Note {
+                    cluster: ClusterId(0),
+                    text,
+                } if text == "verified good unit"
+            )),
+            "proposal acceptance must reconstruct Note command: {cmds:?}"
+        );
     }
 }

@@ -149,12 +149,32 @@ impl Proposal {
         }
     }
 
+    /// True when this proposal was queued by MCP `propose_rerun` and must be
+    /// accepted atomically via [`crate::rerun::apply_rerun_proposal`].
+    pub fn is_rerun_rehome(&self) -> bool {
+        self.args.get("action").and_then(Value::as_str) == Some("rerun_rehome")
+    }
+
+    /// Destination cluster of a `rerun_rehome` proposal, if present.
+    pub fn rerun_destination(&self) -> Option<ClusterId> {
+        self.is_rerun_rehome()
+            .then(|| self.args.pointer("/plan/basis/destination")?.as_u64())
+            .flatten()
+            .and_then(|id| u32::try_from(id).ok())
+            .map(ClusterId)
+    }
+
     /// Clusters the proposal touches, target first.
     pub fn clusters(&self) -> Vec<ClusterId> {
         match &self.action {
-            Action::Relabel { cluster, .. }
-            | Action::Split { cluster, .. }
-            | Action::Accept { cluster } => vec![*cluster],
+            Action::Relabel { cluster, .. } | Action::Accept { cluster } => vec![*cluster],
+            Action::Split { cluster, .. } => {
+                if let Some(dest) = self.rerun_destination().filter(|d| d != cluster) {
+                    vec![*cluster, dest]
+                } else {
+                    vec![*cluster]
+                }
+            }
             Action::Merge { clusters } => clusters.clone(),
         }
     }
@@ -199,6 +219,15 @@ impl Proposal {
             }),
             Action::Accept { .. } => {}
         }
+        if let (Some(text), Some(&cluster)) = (
+            self.args.get("note").and_then(Value::as_str),
+            self.clusters().first(),
+        ) {
+            out.push(CurationCommand::Note {
+                cluster,
+                text: text.to_owned(),
+            });
+        }
         out
     }
 
@@ -221,6 +250,7 @@ impl Proposal {
                     })
                     .collect()
             }
+            Action::Split { .. } if self.is_rerun_rehome() => Vec::new(),
             Action::Split { cluster, .. } => {
                 let mut tags = session.tags(*cluster).to_vec();
                 add_tag(&mut tags, "notsplit");

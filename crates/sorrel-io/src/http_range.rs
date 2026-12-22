@@ -5,13 +5,16 @@ use lru::LruCache;
 use std::io::Read;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::http::{Response, StatusCode};
 use url::{Position, Url};
 
 const BLOCK: u64 = 256 * 1024;
-const RUN: u64 = 8 * BLOCK;
+const RUN: u64 = 8 * 1024 * 1024;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 8192;
 
 pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -305,26 +308,52 @@ impl Source {
 
 // The ID is unique to an Object within this cache. Its source identity can
 // only be set once, and every fill must match that identity, ETag and size.
-type Blocks = LruCache<(usize, u64), Vec<u8>>;
+struct Blocks {
+    entries: LruCache<(usize, u64), Box<[u8]>>,
+    bytes: usize,
+    limit: usize,
+}
 
-#[derive(Clone)]
-pub(crate) struct Cache(Arc<Mutex<Blocks>>);
-
-impl Cache {
-    pub fn new() -> Self {
-        // Every entry is at most BLOCK bytes, including short tail blocks.
-        Self(Arc::new(Mutex::new(LruCache::new(
-            NonZeroUsize::new(256).unwrap(),
-        ))))
+impl Blocks {
+    fn put(&mut self, key: (usize, u64), block: &[u8]) {
+        if let Some((_, old)) = self.entries.push(key, block.into()) {
+            self.bytes -= old.len();
+        }
+        self.bytes += block.len();
+        while self.bytes > self.limit {
+            let (_, old) = self.entries.pop_lru().expect("nonempty byte cache");
+            self.bytes -= old.len();
+        }
     }
 }
 
-#[derive(Default)]
-struct Sequential {
-    last: Option<(u64, u64)>,
-    generation: u64,
-    runs: u8,
-    working: bool,
+#[derive(Clone)]
+pub(crate) struct Cache {
+    blocks: Arc<Mutex<Blocks>>,
+    gap: u64,
+}
+
+impl Cache {
+    pub fn new() -> Self {
+        // Per-store, so every key in a Zarr listing shares one memory budget.
+        let gap = std::env::var("SORREL_HTTP_COALESCE_GAP_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64 * 1024);
+        Self::with_budget(gap, CACHE_BYTES)
+    }
+
+    pub(crate) fn with_budget(gap: u64, limit: usize) -> Self {
+        assert!(limit >= BLOCK as usize);
+        Self {
+            blocks: Arc::new(Mutex::new(Blocks {
+                entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
+                limit,
+                bytes: 0,
+            })),
+            gap: gap.min(RUN),
+        }
+    }
 }
 
 pub(crate) struct Object {
@@ -336,7 +365,7 @@ pub(crate) struct Object {
     // ponytail: serialize misses for one object to dedupe overlap; independent
     // objects run in parallel. Use per-run locks if concurrent HDF5 I/O matters.
     source: Mutex<Source>,
-    sequential: Mutex<Sequential>,
+    last_end: Mutex<Option<u64>>,
 }
 
 impl Object {
@@ -358,21 +387,67 @@ impl Object {
             id,
             cache,
             source: Mutex::new(source),
-            sequential: Mutex::default(),
+            last_end: Mutex::default(),
         }
     }
 
     fn fill(&self, source: &mut Source, start: u64, end: u64) -> Result<()> {
         let (data, _, _) = source.fetch(start, end - 1, Some(self.size), Some(&self.etag))?;
-        let mut cache = self.cache.0.lock().unwrap();
+        self.store_blocks(start, &data);
+        Ok(())
+    }
+
+    pub(crate) fn prime_if_md5_matches(&self, bytes: &[u8]) {
+        if self.size == bytes.len() as u64 && self.etag == format!("\"{:x}\"", md5::compute(bytes))
+        {
+            self.store_blocks(0, bytes);
+        }
+    }
+
+    fn store_blocks(&self, start: u64, data: &[u8]) {
+        let mut cache = self.cache.blocks.lock().unwrap();
         for (i, block) in data.chunks(BLOCK as usize).enumerate() {
-            cache.put((self.id, start + i as u64 * BLOCK), block.to_vec());
+            cache.put((self.id, start + i as u64 * BLOCK), block);
+        }
+    }
+
+    // Merge logical half-open ranges *before* rounding to cache blocks. A
+    // gap equal to the threshold is included. Only coalesce within one pin.
+    pub(crate) fn prefetch(&self, ranges: &mut [Range<u64>]) -> Result<()> {
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut pending = 0..0;
+        let mut budget = self.cache.blocks.lock().unwrap().limit as u64 / 2;
+        for r in ranges.iter().filter(|r| !r.is_empty()) {
+            ensure!(r.end <= self.size, "prefetch exceeds EOF");
+            if pending.is_empty() {
+                pending = r.clone();
+            } else if r.start.saturating_sub(pending.end) <= self.cache.gap {
+                pending.end = pending.end.max(r.end);
+            } else {
+                if !self.warm(pending, &mut budget)? {
+                    return Ok(());
+                }
+                pending = r.clone();
+            }
+        }
+        if !pending.is_empty() {
+            self.warm(pending, &mut budget)?;
         }
         Ok(())
     }
 
+    fn warm(&self, range: Range<u64>, budget: &mut u64) -> Result<bool> {
+        let blocks = range.end.div_ceil(BLOCK) - range.start / BLOCK;
+        if blocks > *budget / BLOCK {
+            return Ok(false);
+        }
+        *budget -= blocks * BLOCK;
+        self.read_blocks(range.start, range.end, None, 0)?;
+        Ok(true)
+    }
+
     pub fn read_uninit(
-        self: &Arc<Self>,
+        &self,
         offset: u64,
         buf: &mut [MaybeUninit<u8>],
         readahead: bool,
@@ -388,97 +463,72 @@ impl Object {
         if buf.is_empty() {
             return Ok(());
         }
-        let mut sequential = false;
-        if readahead {
-            let mut seq = self.sequential.lock().unwrap();
-            sequential = seq
-                .last
-                .is_some_and(|(a, b)| offset >= a && offset <= b && end > b);
-            if !sequential && seq.last != Some((offset, end)) {
-                seq.generation += 1;
-                seq.runs = 0;
+        // Scalar VFD callbacks cannot look at the next B-tree node. Include
+        // nearby bytes on a miss, growing only for a forward stream. Unlike a
+        // background GET this cannot queue a seek behind speculative I/O.
+        let ahead = if readahead {
+            let last = self.last_end.lock().unwrap().replace(end);
+            if last.is_some_and(|p| offset >= p && offset - p <= self.cache.gap) {
+                4 * BLOCK
+            } else {
+                self.cache.gap
             }
-            seq.last = Some((offset, end));
-        }
+        } else {
+            0
+        };
+        self.read_blocks(offset, end, Some(buf), ahead)
+    }
+
+    fn read_blocks(
+        &self,
+        offset: u64,
+        end: u64,
+        mut buf: Option<&mut [MaybeUninit<u8>]>,
+        ahead: u64,
+    ) -> Result<()> {
         let mut pos = offset;
-        let mut hit = true;
         while pos < end {
             let start = pos / BLOCK * BLOCK;
-            let mut cache = self.cache.0.lock().unwrap();
-            if let Some(block) = cache.get(&(self.id, start)) {
+            let mut cache = self.cache.blocks.lock().unwrap();
+            if let Some(block) = cache.entries.get(&(self.id, start)) {
                 let stop = end.min(start + block.len() as u64);
-                let dest = &mut buf[(pos - offset) as usize..(stop - offset) as usize];
-                let src = &block[(pos - start) as usize..(stop - start) as usize];
-                // MaybeUninit<u8> has the layout of u8; the slices have the
-                // same length and the HDF5/output buffer cannot alias the cache.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), dest.as_mut_ptr().cast(), src.len())
-                };
+                if let Some(buf) = buf.as_deref_mut() {
+                    let dest = &mut buf[(pos - offset) as usize..(stop - offset) as usize];
+                    let src = &block[(pos - start) as usize..(stop - start) as usize];
+                    // MaybeUninit<u8> has the layout of u8; the slices have the
+                    // same length and the HDF5/output buffer cannot alias the cache.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            dest.as_mut_ptr().cast(),
+                            src.len(),
+                        )
+                    };
+                }
                 pos = stop;
             } else {
                 drop(cache);
                 let mut source = self.source.lock().unwrap();
-                let cache = self.cache.0.lock().unwrap();
-                if cache.contains(&(self.id, start)) {
+                let cache = self.cache.blocks.lock().unwrap();
+                if cache.entries.contains(&(self.id, start)) {
                     continue;
                 }
                 let limit = end
+                    .saturating_add(ahead)
                     .div_ceil(BLOCK)
                     .saturating_mul(BLOCK)
+                    .min(start.saturating_add((cache.limit as u64 / BLOCK) * BLOCK))
                     .min(start.saturating_add(RUN))
                     .min(self.size);
                 let stop = (start.saturating_add(BLOCK)..limit)
                     .step_by(BLOCK as usize)
-                    .find(|&p| cache.contains(&(self.id, p)))
+                    .find(|&p| cache.entries.contains(&(self.id, p)))
                     .unwrap_or(limit);
                 drop(cache);
                 self.fill(&mut source, start, stop)?;
-                hit = false;
             }
         }
-        if sequential && hit {
-            self.readahead(end);
-        }
         Ok(())
-    }
-
-    fn readahead(self: &Arc<Self>, end: u64) {
-        let start = end.div_ceil(BLOCK).saturating_mul(BLOCK);
-        if start >= self.size {
-            return;
-        }
-        let mut seq = self.sequential.lock().unwrap();
-        if seq.working || seq.runs >= 2 || self.cache.0.lock().unwrap().contains(&(self.id, start))
-        {
-            return;
-        }
-        seq.working = true;
-        seq.runs += 1;
-        let generation = seq.generation;
-        let weak = Arc::downgrade(self);
-        if std::thread::Builder::new()
-            .name("sorrel-range".into())
-            .spawn(move || {
-                if let Some(this) = weak.upgrade() {
-                    // Do not queue behind demand I/O. A seek invalidates queued
-                    // work; an HTTP request already sent may finish within timeout.
-                    if let Ok(mut source) = this.source.try_lock() {
-                        let current = this.sequential.lock().unwrap().generation == generation;
-                        if current && !this.cache.0.lock().unwrap().contains(&(this.id, start)) {
-                            let _ = this.fill(
-                                &mut source,
-                                start,
-                                start.saturating_add(BLOCK).min(this.size),
-                            );
-                        }
-                    }
-                    this.sequential.lock().unwrap().working = false;
-                }
-            })
-            .is_err()
-        {
-            seq.working = false;
-        }
     }
 }
 

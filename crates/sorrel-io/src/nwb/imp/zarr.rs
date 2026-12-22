@@ -1,17 +1,22 @@
 use super::SampleType;
+use crate::nwb::zarr_json::normalize;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{fs, ops::Range, path::Path, sync::Arc};
 use zarrs::array::{Array, Element, ElementOwned};
 use zarrs::array_subset::ArraySubset;
-use zarrs::config::MetadataRetrieveVersion;
 use zarrs::filesystem::FilesystemStore;
 use zarrs::group::Group as ZarrGroup;
-use zarrs::metadata::{v2::DataTypeMetadataV2, ArrayMetadata};
+use zarrs::metadata::{
+    v2::{ArrayMetadataV2, DataTypeMetadataV2, GroupMetadataV2},
+    ArrayMetadata, GroupMetadata,
+};
 use zarrs::storage::{ReadableListableStorage, ReadableListableStorageTraits, StoreKey};
 
 #[path = "zarr/blosc.rs"]
 mod blosc;
+#[path = "zarr/filters.rs"]
+mod filters;
 
 type Store = dyn ReadableListableStorageTraits;
 
@@ -36,6 +41,7 @@ pub(super) fn open(path: &Path) -> Result<Group> {
             ensure!(meta.is_file(), ".zmetadata is not a regular file");
             verify_consolidated_metadata(
                 &fs::read(&consolidated).context("read .zmetadata")?,
+                |_| Ok(()),
                 |compare| {
                     fn walk(
                         root: &Path,
@@ -84,18 +90,22 @@ pub(super) fn open_remote(root: Arc<crate::dandi::ZarrStore>) -> Result<Group> {
         .get(&StoreKey::new(".zmetadata")?)
         .context("read .zmetadata")?
     {
-        verify_consolidated_metadata(&data, |compare| {
-            for key in store.list().context("list Zarr keys for .zmetadata")? {
-                let name = key.as_str();
-                if is_metadata(name.rsplit('/').next()) {
-                    let data = store
-                        .get(&key)?
-                        .with_context(|| format!("Zarr metadata {name} disappeared"))?;
-                    compare(name, &data)?;
+        verify_consolidated_metadata(
+            &data,
+            |metadata| root.prime_metadata(metadata),
+            |compare| {
+                for key in store.list().context("list Zarr keys for .zmetadata")? {
+                    let name = key.as_str();
+                    if is_metadata(name.rsplit('/').next()) {
+                        let data = store
+                            .get(&key)?
+                            .with_context(|| format!("Zarr metadata {name} disappeared"))?;
+                        compare(name, &data)?;
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
     Group::open(store, Root::Remote(root), "/")
 }
@@ -108,9 +118,11 @@ type CompareMetadata<'a> = dyn FnMut(&str, &[u8]) -> Result<()> + 'a;
 
 fn verify_consolidated_metadata(
     data: &[u8],
+    prime: impl FnOnce(&serde_json::Map<String, Value>) -> Result<()>,
     visit: impl FnOnce(&mut CompareMetadata<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut consolidated: Value = serde_json::from_slice(data).context("parse .zmetadata")?;
+    let mut consolidated: Value =
+        serde_json::from_slice(&normalize(data)).context("parse .zmetadata")?;
     ensure!(
         consolidated["zarr_consolidated_format"] == 1,
         "unsupported .zmetadata zarr_consolidated_format"
@@ -118,6 +130,7 @@ fn verify_consolidated_metadata(
     let metadata = consolidated["metadata"]
         .as_object_mut()
         .context("expected a metadata object in .zmetadata")?;
+    prime(metadata)?;
 
     // Enumerate real keys rather than resolving paths supplied by .zmetadata.
     // Compare only metadata contents, never chunks.
@@ -125,8 +138,8 @@ fn verify_consolidated_metadata(
         let expected = metadata
             .remove(name)
             .with_context(|| format!("Zarr metadata key {name} is missing from .zmetadata"))?;
-        let actual: Value =
-            serde_json::from_slice(bytes).with_context(|| format!("parse Zarr metadata {name}"))?;
+        let actual: Value = serde_json::from_slice(&normalize(bytes))
+            .with_context(|| format!("parse Zarr metadata {name}"))?;
         ensure!(
             actual == expected,
             "Zarr metadata key {name} disagrees with .zmetadata"
@@ -149,10 +162,59 @@ enum Root {
 
 pub(in crate::nwb::imp) struct Group(ZarrGroup<Store>, Root);
 
+fn node_metadata(store: &Store, path: &str, name: &str) -> Result<Value> {
+    let prefix = path.trim_start_matches('/');
+    let key = |file: &str| {
+        StoreKey::new(if prefix.is_empty() {
+            file.to_owned()
+        } else {
+            format!("{prefix}/{file}")
+        })
+    };
+    let Some(bytes) = store.get(&key(name)?)? else {
+        ensure!(
+            store.size_key(&key("zarr.json")?)?.is_none(),
+            "unsupported Zarr v3 node {path} (zarr.json); export as Zarr v2"
+        );
+        bail!("missing Zarr v2 {name} for {path}");
+    };
+    let meta: Value = serde_json::from_slice(&normalize(&bytes))
+        .with_context(|| format!("parse {name} for {path}"))?;
+    check_version(&meta, path)?;
+    Ok(meta)
+}
+
+fn check_version(meta: &Value, path: &str) -> Result<()> {
+    ensure!(
+        meta["zarr_format"] != 3,
+        "unsupported Zarr v3 node {path}; export as Zarr v2"
+    );
+    ensure!(
+        meta["zarr_format"] == 2,
+        "invalid Zarr format {} at {path}; expected v2",
+        meta["zarr_format"]
+    );
+    Ok(())
+}
+
+fn attributes(store: &Store, key: &StoreKey) -> Result<serde_json::Map<String, Value>> {
+    match store.get(key)? {
+        None => Ok(Default::default()),
+        Some(bytes) => serde_json::from_slice(&normalize(&bytes))
+            .with_context(|| format!("parse Zarr metadata {key}")),
+    }
+}
+
 impl Group {
     fn open(store: ReadableListableStorage, root: Root, path: &str) -> Result<Self> {
+        let mut meta: GroupMetadataV2 =
+            serde_json::from_value(node_metadata(&*store, path, ".zgroup")?)?;
+        let key = StoreKey::new(
+            format!("{}/.zattrs", path.trim_end_matches('/')).trim_start_matches('/'),
+        )?;
+        meta.attributes = attributes(&*store, &key)?;
         Ok(Self(
-            ZarrGroup::open_opt(store, path, &MetadataRetrieveVersion::V2)?,
+            ZarrGroup::new_with_metadata(store, path, GroupMetadata::V2(meta))?,
             root,
         ))
     }
@@ -302,10 +364,9 @@ impl Group {
                 store.get(&key(".zgroup")?)?.is_none(),
                 "ambiguous Zarr node {path}: both .zarray and .zgroup"
             );
-            ensure!(
-                serde_json::from_slice::<Value>(&meta)?["zarr_format"] == 2,
-                "invalid Zarr array metadata for {path}"
-            );
+            let meta = serde_json::from_slice(&normalize(&meta))
+                .with_context(|| format!("parse .zarray for {path}"))?;
+            check_version(&meta, &path)?;
             return Ok(None);
         }
         self.open_group(&path).map(Some)
@@ -314,12 +375,7 @@ impl Group {
     pub fn open_dataset(&self, path: &str, spec: bool) -> Result<Dataset> {
         let store = self.0.storage();
         let key = |name| StoreKey::new(format!("{}/{name}", &path[1..]));
-        let meta = store
-            .get(&key(".zarray")?)?
-            .with_context(|| format!("missing Zarr v2 array metadata for {path}"))?;
-        let meta: Value =
-            serde_json::from_slice(&meta).with_context(|| format!("parse .zarray for {path}"))?;
-        ensure!(meta["zarr_format"] == 2, "expected Zarr v2 array at {path}");
+        let mut meta = node_metadata(&*store, path, ".zarray")?;
         ensure!(
             meta["order"] == "C",
             "unsupported Zarr order {} for array {path}; expected C",
@@ -331,19 +387,8 @@ impl Group {
                 "unsupported Zarr dimension_separator {separator} for array {path}"
             );
         }
-        // zarrs would invent a default for an undefined v2 fill value.
-        ensure!(
-            !meta["fill_value"].is_null(),
-            "undefined Zarr fill_value for array {path}"
-        );
-        let compressor = &meta["compressor"];
-        if !compressor.is_null() {
-            ensure!(
-                matches!(compressor["id"].as_str(), Some("blosc" | "zlib" | "gzip")),
-                "unsupported Zarr compressor {} for array {path}",
-                compressor["id"]
-            );
-        }
+        let undefined_fill = meta["fill_value"].is_null();
+        let attrs_key = key(".zattrs")?;
         let filters = match &meta["filters"] {
             Value::Null => &[][..],
             Value::Array(filters) => filters.as_slice(),
@@ -357,30 +402,32 @@ impl Group {
             && meta["dtype"] == "|O"
             && meta["shape"] == serde_json::json!([1])
             && meta["chunks"] == serde_json::json!([1])
-            && compressor.is_null();
+            && meta["compressor"].is_null();
         let data = if json_spec {
             Data::JsonString {
                 store,
                 key: key("0")?,
             }
         } else {
-            // These object encodings are needed for strings (e.g. the NWB
-            // epoch), not numeric filters. Never deserialize pickle.
-            if let [filter, ..] = filters {
-                ensure!(
-                    filters.len() == 1
-                        && meta["dtype"] == "|O"
-                        && (filter == &serde_json::json!({"id":"vlen-utf8"})
-                            || filter == &serde_json::json!({"id":"vlen-bytes"})),
-                    "unsupported Zarr filters {} for array {path}",
-                    meta["filters"]
-                );
+            filters::prepare(&mut meta).with_context(|| {
+                format!(
+                    "Zarr array {path} (dtype {}): filters {} compressor {}",
+                    meta["dtype"], meta["filters"], meta["compressor"]
+                )
+            })?;
+            if undefined_fill {
+                // zarrs requires a concrete fill. Check chunk presence on each
+                // read so this internal placeholder can never become data.
+                meta["fill_value"] = 0.into();
             }
-            Data::Array(Box::new(Array::open_opt(
-                store,
-                path,
-                &MetadataRetrieveVersion::V2,
-            )?))
+            let dtype = meta["dtype"].to_string();
+            let mut array: ArrayMetadataV2 = serde_json::from_value(meta)
+                .with_context(|| format!("invalid .zarray at {path} (dtype {dtype})"))?;
+            array.attributes = attributes(&*store, &attrs_key)?;
+            Data::Array(Box::new(
+                Array::new_with_metadata(store, path, ArrayMetadata::V2(array))
+                    .with_context(|| format!("open Zarr array {path} (dtype {dtype})"))?,
+            ))
         };
         let shape = match &data {
             Data::Array(array) => array
@@ -393,7 +440,8 @@ impl Group {
         Ok(Dataset {
             data,
             shape,
-            attrs_key: key(".zattrs")?,
+            attrs_key,
+            undefined_fill,
         })
     }
 }
@@ -430,6 +478,7 @@ pub(in crate::nwb::imp) struct Dataset {
     data: Data,
     shape: Vec<usize>,
     attrs_key: StoreKey,
+    undefined_fill: bool,
 }
 
 pub(in crate::nwb::imp) trait Number:
@@ -478,6 +527,7 @@ impl Dataset {
                 .storage()
                 .get(&self.attrs_key)?
                 .context("missing Zarr .zattrs")?;
+            let raw = normalize(&raw);
             let attrs: std::collections::HashMap<String, &serde_json::value::RawValue> =
                 serde_json::from_slice(&raw)?;
             let token = attrs.get(name).context("missing raw Zarr attribute")?.get();
@@ -528,11 +578,32 @@ impl Dataset {
             )* };
         }
         numeric_types!(find_type);
-        bail!("unsupported Zarr sample datatype {}", a.data_type())
+        bail!(
+            "unsupported Zarr sample datatype {} at {}",
+            a.data_type(),
+            a.path()
+        )
+    }
+
+    fn check_fill(&self, array: &Array<Store>, subset: &ArraySubset) -> Result<()> {
+        if self.undefined_fill {
+            let chunks = array
+                .chunks_in_array_subset(subset)?
+                .context("missing v2 chunk grid")?;
+            for index in chunks.indices() {
+                let key = array.chunk_key(&index);
+                ensure!(
+                    array.storage().size_key(&key)?.is_some(),
+                    "missing Zarr chunk {key} with undefined fill_value"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn read<T: Number>(&self, subset: &ArraySubset) -> Result<Vec<T>> {
         let a = self.array()?;
+        self.check_fill(a, subset)?;
         if T::validate_data_type(a.data_type()).is_ok() {
             return Ok(a.retrieve_array_subset_elements::<T>(subset)?);
         }
@@ -584,6 +655,9 @@ impl Dataset {
     }
 
     pub fn strings(&self) -> Result<Vec<String>> {
+        if let Data::Array(a) = &self.data {
+            self.check_fill(a, &a.subset_all())?;
+        }
         match &self.data {
             Data::Array(a) if Vec::<u8>::validate_data_type(a.data_type()).is_ok() => a
                 .retrieve_array_subset_elements::<Vec<u8>>(&a.subset_all())?

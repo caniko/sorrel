@@ -35,6 +35,10 @@ pub struct JanusTrace {
     pub footprints: Vec<(ClusterId, Vec<TraceVertex>)>,
     /// Full-resolution sum of squared view residuals (µV²), even if hidden.
     pub residual_energy: f64,
+    /// Full-resolution input samples per channel, before LTTB.
+    pub samples: u32,
+    /// True only when the entire live grouped CMR chain succeeded on wgpu.
+    pub gpu_cmr: bool,
 }
 
 fn reference(samples: &mut [f32], cmr: &mut GroupedCmr, gpu: &mut Option<&GpuCmr>) {
@@ -158,6 +162,8 @@ pub fn build_janus_trace<P: DataProvider>(
             .map_err(|e| e.to_string())?;
         }
     }
+    tile.samples = (stop - start) as u32;
+    tile.gpu_cmr = request.cmr && gpu.is_some();
     tile.signal = vertices(&signal, 0);
     if request.model {
         tile.model = vertices(&model, 0);

@@ -6,6 +6,12 @@
 //! like on a ranker handle.
 
 #[cfg(feature = "native")]
+#[path = "probe_plot.rs"]
+mod probe_plot;
+#[cfg(feature = "native")]
+pub(crate) use probe_plot::{render_plot, Cut, PlotConfig};
+
+#[cfg(feature = "native")]
 use crate::brief::ACG_EDGES;
 #[cfg(feature = "native")]
 use crate::cache::correlograms::{ccg_or_compute, cluster_acg};
@@ -43,6 +49,7 @@ pub const GRAMMAR: &str = "probe grammar (ms for acg/ccg, seconds for window/epo
   waveform C   (current-membership raw snippets, bounded; DC subtraction only)
   window C T0 T1
   epochs C
+  plot C | plot-split s<C>.<k> | plot-merge A B   (one query, image-enabled servers only)
   split C by=amp|time|pc|kmeans|core|robust|axis [at=X]   (axis lists up to 30 alternative PC/amplitude mixture handles; no at=; other methods give one handle)
   eval merge A B ..   |   eval s<C>.<k>   |   eval m<k>";
 
@@ -61,11 +68,19 @@ pub enum By {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum Plot {
+    Unit(u32),
+    Split(String),
+    Merge(u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Query {
     Acg { c: u32, win: f32, bin: f32 },
     Ccg { a: u32, b: u32, win: f32, bin: f32 },
     Compare { a: u32, b: u32 },
     Waveform { c: u32 },
+    Plot(Plot),
     Window { c: u32, t0: f32, t1: f32 },
     Epochs { c: u32 },
     Split { c: u32, by: By, at: Option<f64> },
@@ -105,12 +120,35 @@ pub fn parse(q: &str) -> Result<Query, String> {
     let opt = |key: &str| value(key).map(|v| num(v, key)).transpose();
     let span = || -> Result<(f32, f32), String> {
         let (win, bin) = (opt("win")?.unwrap_or(50.0), opt("bin")?.unwrap_or(1.0));
-        match win > 0.0 && bin > 0.0 && bin <= win {
+        match win > 0.0 && bin > 0.0 && bin <= win && win <= 10_000.0 && win / bin <= 4096.0 {
             true => Ok((win, bin)),
-            false => Err("need 0 < bin <= win".into()),
+            false => Err("need 0 < bin <= win <= 10000 ms and win/bin <= 4096".into()),
         }
     };
     match op {
+        "plot" => {
+            want(1, &[])?;
+            Ok(Query::Plot(Plot::Unit(id(pos[0])?)))
+        }
+        "plot-merge" => {
+            want(2, &[])?;
+            let (a, b) = (id(pos[0])?, id(pos[1])?);
+            if a == b {
+                return Err("plot-merge requires two distinct units".into());
+            }
+            Ok(Query::Plot(Plot::Merge(a, b)))
+        }
+        "plot-split" => {
+            want(1, &[])?;
+            let valid = pos[0]
+                .strip_prefix('s')
+                .and_then(|h| h.split_once('.'))
+                .is_some_and(|(c, k)| id(c).is_ok() && k.parse::<u32>().is_ok_and(|n| n > 0));
+            if !valid {
+                return Err("plot-split needs a split handle, e.g. s12.1".into());
+            }
+            Ok(Query::Plot(Plot::Split(pos[0].into())))
+        }
         "acg" => {
             want(1, &["win", "bin"])?;
             let (win, bin) = span()?;
@@ -256,10 +294,25 @@ pub fn run<P: DataProvider>(
     positions: Option<&[[f32; 2]]>,
     q: &Query,
 ) -> Result<String, String> {
+    run_tracked(session, handles, merges, positions, q, |_, _| {})
+}
+
+/// Keep unrounded cut coordinates alongside the handle, never parse a rendered
+/// (and intentionally quantised) answer to recreate a decision boundary.
+#[cfg(feature = "native")]
+pub(crate) fn run_tracked<P: DataProvider>(
+    session: &Session<P>,
+    handles: &mut Handles,
+    merges: &[MergeCandidate],
+    positions: Option<&[[f32; 2]]>,
+    q: &Query,
+    mut issued: impl FnMut(&str, Cut),
+) -> Result<String, String> {
     let sr = session.provider.sample_rate().max(1.0);
     let times = |c| session.spike_times(c);
     let samples = |ms: f32| (ms * sr / 1000.0).round() as u32;
     match q {
+        Query::Plot(_) => Err("plots require an image-enabled MCP connection".into()),
         Query::Acg { c, win, bin } => {
             let c = cl(session, *c)?;
             let times = times(c);
@@ -383,7 +436,7 @@ pub fn run<P: DataProvider>(
         Query::Split { c, by, at } => {
             let c = cl(session, *c)?;
             if *by == By::Axis {
-                return axis_handles(session, c, handles);
+                return axis_handles(session, c, handles, issued);
             }
             let (minor, method, bic, used) = split_minor(session, c, *by, *at)?;
             let n = times(c).len();
@@ -395,6 +448,13 @@ pub fn run<P: DataProvider>(
             }
             let id = handles.add_split(session, c, minor, method, f32::NAN, bic);
             let line = handles.line(session, &id, &[])?;
+            let cut = match (*by, at, used) {
+                (By::Time, _, Some(t)) => Cut::Time(t),
+                (By::Amp, Some(a), _) => Cut::Amplitude(*a),
+                (By::Pc, _, Some(x)) => Cut::Pc(None, x),
+                _ => Cut::Membership,
+            };
+            issued(&id, cut);
             Ok(match used {
                 Some(x) if *by == By::Time => format!("{line} [at {x}]"),
                 Some(x) => format!("{line} [at {}]", qn(x as f32)),
@@ -421,6 +481,7 @@ fn axis_handles<P: DataProvider>(
     session: &Session<P>,
     c: ClusterId,
     handles: &mut Handles,
+    mut issued: impl FnMut(&str, Cut),
 ) -> Result<String, String> {
     let globals = cluster_globals(session, c);
     let nodes = crate::axis_split::axis_candidates(session, c, &globals);
@@ -446,6 +507,12 @@ fn axis_handles<P: DataProvider>(
             f32::NAN,
             minor.bic_gain as f32,
         );
+        let at = f64::from(minor.at);
+        let cut = match minor.feature.strip_prefix("pc_whitened_") {
+            Some(j) => Cut::Pc(Some(j.parse().map_err(|_| "invalid PC coordinate")?), at),
+            None => Cut::Amplitude(at),
+        };
+        issued(&id, cut);
         // Listing alternatives does not compute 30 CCGs/counterfactuals. The
         // reviewer can eval any handle it actually considers. No raw indices.
         lines.push(format!("{id} axis {} at {} moved_above {}: remaining/moved {}/{} rpc {}/{} bic {} (alternative, not a label)",

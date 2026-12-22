@@ -51,8 +51,8 @@ unsafe extern "C" fn sorrel_range_read(
         // HDF5 supplies a writable, non-null buffer of `size` bytes. Use
         // MaybeUninit because HDF5 needn't have initialized it beforehand.
         let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast(), size) };
-        unsafe { Arc::increment_strong_count(object) };
-        let object = unsafe { Arc::from_raw(object) };
+        // The open VFD owns a strong reference throughout this callback.
+        let object = unsafe { &*object };
         match object.read_uninit(addr, bytes, true) {
             Ok(()) => 0,
             Err(error) => {

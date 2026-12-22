@@ -216,6 +216,9 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
         let Some(cmd) = build(&s)? else {
             return Ok(None);
         };
+        if matches!(actor, Actor::Agent { .. }) && self.policy() == AgentPolicy::ProposeOnly {
+            anyhow::bail!("the human switched to propose-only; nothing applied");
+        }
         let undone = if matches!(cmd, CurationCommand::Undo) {
             s.head()
         } else {
@@ -281,6 +284,9 @@ impl<P: DataProvider + ApplyPhyLabel> SessionHost<P> {
     /// The event lists the clusters of the edits the head move crossed.
     pub fn checkout(&self, actor: Actor, node: Option<u64>) -> Result<HostEvent> {
         let mut s = self.write();
+        if matches!(actor, Actor::Agent { .. }) && self.policy() == AgentPolicy::ProposeOnly {
+            anyhow::bail!("the human switched to propose-only; nothing applied");
+        }
         let (n_before, old) = (s.n_clusters(), s.head());
         // Ids the old branch's splits allocated, before it is unwound.
         let left = s
@@ -921,5 +927,36 @@ mod tests {
         let back = second.proposals();
         assert_eq!(back.len(), 1, "only the undecided one, once");
         assert_eq!((back[0].id, back[0].basis.clone()), (split_id, basis));
+    }
+
+    /// An agent edit that passed an outer Direct check and waited on the
+    /// session write lock must still be refused once the human flips to
+    /// ProposeOnly before the write lock is released.
+    #[test]
+    fn in_flight_agent_apply_is_refused_after_policy_switches_to_propose_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = std::sync::Arc::new(host(dir.path()));
+        let guard = h.write();
+        let h2 = std::sync::Arc::clone(&h);
+        let handle = std::thread::spawn(move || {
+            h2.apply(
+                Actor::Agent {
+                    client: "bot".into(),
+                },
+                CurationCommand::Relabel {
+                    cluster: ClusterId(0),
+                    op: PhyLabelOp::SetGood,
+                },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.set_policy(AgentPolicy::ProposeOnly);
+        drop(guard);
+        let res = handle.join().unwrap();
+        assert!(
+            res.is_err(),
+            "in-flight agent apply must be refused under ProposeOnly"
+        );
+        assert_eq!(h.read().label(ClusterId(0)), Some(0));
     }
 }

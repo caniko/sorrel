@@ -19,7 +19,7 @@ use crate::brush::{ccg_cut_button, BrushSource, Brushes, SpikeBrush, SpikeBrushK
 use crate::jobs::{JobCtx, Memo};
 use crate::layout::ViewAction;
 use crate::prefs::{CcgBinInspectMode, CcgParams};
-use crate::theme::{contrast_text, selection_colour, Theme};
+use crate::theme::{contrast_text, Theme};
 use crate::views::{
     axes, blend, fill_height, grid_colour, int_ticks, param_bar_with_trailing, AxisOpts, TICK_PX,
     X_STRIP, Y_GUTTER,
@@ -1182,6 +1182,7 @@ pub fn correlogram_grid_view<P: DataProvider>(
         ui.ctx().request_repaint();
     }
     let Some(data) = data else {
+        crate::profile::view_pending();
         ui.horizontal(|ui| {
             ui.spinner();
             ui.weak("computing correlograms in the background…");
@@ -1189,6 +1190,7 @@ pub fn correlogram_grid_view<P: DataProvider>(
         return;
     };
     if cache.pending() {
+        crate::profile::view_pending();
         ui.spinner();
     }
     let n = shown.len();
@@ -1216,7 +1218,24 @@ pub fn correlogram_grid_view<P: DataProvider>(
     let header_h = 22.0;
     let pane_w = ui.available_width().max(MIN_CELL);
     let pane_h = fill_height(ui);
-    let dw = ((pane_w - gaps - Y_GUTTER) / n as f32).max(MIN_CELL);
+    let header_width = shown
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let suffix = if i >= n_real { " (ghost)" } else { "" };
+            let name = format!("c{c}{suffix}");
+            ui.painter()
+                .layout_no_wrap(
+                    format!("{name}×{name}"),
+                    egui::FontId::proportional(TICK_PX),
+                    theme.text,
+                )
+                .size()
+                .x
+                + 18.0
+        })
+        .fold(MIN_CELL, f32::max);
+    let dw = ((pane_w - gaps - Y_GUTTER) / n as f32).max(header_width);
     let dh = ((pane_h - gaps - X_STRIP) / n as f32 - header_h).max(MIN_CELL - header_h);
     let total = egui::vec2(
         dw * n as f32 + Y_GUTTER + gaps,
@@ -1353,7 +1372,7 @@ fn grid<P: DataProvider>(
     }
     let active = cache.pinned.or(cache.hover_preview);
     let mut tip = None;
-    let ghost_grey = Color32::from_gray(if theme.dark { 130 } else { 150 });
+    let candidate = crate::theme::candidate(theme.dark);
     let name = |c: ClusterId, i: usize| {
         if i >= n_real {
             format!("c{c} (ghost)")
@@ -1374,10 +1393,10 @@ fn grid<P: DataProvider>(
                 |baselines| baselines[ri][ci].unwrap_or(0.0),
             );
             let y_top = y_top(max_count, global_max, baseline, p.uniform);
-            let colour = if ri >= n_real {
-                ghost_grey
+            let colour = if ri >= n_real || ci >= n_real {
+                candidate
             } else {
-                selection_colour(ri)
+                crate::theme::plot_colour(ri, theme.dark)
             };
 
             // Header strip: label chip, plus a sparse note when it fits.
@@ -1426,8 +1445,8 @@ fn grid<P: DataProvider>(
                 axes_rect,
                 (-ext, ext),
                 if left_col { (0.0, y_top) } else { (0.0, 0.0) },
-                "ms",
-                "",
+                "lag (ms)",
+                "count",
                 theme,
                 AxisOpts {
                     grid: true,

@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 mod check;
 pub mod cmr;
+pub mod completion;
 pub mod filter;
 pub mod matched_filter;
 pub mod snippets;
@@ -45,12 +46,17 @@ impl GpuContext {
     /// blocks until it's ready. Used by tests and CLI tools that don't have
     /// an existing render context handy.
     pub fn headless() -> Result<Self, GpuInitError> {
+        Self::headless_with_adapter().map(|(ctx, _)| ctx)
+    }
+
+    /// Keep the exact adapter for offscreen rendering and benchmark metadata.
+    pub fn headless_with_adapter() -> Result<(Self, wgpu::Adapter), GpuInitError> {
         pollster::block_on(Self::headless_async())
     }
 
     /// Honours the same `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and
     /// `WGPU_POWER_PREF` overrides eframe applies to the GUI.
-    async fn headless_async() -> Result<Self, GpuInitError> {
+    async fn headless_async() -> Result<(Self, wgpu::Adapter), GpuInitError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::PRIMARY;
         descriptor.flags = instance_flags();
@@ -67,7 +73,7 @@ impl GpuContext {
                 .await
                 .map_err(|_| GpuInitError::NoAdapter)?,
         };
-        Self::from_adapter(&adapter).await
+        Ok((Self::from_adapter(&adapter).await?, adapter))
     }
 
     /// Open a device on `adapter` with everything it supports, so

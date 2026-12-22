@@ -57,6 +57,7 @@ pub mod rehome;
 pub mod report;
 #[cfg(feature = "native")]
 pub mod rerun;
+pub mod rescue_calibration;
 #[cfg(feature = "native")]
 pub mod robust_cleanup;
 #[cfg(feature = "native")]
@@ -71,6 +72,8 @@ pub mod spike_depth;
 #[cfg(feature = "native")]
 pub mod suggest;
 pub mod synthetic;
+#[cfg(feature = "native")]
+pub mod telemetry;
 
 pub use blind::{provenance, Provenance};
 #[cfg(feature = "native")]
@@ -121,6 +124,9 @@ pub use qc_export::{export_qc, write_qc_json, write_qc_tsv};
 pub use quality_ext::{cluster_quality, compute_isolation};
 #[cfg(feature = "native")]
 pub use report::{render_cluster_svgs, render_report, write_report, ClusterSvgs, ReportFilter};
+pub use rescue_calibration::{
+    CalibrationMode, DirectPcBasisOwned, PcPrediction, RescuePcCalibrator,
+};
 #[cfg(feature = "native")]
 pub use rules::{apply_rules, Rule, RuleSet};
 #[cfg(feature = "native")]

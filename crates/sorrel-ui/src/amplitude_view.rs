@@ -146,11 +146,19 @@ struct AmpKey {
     shanks: Vec<u32>,
     /// Raw type with every spike, and the peak channel to read it on.
     full: Option<u32>,
+    /// Always sample the proposed local rows, even between stride positions.
+    proposal: Option<(ClusterId, Arc<std::collections::HashSet<u32>>)>,
     /// phy `toggle_spike_reorder`.
     reorder: bool,
 }
 
 impl AmpKey {
+    fn proposed(&self, cluster: ClusterId, local: u32) -> bool {
+        self.proposal
+            .as_ref()
+            .is_some_and(|(c, ids)| *c == cluster && ids.contains(&local))
+    }
+
     /// Same clusters, session version, and displayed coordinate settings;
     /// allows only the sample-to-full transition in Raw mode.
     fn same_axes(&self, other: &Self) -> bool {
@@ -196,7 +204,7 @@ pub struct AmplitudeViewState {
     /// generation)`, plus the upload generation they were built under.
     vertices: Option<(VertexKey, u64, Vertices)>,
     /// A proposed split shown before it is applied (local indices).
-    preview: Option<(ClusterId, std::collections::HashSet<u32>)>,
+    preview: Option<(ClusterId, Arc<std::collections::HashSet<u32>>)>,
     preview_gen: u64,
     vertices_gen: u64,
     pz: crate::panzoom::PanZoom,
@@ -226,7 +234,7 @@ impl AmplitudeViewState {
     /// Highlight a proposed split (`(cluster, local spike indices)` as in
     /// `CurationCommand::Split`) until it is cleared with `None`.
     pub fn set_split_preview(&mut self, preview: Option<(ClusterId, Vec<u32>)>) {
-        self.preview = preview.map(|(c, idx)| (c, idx.into_iter().collect()));
+        self.preview = preview.map(|(c, idx)| (c, Arc::new(idx.into_iter().collect())));
         self.preview_gen += 1;
     }
 
@@ -337,6 +345,14 @@ pub fn amplitude_view<P: DataProvider>(
             "({})",
             crate::settings::hint(ui.ctx(), "amplitudes.next")
         ));
+        if let Some((c, members)) = &state.preview {
+            if selection.contains(c) {
+                ui.colored_label(
+                    crate::theme::candidate(theme.dark),
+                    format!("Proposed split · c{} · {} spikes", c.0, members.len()),
+                );
+            }
+        }
     });
     if model.is_some() {
         ui.horizontal_wrapped(|ui| {
@@ -367,6 +383,7 @@ pub fn amplitude_view<P: DataProvider>(
         },
         reorder,
         full: None,
+        proposal: if raw { state.preview.clone() } else { None },
     };
     if state
         .pending_split
@@ -388,6 +405,7 @@ pub fn amplitude_view<P: DataProvider>(
         .cloned();
 
     if current.is_none() {
+        crate::profile::view_pending();
         ui.spinner();
     }
     let hint = match (state.lasso.is_active(), state.can_split()) {
@@ -415,7 +433,7 @@ pub fn amplitude_view<P: DataProvider>(
         set
     } else {
         state.colour = PointColour::Cluster;
-        current.clone().or_else(|| state.memo.last().cloned())?
+        current.clone()?
     };
     if set.points.iter().all(|p| p.slot == BACKGROUND) {
         ui.label(match state.kind {
@@ -446,11 +464,12 @@ pub fn amplitude_view<P: DataProvider>(
     let y = set.range;
     let (x, y) = state.pz.apply(x, y);
     let axis = match (model.is_some(), state.kind) {
-        (true, AmpKind::Template) => "amplitude_rel (relative)".into(),
-        (true, AmpKind::Raw) => "peak-to-peak (µV)".into(),
-        _ => format!("amplitude ({})", state.kind.label()),
+        (_, AmpKind::Template) => "rel.",
+        (true, AmpKind::Raw) => "µV",
+        (false, AmpKind::Raw) => "a.u.",
+        (_, AmpKind::Feature | AmpKind::TemplateFeature) => "a.u.",
     };
-    draw_axes_grid(&painter, plot, x, y, "time (s)", &axis, &theme);
+    draw_axes_grid(&painter, plot, x, y, "time (s)", axis, &theme);
 
     let dark = ui.visuals().dark_mode;
     if current.is_some() && !reorder && model.is_none() {
@@ -470,7 +489,11 @@ pub fn amplitude_view<P: DataProvider>(
                     session.provider.sample_rate(),
                 )
             });
-            let colour = selection_colour(slot).gamma_multiply(if dark { 0.46 } else { 0.55 });
+            let colour = crate::theme::plot_colour(slot, dark).gamma_multiply(if dark {
+                0.46
+            } else {
+                0.55
+            });
             for e in epochs
                 .iter()
                 .skip(1)
@@ -491,10 +514,9 @@ pub fn amplitude_view<P: DataProvider>(
         state.colour,
     );
     if !matches!(&state.vertices, Some((k, ..)) if *k == key) {
-        let preview = state
-            .preview
-            .as_ref()
-            .and_then(|(c, idx)| Some((selection.iter().position(|s| s == c)? as u16, idx)));
+        let preview = state.preview.as_ref().and_then(|(c, idx)| {
+            Some((selection.iter().position(|s| s == c)? as u16, idx.as_ref()))
+        });
         state.vertices_gen += 1;
         let v = vertices(
             &set,
@@ -529,6 +551,7 @@ pub fn amplitude_view<P: DataProvider>(
             egui::pos2(rect.right(), data.bottom()),
         ),
         y,
+        dark,
     );
 
     let to_screen = |p: [f32; 2]| {
@@ -749,18 +772,15 @@ fn vertices(
             let color = if p.slot == BACKGROUND {
                 pack_rgba(grey, grey, grey, a(110)?)
             } else if previewed(p) {
-                if dark {
-                    pack_rgba(255, 255, 255, a(240)?)
-                } else {
-                    pack_rgba(20, 20, 20, a(240)?)
-                }
+                let c = crate::theme::candidate(dark);
+                pack_rgba(c.r(), c.g(), c.b(), a(255)?)
             } else if threshold.is_some_and(|th| p.a < th) {
                 pack_rgba(255, 140, 0, a(230)?)
             } else {
                 let c = match (&set.fits, colour) {
                     (Some(fits), PointColour::Version) => version_colour(fits.tags[i].0),
                     (Some(fits), PointColour::Flags) => flag_colour(fits.tags[i].1),
-                    _ => selection_colour(p.slot as usize),
+                    _ => crate::theme::plot_colour(p.slot as usize, dark),
                 };
                 pack_rgba(c.r(), c.g(), c.b(), a(220)?)
             };
@@ -773,7 +793,7 @@ fn vertices(
 }
 
 /// One horizontal amplitude histogram per selected cluster, overlaid.
-fn histograms(painter: &egui::Painter, set: &AmpSet, rect: Rect, y: (f32, f32)) {
+fn histograms(painter: &egui::Painter, set: &AmpSet, rect: Rect, y: (f32, f32), dark: bool) {
     const BINS: usize = 50;
     // Ordered, so overlapping histograms always draw the same way round.
     let mut per: std::collections::BTreeMap<u16, [u32; BINS]> = Default::default();
@@ -785,7 +805,7 @@ fn histograms(painter: &egui::Painter, set: &AmpSet, rect: Rect, y: (f32, f32)) 
     }
     for (slot, bins) in per {
         let max = *bins.iter().max().unwrap_or(&1).max(&1) as f32;
-        let colour = selection_colour(slot as usize);
+        let colour = crate::theme::plot_colour(slot as usize, dark);
         let pts: Vec<Pos2> = bins
             .iter()
             .enumerate()
@@ -852,7 +872,9 @@ fn compute<P: DataProvider>(s: &Session<P>, key: &AmpKey, cancel: &AtomicBool) -
             Some(&slot) => {
                 let local = counters[slot as usize];
                 counters[slot as usize] += 1;
-                if (local as usize).is_multiple_of(keep_every[slot as usize]) {
+                if (local as usize).is_multiple_of(keep_every[slot as usize])
+                    || key.proposed(*c, local)
+                {
                     picked.push((g as u32, local, slot));
                 }
             }
@@ -953,7 +975,9 @@ fn model_amplitudes<P: DataProvider>(
     let rows = |cluster| {
         let rows = s.cluster_index().global_indices(cluster);
         let step = if full { 1 } else { (rows.len() / N_RAW).max(1) };
-        rows.iter().enumerate().step_by(step)
+        rows.iter().enumerate().filter(move |(local, _)| {
+            local.is_multiple_of(step) || key.proposed(cluster, *local as u32)
+        })
     };
     // Same channel rule as classical Raw: largest summed peak-to-peak on
     // the primary cluster. A full split reuses the displayed channel.
@@ -1115,6 +1139,31 @@ fn raw_amplitudes<P: DataProvider>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_preview_includes_proposed_rows_between_stride_positions() {
+        let (session, _dir) = crate::waveform_view::stored_test::session(2 * N_RAW);
+        let key = AmpKey {
+            selection: vec![ClusterId(0)],
+            version: session.version(),
+            kind: AmpKind::Raw,
+            feature: None,
+            cfg: TracePreproc::Off,
+            shanks: Vec::new(),
+            full: None,
+            proposal: Some((ClusterId(0), Arc::new([1, 3].into_iter().collect()))),
+            reorder: false,
+        };
+        let set = compute(&session, &key, &AtomicBool::new(false));
+        assert_eq!(
+            set.points
+                .iter()
+                .filter(|p| p.local % 2 == 1)
+                .map(|p| (p.local, p.a))
+                .collect::<Vec<_>>(),
+            [(1, 3.), (3, 7.)]
+        );
+    }
 
     #[test]
     fn raw_amplitudes_use_the_stored_window_and_ignore_preprocessing() {

@@ -93,20 +93,44 @@ pub fn build_trace_vertices_cfg_shanked<P: DataProvider>(
     cfg: TracePreproc,
     shanks: &[u32],
 ) -> Vec<TraceVertex> {
+    build_trace_with_backend(
+        session,
+        start,
+        len,
+        target_points_per_channel,
+        cfg,
+        None,
+        shanks,
+    )
+    .0
+}
+
+/// Return the vertices, whether the entire filter chain ran on wgpu, and
+/// the actual input sample count per channel (even for short reads).
+pub fn build_trace_with_backend<P: DataProvider>(
+    session: &Session<P>,
+    start: SampleIndex,
+    len: u32,
+    target_points_per_channel: usize,
+    cfg: TracePreproc,
+    gpu: Option<&GpuTracePreproc>,
+    shanks: &[u32],
+) -> (Vec<TraceVertex>, bool, u32) {
     let provider = &session.provider;
     let slice = provider.trace(start, len);
     let nc = slice.n_channels as usize;
     if nc == 0 || slice.samples.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false, 0);
     }
 
+    let samples = (slice.samples.len() / nc) as u32;
     let x_step = 1.0f32 / provider.sample_rate();
     let x_origin = start.as_f32() * x_step;
     let cap = target_points_per_channel * nc;
 
     if cfg.is_off() {
         // Fast path: dispatch on the native dtype, do no preprocessing.
-        return match slice.samples.borrow() {
+        let vertices = match slice.samples.borrow() {
             TraceSamples::I16(s) => {
                 lttb_per_channel(s, nc, target_points_per_channel, x_origin, x_step, cap)
             }
@@ -135,12 +159,24 @@ pub fn build_trace_vertices_cfg_shanked<P: DataProvider>(
                 lttb_per_channel(&v, nc, target_points_per_channel, x_origin, x_step, cap)
             }
         };
+        return (vertices, false, samples);
     }
 
     // Slow path: convert to f32, run CMR + per-channel HP, then LTTB.
     let mut buf = slice.samples.to_f32_centred();
-    apply_preproc_cpu(&mut buf, nc, cfg, provider.sample_rate(), shanks);
-    lttb_per_channel(&buf, nc, target_points_per_channel, x_origin, x_step, cap)
+    let sr = provider.sample_rate();
+    let gpu = gpu.filter(|_| !cfg.has_cmr() || shanks.is_empty());
+    let accelerated =
+        gpu.is_some_and(|g| g.apply_shanked(&mut buf, slice.n_channels, cfg, sr, shanks));
+    if !accelerated {
+        if gpu.is_some() {
+            // A failed HP pass can follow successful CMR: retry the original input.
+            buf = slice.samples.to_f32_centred();
+        }
+        apply_preproc_cpu(&mut buf, nc, cfg, sr, shanks);
+    }
+    let vertices = lttb_per_channel(&buf, nc, target_points_per_channel, x_origin, x_step, cap);
+    (vertices, accelerated, samples)
 }
 
 /// GPU-accelerated counterpart of [`build_trace_vertices_cfg`].
@@ -180,30 +216,16 @@ pub fn build_trace_vertices_gpu_shanked<P: DataProvider>(
     gpu: &GpuTracePreproc,
     shanks: &[u32],
 ) -> Vec<TraceVertex> {
-    let provider = &session.provider;
-    let slice = provider.trace(start, len);
-    let nc = slice.n_channels as usize;
-    if nc == 0 || slice.samples.is_empty() {
-        return Vec::new();
-    }
-
-    let x_step = 1.0f32 / provider.sample_rate();
-    let x_origin = start.as_f32() * x_step;
-    let cap = target_points_per_channel * nc;
-
-    if cfg.is_off() {
-        // Same fast path as CPU: skip preprocessing entirely.
-        return build_trace_vertices_cfg(session, start, len, target_points_per_channel, cfg);
-    }
-
-    let mut buf = slice.samples.to_f32_centred();
-    let sr = provider.sample_rate();
-    if !gpu.apply_shanked(&mut buf, slice.n_channels, cfg, sr, shanks) {
-        // GPU returned an error — finish on CPU so the user still sees the
-        // trace.
-        apply_preproc_cpu(&mut buf, nc, cfg, sr, shanks);
-    }
-    lttb_per_channel(&buf, nc, target_points_per_channel, x_origin, x_step, cap)
+    build_trace_with_backend(
+        session,
+        start,
+        len,
+        target_points_per_channel,
+        cfg,
+        Some(gpu),
+        shanks,
+    )
+    .0
 }
 
 /// Reusable GPU preprocessor for trace windows. Owns one CMR pipeline and

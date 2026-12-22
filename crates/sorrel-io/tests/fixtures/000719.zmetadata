@@ -1,0 +1,46 @@
+{
+    "metadata": {
+        ".zattrs": {
+            "namespace": "core",
+            "neurodata_type": "NWBFile",
+            "nwb_version": "2.6.0",
+            "object_id": "ef216af1-2b6e-45d5-98ce-687394b5a132"
+        },
+        ".zgroup": {"zarr_format": 2},
+        "acquisition/.zgroup": {"zarr_format": 2},
+        "acquisition/data_00000_AD0/.zgroup": {"zarr_format": 2},
+        "acquisition/data_00000_AD0/data/.zarray": {
+            "chunks": [8192],
+            "compressor": {"blocksize": 0, "clevel": 5, "cname": "lz4", "id": "blosc", "shuffle": 1},
+            "dtype": "<f4",
+            "fill_value": 0.0,
+            "filters": [{"elementsize": 4, "id": "shuffle"}, {"id": "zlib", "level": 3}],
+            "order": "C",
+            "shape": [161000],
+            "zarr_format": 2
+        },
+        "acquisition/data_00000_AD0/data/.zattrs": {
+            "conversion": 9.999999960041972e-13,
+            "offset": 0.0,
+            "resolution": NaN,
+            "unit": "amperes",
+            "zarr_dtype": "float32"
+        },
+        "acquisition/data_00000_AD0/starting_time/.zarray": {
+            "chunks": [1],
+            "compressor": {"blocksize": 0, "clevel": 5, "cname": "lz4", "id": "blosc", "shuffle": 1},
+            "dtype": "<f8",
+            "fill_value": 0.0,
+            "filters": null,
+            "order": "C",
+            "shape": [1],
+            "zarr_format": 2
+        },
+        "acquisition/data_00000_AD0/starting_time/.zattrs": {
+            "rate": 200000.0,
+            "unit": "seconds",
+            "zarr_dtype": "scalar"
+        }
+    },
+    "zarr_consolidated_format": 1
+}
