@@ -2,10 +2,15 @@
   description = "Sorrel — spike-sorting curation GUI";
 
   inputs = {
-    harbor-rs.url = "git+https://github.com/caniko/harbor-rs.git?ref=trunk&rev=3017b628b3a0603c2ebf7347a46951e8457ad414";
+    harbor-rs.url = "github:caniko/harbor-rs/d43ae828e6c33744f744b1d84df8e632c6cee4a9";
+    harbor-rs-cross-macos = {
+      url = "github:caniko/harbor-rs/d43ae828e6c33744f744b1d84df8e632c6cee4a9?dir=cross-macos";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.harbor-rs.follows = "harbor-rs";
+    };
 
     # Pinned SDK used by harbor-rs's reproducible osxcross builder.
-    harbor-macos-sdk-pin.url = "git+https://github.com/caniko/harbor-macos-sdk-pin.git?ref=trunk";
+    harbor-macos-sdk-pin.url = "github:caniko/harbor-macos-sdk-pin/01e236479cc01242a8d86dc66322b89302962af9";
 
     nix-appimage = {
       url = "github:ralismark/nix-appimage";
@@ -14,41 +19,35 @@
 
     nixpkgs.follows = "harbor-rs/nixpkgs";
     rust-overlay.follows = "harbor-rs/rust-overlay";
-    flake-utils.url = "github:numtide/flake-utils";
-    # harbor-rs keeps these in its dev partition, out of its public inputs.
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    git-hooks = {
-      url = "github:cachix/git-hooks.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    flake-parts.follows = "harbor-rs/flake-parts";
 
-    spikeinterface.url = "github:caniko/spikeinterface/feat/nix-flake-harbor-py-lupin";
+    spikeinterface = {
+      url = "github:caniko/spikeinterface/feat/nix-flake-harbor-py-lupin";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Static project-site generator for the landing page (built via crane below).
     plinth = {
-      url = "git+https://github.com/caniko/plinth.git?ref=trunk&rev=450e426a1cb9111f8ef7c93af08e7a0205beb972";
+      url = "github:caniko/plinth/633bf7780bd09c1feb3cc675ec0ddc6c225827a9";
       flake = false;
     };
   };
 
-  outputs = {
+  outputs = inputs @ {
     self,
     nixpkgs,
     harbor-rs,
+    harbor-rs-cross-macos,
     harbor-macos-sdk-pin,
     nix-appimage,
-    flake-utils,
+    flake-parts,
     rust-overlay,
-    treefmt-nix,
-    git-hooks,
     plinth,
     spikeinterface,
     ...
-  }:
-    {
+  }: let
+    supportedSystems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
+    flakeOutputs = {
       homeManagerModules.default = import ./nix/hm-module.nix self;
 
       # This is the sole simit project configuration source.  Keep CI and
@@ -311,8 +310,9 @@
           gui_exes = ["sorrelw.exe"];
         };
       };
-    }
-    // flake-utils.lib.eachSystem ["x86_64-linux" "aarch64-linux" "aarch64-darwin"] (system: let
+    };
+
+    mkCommon = system: let
       pkgs = import nixpkgs {
         inherit system;
         overlays = [(import rust-overlay)];
@@ -323,7 +323,7 @@
         toolchainProfile = "nightly";
       };
       inherit (toolchain) craneLib rustToolchain;
-      cross = harbor-rs.lib.mkCross {
+      cross = harbor-rs-cross-macos.lib.mkCross {
         inherit pkgs system;
         macosSdkStorePath = harbor-macos-sdk-pin.storePath;
         macosSdkOutputHash = harbor-macos-sdk-pin.outputHash;
@@ -362,16 +362,6 @@
           || pkgs.lib.hasInfix "/tests/snapshots/" path
           || pkgs.lib.hasInfix "/release/fixtures/" path;
       };
-      treefmtEval = treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix {rustfmtPackage = rustToolchain;});
-      pre-commit-check = git-hooks.lib.${system}.run {
-        src = ./.;
-        hooks = import ./nix/pre-commit.nix {
-          inherit pkgs;
-          treefmtWrapper = treefmtEval.config.build.wrapper;
-          inherit rustToolchain;
-        };
-      };
-
       deps = import ./nix/deps.nix {inherit pkgs;};
 
       rustPackages = import ./nix/rust-packages.nix {
@@ -433,7 +423,10 @@
             # aarch64 winpthreads does not build with clang (winver.h). The
             # headers are arch-neutral, so borrow the x64 package's.
             # CMake links compiler probes; GNU ld on the build host cannot link PE/ARM64.
-            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld";
+            # cc-rs/cmake-rs pass --target=aarch64-pc-windows-gnu, but clang 21's
+            # resource-root only ships per-target runtime libs under aarch64-w64-windows-gnu.
+            CFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
+            CXXFLAGS_aarch64_pc_windows_gnullvm = "-I${cross.winpthreads}/include -fuse-ld=lld --target=aarch64-w64-windows-gnu";
             doCheck = false;
           };
           darwin-aarch64 =
@@ -496,7 +489,7 @@
       portable = import ./nix/portable.nix {
         inherit pkgs craneLib src;
         version = sorrelVersion;
-        appimageRuntime = nix-appimage.packages.${system}.appimage-runtimes.appimage-type2-runtime;
+        appimageRuntime = nix-appimage.appimage-runtimes.${system}.appimage-type2-runtime;
       };
       sorrelAppImage = portable.sorrel-appimage;
 
@@ -547,122 +540,217 @@
       inherit (siteOutputs) website docs site;
       sorters = import ./nix/sorters.nix {inherit pkgs system spikeinterface;};
     in {
-      packages =
-        {
-          default = sorrel;
-          inherit sorrel website docs site;
-          landing-widget = landingWidget;
-          sorrel-relay = sorrelRelay;
-          cargo-config = cargoConfig.configPath;
-          release-smoke = releaseSmoke;
-        }
-        // crossSorrelPackages
-        // crossSorrelPyPackages
-        // sorters.packages
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux portable
-        # Compatibility alias for configs that selected the former HDF5 build.
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {sorrelHdf5 = sorrel;}
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          release-bundle = import ./nix/release.nix {
-            inherit pkgs harbor-rs;
-            version = sorrelVersion;
-            packages = self.packages.${system};
-          };
-          # What release/smoke-windows.ps1 runs on a windows runner: the release
-          # binary and the Windows wheel, from the release derivations.
-          sorrel-windows-smoke = let
-            wheel = self.packages.${system}.release-bundle.wheels.windows;
-          in
-            pkgs.runCommand "sorrel-windows-smoke-${sorrelVersion}" {} ''
+      inherit
+        pkgs
+        craneLib
+        rustToolchain
+        cross
+        cargoConfig
+        src
+        testSrc
+        deps
+        sorrel
+        sorrelRelay
+        commonArgs
+        cargoArtifacts
+        sorrelVersion
+        crossSorrelPackages
+        crossSorrelPyPackages
+        plinthProject
+        landingWidget
+        website
+        docs
+        site
+        sorters
+        releaseSmoke
+        portable
+        sorrelAppImage
+        ;
+    };
+  in
+    flake-parts.lib.mkFlake {inherit inputs;} {
+      imports = [flake-parts.flakeModules.partitions];
+      systems = supportedSystems;
+      flake = flakeOutputs;
+
+      perSystem = {system, ...}: let
+        c = mkCommon system;
+        inherit
+          (c)
+          pkgs
+          sorrel
+          website
+          docs
+          site
+          landingWidget
+          sorrelRelay
+          cargoConfig
+          releaseSmoke
+          crossSorrelPackages
+          crossSorrelPyPackages
+          sorters
+          portable
+          sorrelVersion
+          sorrelAppImage
+          ;
+      in {
+        packages =
+          {
+            default = sorrel;
+            inherit sorrel website docs site;
+            landing-widget = landingWidget;
+            sorrel-relay = sorrelRelay;
+            cargo-config = cargoConfig.configPath;
+            release-smoke = releaseSmoke;
+          }
+          // crossSorrelPackages
+          // crossSorrelPyPackages
+          // sorters.packages
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux portable
+          # Compatibility alias for configs that selected the former HDF5 build.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {sorrelHdf5 = sorrel;}
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            release-bundle = import ./nix/release.nix {
+              inherit pkgs harbor-rs;
+              version = sorrelVersion;
+              packages = self.packages.${system};
+            };
+            # What release/smoke-windows.ps1 runs on a windows runner: the release
+            # binary and the Windows wheel, from the release derivations.
+            sorrel-windows-smoke = let
+              wheel = self.packages.${system}.release-bundle.wheels.windows;
+            in
+              pkgs.runCommand "sorrel-windows-smoke-${sorrelVersion}" {} ''
+                mkdir -p $out
+                cp ${self.packages.${system}.sorrel-windows}/bin/sorrel.exe $out/
+                cp ${self.packages.${system}.sorrel-windows}/bin/sorrelw.exe $out/
+                cp ${wheel}/${wheel.file} $out/
+              '';
+            # What release/smoke-python.sh installs on a Linux runner.
+            sorrel-linux-py-smoke = let
+              wheel = self.packages.${system}.release-bundle.wheels.x86_64-linux;
+            in
+              pkgs.runCommand "sorrel-linux-py-smoke-${sorrelVersion}" {} ''
+                mkdir -p $out
+                cp ${wheel}/${wheel.file} $out/
+              '';
+            sorrel-windows-aarch64-smoke = pkgs.runCommand "sorrel-windows-aarch64-smoke-${sorrelVersion}" {} ''
               mkdir -p $out
-              cp ${self.packages.${system}.sorrel-windows}/bin/sorrel.exe $out/
-              cp ${self.packages.${system}.sorrel-windows}/bin/sorrelw.exe $out/
-              cp ${wheel}/${wheel.file} $out/
+              cp ${self.packages.${system}.sorrel-windows-aarch64}/bin/sorrel.exe $out/
+              cp ${self.packages.${system}.sorrel-windows-aarch64}/bin/sorrelw.exe $out/
             '';
-          # What release/smoke-python.sh installs on a Linux runner.
-          sorrel-linux-py-smoke = let
-            wheel = self.packages.${system}.release-bundle.wheels.x86_64-linux;
-          in
-            pkgs.runCommand "sorrel-linux-py-smoke-${sorrelVersion}" {} ''
-              mkdir -p $out
-              cp ${wheel}/${wheel.file} $out/
-            '';
-          sorrel-windows-aarch64-smoke = pkgs.runCommand "sorrel-windows-aarch64-smoke-${sorrelVersion}" {} ''
-            mkdir -p $out
-            cp ${self.packages.${system}.sorrel-windows-aarch64}/bin/sorrel.exe $out/
-            cp ${self.packages.${system}.sorrel-windows-aarch64}/bin/sorrelw.exe $out/
-          '';
-        };
-
-      checks =
-        (import ./nix/checks.nix {
-          inherit pkgs craneLib commonArgs cargoArtifacts sorrel testSrc;
-          inherit (deps) runtimeLibs;
-          hmModule = self.homeManagerModules.default;
-        })
-        // {
-          formatting = treefmtEval.config.build.check self;
-          nwb-export-assets = pkgs.runCommand "nwb-export-assets" {} ''
-            test -f ${src}/crates/sorrel-data/src/nwb_metrics.tsv
-            test -f ${src}/crates/sorrel-io/src/nwb_schema/core/2.11.0/namespace.json
-            touch "$out"
-          '';
-        }
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # The crate's [package.metadata.binstall] must match the release
-          # bundle's archives (bin-dir included), and every archive has to
-          # ship every [[bin]] without required-features.
-          binstall-metadata = harbor-rs.lib.mkBinstallCheck {
-            inherit pkgs;
-            bundle = self.packages.${system}.release-bundle;
-            cargoToml = ./crates/sorrel/Cargo.toml;
           };
-          # sorrel-remote's sorrel-relay ships in the same archives.
-          binstall-metadata-sorrel-remote = harbor-rs.lib.mkBinstallCheck {
-            inherit pkgs;
-            bundle = self.packages.${system}.release-bundle;
-            cargoToml = ./crates/sorrel-remote/Cargo.toml;
-          };
-        };
 
-      devShells =
-        (import ./nix/devshell.nix {
-          inherit pkgs harbor-rs craneLib cross cargoConfig deps plinthProject;
-          checks = self.checks.${system};
-          preCommitEnabledPackages = pre-commit-check.enabledPackages;
-          inherit (pre-commit-check) shellHook;
-        })
-        // sorters.devShells;
-
-      formatter = treefmtEval.config.build.wrapper;
-
-      apps =
-        {
-          default = {
-            type = "app";
-            program = "${sorrel}/bin/sorrel";
-          };
-          release-smoke = {
-            type = "app";
-            program = "${releaseSmoke}/bin/sorrel-release-smoke";
-          };
-        }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          # Simit prebuild publication on trunk (secret ATTIC_TOKEN). Linux
-          # outputs only: darwin builds use the private macOS SDK, which must
-          # never reach the public canix cache.
-          push-flake-inputs = harbor-rs.lib.mkAtticPush {
-            inherit pkgs;
-            flake = ".";
-            paths = [sorrel sorrelAppImage];
-            adapter = harbor-rs.lib.mkAdapter {
-              attic = {
-                endpoint = "https://attic.candee.baby";
-                cache = "canix";
-                tokenEnvVar = "ATTIC_TOKEN";
+        apps =
+          {
+            default = {
+              type = "app";
+              program = "${sorrel}/bin/sorrel";
+            };
+            release-smoke = {
+              type = "app";
+              program = "${releaseSmoke}/bin/sorrel-release-smoke";
+            };
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # Simit prebuild publication on trunk (secret ATTIC_TOKEN). Linux
+            # outputs only: darwin builds use the private macOS SDK, which must
+            # never reach the public canix cache.
+            push-flake-inputs = harbor-rs.lib.mkAtticPush {
+              inherit pkgs;
+              flake = ".";
+              paths = [sorrel sorrelAppImage];
+              adapter = harbor-rs.lib.mkAdapter {
+                attic = {
+                  endpoint = "https://attic.candee.baby";
+                  cache = "canix";
+                  tokenEnvVar = "ATTIC_TOKEN";
+                };
               };
             };
           };
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {inputs, ...}: {
+          perSystem = {system, ...}: let
+            c = mkCommon system;
+            inherit
+              (c)
+              pkgs
+              craneLib
+              rustToolchain
+              cross
+              cargoConfig
+              src
+              testSrc
+              deps
+              sorrel
+              commonArgs
+              cargoArtifacts
+              plinthProject
+              sorters
+              ;
+            treefmtEval = inputs.treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix {rustfmtPackage = rustToolchain;});
+            pre-commit-check = inputs.git-hooks.lib.${system}.run {
+              src = ./.;
+              hooks = import ./nix/pre-commit.nix {
+                inherit pkgs;
+                treefmtWrapper = treefmtEval.config.build.wrapper;
+                inherit rustToolchain;
+              };
+            };
+          in {
+            checks =
+              (import ./nix/checks.nix {
+                inherit pkgs craneLib commonArgs cargoArtifacts sorrel testSrc;
+                inherit (deps) runtimeLibs;
+                hmModule = self.homeManagerModules.default;
+              })
+              // {
+                formatting = treefmtEval.config.build.check self;
+                nwb-export-assets = pkgs.runCommand "nwb-export-assets" {} ''
+                  test -f ${src}/crates/sorrel-data/src/nwb_metrics.tsv
+                  test -f ${src}/crates/sorrel-io/src/nwb_schema/core/2.11.0/namespace.json
+                  touch "$out"
+                '';
+              }
+              // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+                # The crate's [package.metadata.binstall] must match the release
+                # bundle's archives (bin-dir included), and every archive has to
+                # ship every [[bin]] without required-features.
+                binstall-metadata = harbor-rs.lib.mkBinstallCheck {
+                  inherit pkgs;
+                  bundle = self.packages.${system}.release-bundle;
+                  cargoToml = ./crates/sorrel/Cargo.toml;
+                };
+                # sorrel-remote's sorrel-relay ships in the same archives.
+                binstall-metadata-sorrel-remote = harbor-rs.lib.mkBinstallCheck {
+                  inherit pkgs;
+                  bundle = self.packages.${system}.release-bundle;
+                  cargoToml = ./crates/sorrel-remote/Cargo.toml;
+                };
+              };
+
+            devShells =
+              (import ./nix/devshell.nix {
+                inherit pkgs harbor-rs craneLib cross cargoConfig deps plinthProject;
+                checks = self.checks.${system};
+                preCommitEnabledPackages = pre-commit-check.enabledPackages;
+                inherit (pre-commit-check) shellHook;
+              })
+              // sorters.devShells;
+
+            formatter = treefmtEval.config.build.wrapper;
+          };
         };
-    });
+      };
+
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+    };
 }

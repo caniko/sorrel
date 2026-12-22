@@ -34,8 +34,8 @@
       "Requires-Python: ${project.requires-python}"
     ]
     ++ lib.concatLists (lib.mapAttrsToList (extra: reqs:
-      ["Provides-Extra: ${extra}"] ++ map (r: "Requires-Dist: ${r}; extra == \"${extra}\"") reqs)
-    project.optional-dependencies)
+        ["Provides-Extra: ${extra}"] ++ map (r: "Requires-Dist: ${r}; extra == \"${extra}\"") reqs)
+      project.optional-dependencies)
     ++ [""]));
 
   # PyPI `sorrel` belongs to another project; the distribution is

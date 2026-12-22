@@ -29,10 +29,10 @@ else let
     };
   mkBackends = prefix: extras:
     lib.listToAttrs (map (backend: let
-      name = "${prefix}-${backend}";
-    in
-      lib.nameValuePair name (mkSorter name extras [backend]))
-    backends);
+        name = "${prefix}-${backend}";
+      in
+        lib.nameValuePair name (mkSorter name extras [backend]))
+      backends);
   mkIndividual = sorter: suffix: backend: let
     name = "${sorter}-${suffix}";
   in
