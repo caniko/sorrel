@@ -654,6 +654,8 @@ impl Preview {
         let match_color = ui.visuals().hyperlink_color;
         let mut clicked = None;
         egui::ScrollArea::horizontal().show(ui, |ui| {
+            // Selectable cell text would intercept clicks meant for the candidate row.
+            ui.style_mut().interaction.selectable_labels = false;
             TableBuilder::new(ui)
                 .striped(true)
                 .sense(egui::Sense::click())
