@@ -661,11 +661,12 @@ def compute_refractory_metrics(
         cum += bins[idx]
         bins[idx] = cum
 
-    # Hill (2011) contamination linearisation:
-    # violations * T / (2 * rp * N^2) clamped to [0, 1]
+    # Hill (2011) contamination linearisation (adjacent ISI violations, matching
+    # crates/sorrel-compute/src/refractory.rs::hill_estimate):
+    # adjacent_violations * T / (2 * rp * N^2) clamped to [0, 1]
     rp_s = (fixed_edge - 1) / float(sample_rate)
     denom = 2.0 * rp_s * (n_spikes ** 2)
-    hill_c = min(1.0, (fixed_count * duration_s) / denom) if denom > 0 else 0.0
+    hill_c = min(1.0, (adjacent_isi_viol * duration_s) / denom) if denom > 0 else 0.0
 
     # IBL sliding-RP sweep across c in {0.005, 0.010, ..., 0.350}
     srp_min_c: Optional[float] = None

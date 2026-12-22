@@ -1293,3 +1293,106 @@ def test_eoc_audit_regressions_coauthor_study(tmp_path: Path) -> None:
     )
     for pair in scored_x["inter_rater_pairs"]:
         assert pair["session_pseudonym"] != inelig_pseudo
+
+
+def test_curation_json_overlay_v2_labels_and_sequential_steps(tmp_path: Path) -> None:
+    """Verify native Sorrel v2 manual_labels.labels.quality and SequentialCuration replay."""
+    from bench.coauthor_study._io import load_curation_json_overlay
+
+    base_pristine = {
+        "spike_times": [100, 200, 300, 400, 500, 600, 700, 800],
+        "spike_clusters": [0, 0, 1, 1, 2, 2, 2, 2],
+        "labels": {0: "mua", 1: "mua", 2: "good"},
+        "cluster_ids": [0, 1, 2],
+    }
+
+    # Case 1: Native v2 labels-only document with nested labels.quality (and omitted quality -> unsorted)
+    labels_only = tmp_path / "labels_v2.json"
+    labels_only.write_text(
+        json.dumps(
+            {
+                "format_version": "2",
+                "unit_ids": [0, 1, 2],
+                "label_definitions": {
+                    "quality": {"label_options": ["good", "mua", "noise"], "exclusive": True},
+                    "origin": {"label_options": ["Auto[ks4]", "Sorrel[Manual]"], "exclusive": True},
+                },
+                "manual_labels": [
+                    {"unit_id": 0, "labels": {"origin": ["Auto[ks4]"], "quality": ["good"]}},
+                    {"unit_id": 1, "labels": {"origin": ["Auto[ks4]"], "quality": ["noise"]}},
+                    {"unit_id": 2, "labels": {"origin": ["Auto[ks4]"]}},
+                ],
+                "merges": [],
+                "splits": [],
+                "removed": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_labels = load_curation_json_overlay(labels_only, base_pristine)
+    assert res_labels["labels"] == {0: "good", 1: "noise", 2: "unsorted"}
+    assert res_labels["spike_clusters"] == base_pristine["spike_clusters"]
+
+    # Case 2: Native v2 SequentialCuration array: merge [0, 1] -> new_unit_id 0, split unit 2 -> [3, 4], then final labels
+    seq_doc = tmp_path / "sequential_v2.json"
+    seq_doc.write_text(
+        json.dumps(
+            [
+                {
+                    "format_version": "2",
+                    "unit_ids": [0, 1, 2],
+                    "label_definitions": {},
+                    "manual_labels": [],
+                    "merges": [{"unit_ids": [1, 0], "new_unit_id": 0}],
+                    "splits": [
+                        {
+                            "unit_id": 2,
+                            "mode": "indices",
+                            "indices": [[0, 2]],
+                            "new_unit_ids": [3, 4],
+                        }
+                    ],
+                    "removed": [],
+                },
+                {
+                    "format_version": "2",
+                    "unit_ids": [0, 3, 4],
+                    "label_definitions": {
+                        "quality": {"label_options": ["good", "mua", "noise"], "exclusive": True},
+                        "origin": {"label_options": ["Auto[ks4]", "Sorrel[Manual]"], "exclusive": True},
+                    },
+                    "manual_labels": [
+                        {"unit_id": 0, "labels": {"origin": ["Sorrel[Manual]"], "quality": ["good"]}},
+                        {"unit_id": 3, "labels": {"origin": ["Sorrel[Manual]"], "quality": ["mua"]}},
+                        {"unit_id": 4, "labels": {"origin": ["Sorrel[Manual]"], "quality": ["noise"]}},
+                    ],
+                    "merges": [],
+                    "splits": [],
+                    "removed": [],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res_seq = load_curation_json_overlay(seq_doc, base_pristine)
+    assert res_seq["spike_clusters"] == [0, 0, 0, 0, 3, 4, 3, 4]
+    assert res_seq["cluster_ids"] == [0, 3, 4]
+    assert res_seq["labels"] == {0: "good", 3: "mua", 4: "noise"}
+
+
+def test_hill_contamination_uses_adjacent_isi_violations_and_coincident_spikes() -> None:
+    """Verify Hill estimate uses adjacent ISI violations (including coincident pairs), not all-pairs bursts."""
+    from bench.coauthor_study._metrics import compute_refractory_metrics
+
+    # 3-spike burst [0, 10, 20] + 97 well-separated spikes at 30 kHz (100 spikes over 100_000 samples = 10/3 s).
+    # Adjacent violations (<45 samples): (0, 10) and (10, 20) -> 2 (all-pairs would count 3 -> 0.340909).
+    times = [0, 10, 20] + [10_000 * (k + 1) for k in range(97)]
+    res_100k = compute_refractory_metrics(times, total_samples=100_000, sample_rate=30_000.0)
+    assert res_100k["hill_contamination_1p5ms"] == round(2.0 * (100_000.0 / 30_000.0) / (2.0 * (44.0 / 30_000.0) * 10_000.0), 6)
+    assert res_100k["hill_contamination_1p5ms"] == 0.227273
+
+    # Coincident pair [0, 0] + 98 well-separated spikes -> 1 adjacent violation (not 0)
+    coinc_times = [0, 0] + [10_000 * (k + 1) for k in range(98)]
+    res_coinc = compute_refractory_metrics(coinc_times, total_samples=100_000, sample_rate=30_000.0)
+    assert res_coinc["hill_contamination_1p5ms"] == round(1.0 * (100_000.0 / 30_000.0) / (2.0 * (44.0 / 30_000.0) * 10_000.0), 6)
+    assert res_coinc["hill_contamination_1p5ms"] == 0.113636

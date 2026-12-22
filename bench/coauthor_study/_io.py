@@ -1567,20 +1567,27 @@ def load_phy_curation(
     }
 
 
-def load_curation_json_overlay(
-    curation_json_path: Path,
-    base_pristine: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Apply a SpikeInterface / Sorrel `curation.json` onto a pristine sort."""
-    raw = json.loads(curation_json_path.read_text(encoding="utf-8"))
-    spike_clusters = list(base_pristine["spike_clusters"])
-    labels = dict(base_pristine["labels"])
+def _apply_curation_step(
+    step: Dict[str, Any],
+    spike_clusters: List[int],
+    spike_times: Optional[Sequence[int]],
+    labels: Dict[int, str],
+) -> List[int]:
+    """Apply one SpikeInterface / Sorrel curation step onto mutable state."""
+    next_id = (max(spike_clusters) + 1) if spike_clusters else 1
 
-    # Apply merges: each merge group folds members into first (or explicit target)
-    for group in raw.get("merges", []):
+    # Apply merges: each merge group folds members into new_unit_id / target_id / first id.
+    for group in step.get("merges", []):
         if isinstance(group, dict):
             ids = [int(x) for x in group.get("unit_ids", [])]
-            target = int(group.get("target_id", ids[0])) if ids else None
+            if not ids:
+                continue
+            if "new_unit_id" in group and group["new_unit_id"] is not None:
+                target = int(group["new_unit_id"])
+            elif "target_id" in group and group["target_id"] is not None:
+                target = int(group["target_id"])
+            else:
+                target = ids[0]
         else:
             ids = [int(x) for x in group]
             target = ids[0] if ids else None
@@ -1588,46 +1595,147 @@ def load_curation_json_overlay(
             continue
         id_set = set(ids)
         spike_clusters = [target if c in id_set else c for c in spike_clusters]
+        inherited = labels.get(target)
         for cid in ids:
             if cid != target:
-                labels.pop(cid, None)
+                old_lbl = labels.pop(cid, None)
+                if inherited is None and old_lbl is not None:
+                    inherited = old_lbl
+        if inherited is not None:
+            labels[target] = inherited
+        next_id = max(next_id, target + 1)
 
-    # Apply splits: [{unit_id, indices: [[...], [...]]}] or [{unit_id, split_spike_idx, new_unit_id}]
-    next_id = (max(spike_clusters) + 1) if spike_clusters else 1
-    for sp in raw.get("splits", []):
+    # Apply splits:
+    # - SpikeInterface v2: {unit_id, mode: "indices", indices: [[child_idx...]], new_unit_ids: [child_id, rest_id]}
+    # - Multi-part explicit: {unit_id, indices: [[...], [...]], new_unit_ids?: [...]}
+    # - Legacy shorthand: {unit_id, split_spike_idx: [...], new_unit_id?: ...}
+    for sp in step.get("splits", []):
         uid = int(sp["unit_id"])
         local_positions = [i for i, c in enumerate(spike_clusters) if c == uid]
+        if spike_times is not None and len(local_positions) > 1:
+            local_positions.sort(key=lambda pos: (spike_times[pos], pos))
+        prior_label = labels.get(uid)
+
         if "split_spike_idx" in sp:
             new_uid = int(sp.get("new_unit_id", next_id))
             next_id = max(next_id, new_uid + 1)
             for loc_i in sp["split_spike_idx"]:
-                if 0 <= int(loc_i) < len(local_positions):
-                    spike_clusters[local_positions[int(loc_i)]] = new_uid
+                idx_i = int(loc_i)
+                if 0 <= idx_i < len(local_positions):
+                    spike_clusters[local_positions[idx_i]] = new_uid
+            if prior_label is not None:
+                labels.setdefault(new_uid, prior_label)
         elif "indices" in sp and isinstance(sp["indices"], list):
-            for part_idx, part in enumerate(sp["indices"]):
-                if part_idx == 0:
-                    continue
-                new_uid = next_id
-                next_id += 1
-                for loc_i in part:
-                    if 0 <= int(loc_i) < len(local_positions):
-                        spike_clusters[local_positions[int(loc_i)]] = new_uid
+            parts = sp["indices"]
+            raw_new_ids = sp.get("new_unit_ids")
+            new_unit_ids = (
+                [int(x) for x in raw_new_ids]
+                if isinstance(raw_new_ids, list) and raw_new_ids
+                else None
+            )
+            if new_unit_ids is not None:
+                assigned_local: set[int] = set()
+                for part_idx, part in enumerate(parts):
+                    if part_idx >= len(new_unit_ids):
+                        break
+                    part_uid = new_unit_ids[part_idx]
+                    next_id = max(next_id, part_uid + 1)
+                    for loc_i in part:
+                        idx_i = int(loc_i)
+                        if 0 <= idx_i < len(local_positions):
+                            spike_clusters[local_positions[idx_i]] = part_uid
+                            assigned_local.add(idx_i)
+                    if prior_label is not None:
+                        labels.setdefault(part_uid, prior_label)
+                # SpikeInterface v2 emits indices=[child_idx] with new_unit_ids=[child_id, rest_id]
+                if len(new_unit_ids) == len(parts) + 1:
+                    rest_uid = new_unit_ids[-1]
+                    next_id = max(next_id, rest_uid + 1)
+                    for idx_i, pos in enumerate(local_positions):
+                        if idx_i not in assigned_local:
+                            spike_clusters[pos] = rest_uid
+                    if prior_label is not None:
+                        labels.setdefault(rest_uid, prior_label)
+                if uid not in new_unit_ids:
+                    labels.pop(uid, None)
+            else:
+                if len(parts) == 1:
+                    new_uid = next_id
+                    next_id += 1
+                    for loc_i in parts[0]:
+                        idx_i = int(loc_i)
+                        if 0 <= idx_i < len(local_positions):
+                            spike_clusters[local_positions[idx_i]] = new_uid
+                    if prior_label is not None:
+                        labels.setdefault(new_uid, prior_label)
+                else:
+                    for part_idx, part in enumerate(parts):
+                        if part_idx == 0:
+                            continue
+                        new_uid = next_id
+                        next_id += 1
+                        for loc_i in part:
+                            idx_i = int(loc_i)
+                            if 0 <= idx_i < len(local_positions):
+                                spike_clusters[local_positions[idx_i]] = new_uid
+                        if prior_label is not None:
+                            labels.setdefault(new_uid, prior_label)
 
     # Apply labels: either dict `{unit_id: label}` or SpikeInterface `manual_labels`
-    if isinstance(raw.get("labels"), dict):
-        for k, v in raw["labels"].items():
+    if isinstance(step.get("labels"), dict):
+        for k, v in step["labels"].items():
             labels[int(k)] = normalize_label(v)
-    for entry in raw.get("manual_labels", []):
+    label_defs = step.get("label_definitions")
+    has_quality_def = isinstance(label_defs, dict) and "quality" in label_defs
+    for entry in step.get("manual_labels", []):
+        if not isinstance(entry, dict) or "unit_id" not in entry:
+            continue
         uid = int(entry["unit_id"])
-        lbl_vals = entry.get("quality") or entry.get("label") or entry.get("group")
+        nested = entry.get("labels") if isinstance(entry.get("labels"), dict) else None
+        lbl_vals = None
+        if nested is not None:
+            lbl_vals = (
+                nested.get("quality")
+                or nested.get("label")
+                or nested.get("group")
+            )
+        if lbl_vals is None:
+            lbl_vals = entry.get("quality") or entry.get("label") or entry.get("group")
         if isinstance(lbl_vals, list) and lbl_vals:
             labels[uid] = normalize_label(lbl_vals[0])
         elif isinstance(lbl_vals, str):
             labels[uid] = normalize_label(lbl_vals)
+        elif nested is not None and has_quality_def:
+            # Sorrel v2 labels_document omits "quality" for explicitly unsorted units.
+            labels[uid] = "unsorted"
+
+    return spike_clusters
+
+
+def load_curation_json_overlay(
+    curation_json_path: Path,
+    base_pristine: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Apply a SpikeInterface / Sorrel `curation.json` (single or sequential) onto a pristine sort."""
+    raw = json.loads(curation_json_path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        steps = [s for s in raw if isinstance(s, dict)]
+    elif isinstance(raw, dict):
+        steps = [raw]
+    else:
+        raise ValueError(
+            f"Unsupported curation.json top-level type {type(raw).__name__} in {curation_json_path}"
+        )
+
+    spike_clusters = list(base_pristine["spike_clusters"])
+    spike_times = base_pristine.get("spike_times")
+    labels = dict(base_pristine["labels"])
+
+    for step in steps:
+        spike_clusters = _apply_curation_step(step, spike_clusters, spike_times, labels)
 
     cluster_ids = sorted(set(spike_clusters))
-    for cid in cluster_ids:
-        labels.setdefault(cid, "unsorted")
+    labels = {cid: labels.get(cid, "unsorted") for cid in cluster_ids}
 
     out = dict(base_pristine)
     out["spike_clusters"] = spike_clusters
