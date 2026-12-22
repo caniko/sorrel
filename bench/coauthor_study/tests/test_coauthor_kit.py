@@ -1396,3 +1396,83 @@ def test_hill_contamination_uses_adjacent_isi_violations_and_coincident_spikes()
     res_coinc = compute_refractory_metrics(coinc_times, total_samples=100_000, sample_rate=30_000.0)
     assert res_coinc["hill_contamination_1p5ms"] == round(1.0 * (100_000.0 / 30_000.0) / (2.0 * (44.0 / 30_000.0) * 10_000.0), 6)
     assert res_coinc["hill_contamination_1p5ms"] == 0.113636
+
+
+def test_codex_round2_regressions_replay_alignment_and_recording_staging(tmp_path: Path) -> None:
+    """Verify decision-order proposal replay, unsorted split child init, exact-first alignment, and .dat staging."""
+    from bench.coauthor_study._io import read_proposals_jsonl
+    from bench.coauthor_study._metrics import _extract_merge_pairs_and_splits
+    from bench.coauthor_study.extract_retrospective import apply_proposals_to_pristine
+    from bench.coauthor_study.prepare_crossover import _anonymize_session_copy
+
+    # 1. Decision-order proposal replay + unsorted split child
+    prop_dir = tmp_path / "prop_sess"
+    (prop_dir / ".sorrel").mkdir(parents=True)
+    # Queue p1 (good) then p2 (noise) on unit 0, plus split p3 on good unit 1.
+    # Accept p2 (noise) FIRST, then p1 (good) SECOND -> final label for unit 0 must be "good",
+    # and split child of unit 1 (unit 2) must initialize as "unsorted" (not "good").
+    (prop_dir / ".sorrel" / "proposals.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"entry": "proposal", "id": 1, "action": "relabel", "cluster": 0, "label": "good"}),
+                json.dumps({"entry": "proposal", "id": 2, "action": "relabel", "cluster": 0, "label": "noise"}),
+                json.dumps({"entry": "proposal", "id": 3, "action": "split", "cluster": 1, "spike_idx": [0, 1]}),
+                json.dumps({"entry": "outcome", "id": 2, "outcome": "accepted", "at": 100}),
+                json.dumps({"entry": "outcome", "id": 1, "outcome": "accepted", "at": 200}),
+                json.dumps({"entry": "outcome", "id": 3, "outcome": "accepted", "at": 300}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pristine = {
+        "spike_times": [10, 20, 30, 40, 50, 60],
+        "spike_clusters": [0, 0, 1, 1, 1, 1],
+        "labels": {0: "mua", 1: "good"},
+        "cluster_ids": [0, 1],
+    }
+    props = read_proposals_jsonl(prop_dir)
+    replayed = apply_proposals_to_pristine(pristine, props, accepted_only=True)
+    assert replayed["labels"][0] == "good"
+    assert replayed["labels"][1] == "good"
+    assert replayed["labels"][2] == "unsorted"
+    assert replayed["spike_clusters"] == [0, 0, 2, 2, 1, 1]
+
+    # 2. Exact timestamp matching before tolerance alignment when rescue adds nearby spikes
+    root_times = [100 * (k + 1) for k in range(10)]
+    root_clusters = [0] * 10
+    # Add 5 rescued spikes in unit 1, 10 samples (0.33 ms < 0.5 ms tol) before the first 5 pristine spikes.
+    cur_times = [90, 100, 190, 200, 290, 300, 390, 400, 490, 500, 600, 700, 800, 900, 1000]
+    cur_clusters = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]
+    merges, splits = _extract_merge_pairs_and_splits(
+        root_clusters,
+        cur_clusters,
+        root_times=root_times,
+        curated_times=cur_times,
+        sample_rate=30_000.0,
+    )
+    assert merges == set()
+    assert splits == {}
+
+    # 3. _anonymize_session_copy stages the referenced source recording as <anon_code>.dat
+    src_phy = tmp_path / "src_phy"
+    src_phy.mkdir()
+    src_dat = src_phy / "mouse42_secret.dat"
+    src_dat.write_bytes(b"\x01\x02\x03\x04" * 64)
+    (src_phy / "params.py").write_text(
+        "dat_path = 'mouse42_secret.dat'\nn_channels_dat = 4\ndtype = 'int16'\noffset = 0\nsample_rate = 30000.0\nhp_filtered = True\n",
+        encoding="utf-8",
+    )
+    write_npy(src_phy / "spike_times.npy", [10, 20, 30], dtype="<u8")
+    write_npy(src_phy / "spike_clusters.npy", [0, 0, 1], dtype="<i4")
+    write_npy(src_phy / "spike_templates.npy", [0, 0, 1], dtype="<i4")
+    write_npy(src_phy / "amplitudes.npy", [1.0, 1.0, 1.0], dtype="<f4")
+
+    dst_phy = tmp_path / "dst_xover"
+    meta = _anonymize_session_copy(src_phy, dst_phy, "XOVER_01")
+    staged = dst_phy / "XOVER_01.dat"
+    assert staged.is_file()
+    assert staged.read_bytes() == src_dat.read_bytes()
+    assert meta["staged_recording"] == "XOVER_01.dat"
+    assert meta["staged_recording_mode"] in ("hardlink", "symlink", "copy")
+    assert "mouse42_secret" not in (dst_phy / "params.py").read_text(encoding="utf-8")

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import shutil
 import time
@@ -204,6 +205,8 @@ def _anonymize_session_copy(
     dst_dir.mkdir(parents=True, exist_ok=True)
 
     copied_files: List[str] = []
+    staged_recording: Optional[str] = None
+    staged_recording_mode: Optional[str] = None
     for item in sorted(src_dir.iterdir()):
         if not item.is_file():
             continue
@@ -221,6 +224,34 @@ def _anonymize_session_copy(
             ]
             (dst_dir / "params.py").write_text("\n".join(sanitized_lines) + "\n", encoding="utf-8")
             copied_files.append("params.py")
+
+            # Stage the raw recording referenced by params.py under the anonymized filename
+            # so Sorrel's KilosortProvider::open_read_only can open the crossover workspace.
+            raw_dat_val = params.get("dat_path")
+            if isinstance(raw_dat_val, (list, tuple)):
+                raw_dat_val = raw_dat_val[0] if raw_dat_val else None
+            if isinstance(raw_dat_val, str) and raw_dat_val.strip():
+                raw_p = Path(raw_dat_val.strip())
+                candidates = [raw_p] if raw_p.is_absolute() else [src_dir / raw_p]
+                if not raw_p.is_absolute() or not raw_p.is_file():
+                    candidates.append(src_dir / raw_p.name)
+                src_dat = next((c for c in candidates if c.is_file()), None)
+                if src_dat is not None:
+                    dst_dat = dst_dir / f"{anon_code}.dat"
+                    resolved_dat = src_dat.resolve()
+                    try:
+                        # Prefer hardlink on same filesystem: instant, zero extra disk,
+                        # and does not leak original recording path via symlink target.
+                        os.link(resolved_dat, dst_dat)
+                        staged_recording_mode = "hardlink"
+                    except OSError:
+                        try:
+                            os.symlink(resolved_dat, dst_dat)
+                            staged_recording_mode = "symlink"
+                        except OSError:
+                            shutil.copy2(resolved_dat, dst_dat)
+                            staged_recording_mode = "copy"
+                    staged_recording = dst_dat.name
         else:
             shutil.copy2(item, dst_dir / item.name)
             copied_files.append(item.name)
@@ -242,6 +273,8 @@ def _anonymize_session_copy(
         "copied_files": sorted(copied_files),
         "file_sha256": digests,
         "n_root_units": n_root_units,
+        "staged_recording": staged_recording,
+        "staged_recording_mode": staged_recording_mode,
     }
 
 def _select_canary_proposals(

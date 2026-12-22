@@ -903,6 +903,7 @@ def read_proposals_jsonl(save_dir: Path) -> List[Dict[str, Any]]:
         return []
     proposals: List[Dict[str, Any]] = []
     by_id: Dict[int, Dict[str, Any]] = {}
+    decision_seq = 0
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -923,8 +924,10 @@ def read_proposals_jsonl(save_dir: Path) -> List[Dict[str, Any]]:
             elif entry == "outcome":
                 pid = int(obj["id"])
                 if pid in by_id:
+                    decision_seq += 1
                     by_id[pid]["outcome"] = obj.get("outcome", by_id[pid].get("outcome"))
                     by_id[pid]["decided_at"] = obj.get("at")
+                    by_id[pid]["decision_seq"] = decision_seq
     return proposals
 
 

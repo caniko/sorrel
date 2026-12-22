@@ -116,12 +116,25 @@ def apply_proposals_to_pristine(
     labels = dict(pristine["labels"])
     next_id = (max(spike_clusters) + 1) if spike_clusters else 1
 
-    for prop in proposals:
+    ordered_props: List[Tuple[Tuple[int, float, int], Dict[str, Any]]] = []
+    for orig_idx, prop in enumerate(proposals):
         outcome = str(prop.get("outcome", "pending")).lower()
         if outcome in ("rejected", "superseded"):
             continue
         if accepted_only and outcome != "accepted":
             continue
+        d_seq = prop.get("decision_seq")
+        d_at = prop.get("decided_at")
+        if d_seq is not None:
+            sort_key = (0, float(d_seq), orig_idx)
+        elif d_at is not None:
+            sort_key = (1, float(d_at), orig_idx)
+        else:
+            sort_key = (2, float(orig_idx), orig_idx)
+        ordered_props.append((sort_key, prop))
+    ordered_props.sort(key=lambda item: item[0])
+
+    for _, prop in ordered_props:
         action = str(prop.get("action", "")).lower()
         if action == "relabel":
             cid = int(prop["cluster"])
@@ -170,7 +183,8 @@ def apply_proposals_to_pristine(
                 for loc in sidx:
                     if 0 <= loc < len(local_pos):
                         spike_clusters[local_pos[loc]] = new_cid
-                labels[new_cid] = labels.get(cid, "unsorted")
+                # Native Session::apply_forward initializes split children with P::Label::default() ("unsorted").
+                labels[new_cid] = "unsorted"
     cluster_ids = sorted(set(spike_clusters))
     for cid in cluster_ids:
         labels.setdefault(cid, "unsorted")

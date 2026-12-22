@@ -1144,10 +1144,54 @@ def _extract_merge_pairs_and_splits(
             root_totals[r_i] += 1
     elif root_times is not None and curated_times is not None:
         tol_samples = max(1, int(round(delta_time_ms * sample_rate / 1000.0)))
-        r_order = sorted(range(len(root_times)), key=lambda i: root_times[i])
-        c_order = sorted(range(len(curated_times)), key=lambda i: curated_times[i])
         for r in root_clusters:
             root_totals[int(r)] += 1
+
+        # Pass 1: preserve exact timestamp matches first so nearby rescued spikes
+        # cannot steal preserved pristine spikes during tolerance alignment.
+        root_by_time: Dict[int, List[int]] = defaultdict(list)
+        cur_by_time: Dict[int, List[int]] = defaultdict(list)
+        for idx, t in enumerate(root_times):
+            root_by_time[int(t)].append(idx)
+        for idx, t in enumerate(curated_times):
+            cur_by_time[int(t)].append(idx)
+
+        matched_r: set[int] = set()
+        matched_c: set[int] = set()
+        for t, r_list in root_by_time.items():
+            c_list = cur_by_time.get(t)
+            if not c_list:
+                continue
+            # Prefer identical cluster-id pairs when multiple spikes share sample `t`.
+            c_by_cluster: Dict[int, List[int]] = defaultdict(list)
+            for c_idx in c_list:
+                c_by_cluster[int(curated_clusters[c_idx])].append(c_idx)
+            leftover_r: List[int] = []
+            for r_idx in r_list:
+                r_cid = int(root_clusters[r_idx])
+                same_c = c_by_cluster.get(r_cid)
+                if same_c:
+                    c_idx = same_c.pop(0)
+                    root_to_cur[r_cid][int(curated_clusters[c_idx])].add(r_idx)
+                    matched_r.add(r_idx)
+                    matched_c.add(c_idx)
+                else:
+                    leftover_r.append(r_idx)
+            leftover_c = [c_idx for c_idx in c_list if c_idx not in matched_c]
+            for r_idx, c_idx in zip(leftover_r, leftover_c):
+                root_to_cur[int(root_clusters[r_idx])][int(curated_clusters[c_idx])].add(r_idx)
+                matched_r.add(r_idx)
+                matched_c.add(c_idx)
+
+        # Pass 2: tolerance-based alignment only for genuinely unmatched events.
+        r_order = sorted(
+            (i for i in range(len(root_times)) if i not in matched_r),
+            key=lambda i: root_times[i],
+        )
+        c_order = sorted(
+            (i for i in range(len(curated_times)) if i not in matched_c),
+            key=lambda i: curated_times[i],
+        )
         ri = 0
         ci = 0
         nr = len(r_order)
