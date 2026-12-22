@@ -4,6 +4,11 @@
 already have. It adds spikes to existing units. It does not discover new
 units. It works on Kilosort and phy directories only.
 
+For complementary `0.6.0` recovery workflows that do **not** add new spikes to
+the recording: use `sorrel rehome` to re-home split-out or suspect fragments
+into nearby units, or `sorrel rerun` for an advisory bounded local sorter rerun
+on a padded crop.
+
 It is a dry run unless you pass `--apply`. `--apply` journals the additions
 as one batch, so one **Undo** reverts them. This is the same model as
 [Automatic Curation](./auto-curation.md).
@@ -24,8 +29,8 @@ For each target unit:
    - is outside the fixed refractory window of the unit's existing spikes (1.5 ms by default; `--refractory-ms` overrides it);
    - clears the unit's threshold. The threshold comes from a
      channel-shifted null, set to control the false discovery rate at `--q`.
-5. **ISI check.** If the unit's ISI-violation fraction more than doubles,
-   drop all of that unit's additions.
+5. **ISI check.** If the unit's ISI-violation fraction exceeds
+   `2 × max(isi_before, 0.005)`, drop all of that unit's additions.
 
 ## Flags
 
@@ -115,14 +120,27 @@ Undoing the rescue and saving again writes the original arrays back.
 
 ## New spike features
 
-Added spikes do not get features computed from their waveforms the way
-Kilosort computes them. `pc_features`, `amplitudes`, `template_features` and
-the other per-spike attributes are predicted by a ridge regression. The
-regression is fitted on each unit's own spikes. `min_r2` in the dry run
-reports how well that fit works.
+When a Kilosort/phy directory provides the sorter's orthonormal PC basis
+(`pc_basis.npy` or `wPCA.npy`, optionally paired with `whitening_mat.npy`) and
+readable raw traces, `sorrel rescue` routes `pc_features` calibration through
+`sorrel_data::rescue_calibration::RescuePcCalibrator` and
+`sorrel_compute::rescue_features::project_rescued_waveforms_to_pc_basis`. Each
+rescued snippet on the unit's `pc_feature_ind` channels is demeaned, spatially
+whitened, projected directly onto the orthonormal basis without regression or
+scale clipping, and checked for training-spike coordinate-frame parity (`R²`
+and unexplained orthogonal energy fraction `mean_pc_residual_fraction`).
 
-On real tetrode data, R² was low, about 0.1–0.2. Treat the PC features of
-rescued spikes as approximate.
+The `sorrel rescue` CLI always requires a readable raw recording for
+matched-filter residual scanning. When `pc_basis.npy`/`wPCA.npy` or a
+validated orthonormal basis passing training-spike parity is unavailable (and
+always for `amplitudes`, `template_features`, and extra per-spike attributes;
+or in standalone library callers of `RescuePcCalibrator` when raw traces are
+omitted), calibration falls back cleanly to per-unit ridge regression
+(`ridge_fit` / `ridge_predict`). In `--json` output, each unit reports
+`pc_calibration` (`"direct_pc_projection"`, `"ridge_fallback"`, or `"none"`),
+`pc_r2`, `mean_pc_residual_fraction`, and `min_r2`. On real tetrode data
+without an explicit sorter PC basis, ridge-regression R² was low (about
+0.1–0.2), so treat ridge-fallback PC features of rescued spikes as approximate.
 
 ## GPU
 

@@ -6,33 +6,52 @@ Sorrel reads several sorting and recording formats. The general rule:
 - **Recording-only formats** plug into a sorting via `--dat` /
   `--spikeglx-meta` / `--oebin`.
 
-| Kind      | Format                                                   | Notes                                                                                                                                                                                                         |
-| --------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Sorting   | phy / Kilosort directory                                 | Reads Phy arrays as-is, including Kilosort 4's native `.npy` output.                                                                                                                                          |
-| Sorting   | SpikeInterface `SortingAnalyzer` (binary folder)         | Reads `recording.json` (binary, or a channel- and sample-preserving preprocessing chain over binary), the flat sorting under `sorting/`, optional `probe.json`, and `extensions/quality_metrics/metrics.csv`. |
-| Sorting   | NWB (local HDF5)                                         | HDF5 is bundled by default. Reads `/units`, with or without a trace. `--nwb-series` selects an acquisition or processed series; `--dat` pairs a separate raw NWB. See [NWB](integrations.md#nwb).             |
-| Sorting   | NWB-Zarr (local Zarr v2 directory)                       | Default `zarr` feature. Same units and lazy trace reader as HDF5 NWB; `--dat` can mix storage formats. See [NWB](integrations.md#nwb).                                                                        |
-| Sorting   | DANDI NWB / NWB-Zarr (remote)                            | On by default. Read-only range streaming with local journals. See [DANDI streaming](integrations.md#dandi-streaming).                                                                                         |
-| Sorting   | Legacy MATLAB `rez.mat` / `rez2.mat`                     | MATLAB v7.3 (HDF5) files from Kilosort 2, 2.5, and 3. See [Legacy MATLAB `rez.mat`](integrations.md#legacy-matlab-rezmat).                                                                                    |
-| Spikes    | Neuralynx tetrode `.ntt` file                            | Stored spike snippets on four channels, no continuous recording. See [Neuralynx tetrode files](#neuralynx-tetrode-files).                                                                                     |
-| Recording | SpikeGLX (`*.bin` + `*.meta`)                            | Use as `--dat`; pass `--spikeglx-meta` for sample rate / channels / dtype.                                                                                                                                    |
-| Recording | Open Ephys binary (`continuous.dat` + `structure.oebin`) | Use as `--dat`; pass `--oebin` to inherit metadata.                                                                                                                                                           |
-| Recording | Mountainsort MDA (`*.mda`)                               | Use as `--dat`. Reads the MDA header.                                                                                                                                                                         |
+| Kind      | Format                                                   | Notes                                                                                                                                                                                                                                                     |
+| --------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sorting   | phy / Kilosort directory                                 | Reads Phy arrays as-is, including Kilosort 4's native `.npy` output.                                                                                                                                                                                      |
+| Sorting   | SpikeInterface `SortingAnalyzer` (binary folder)         | Reads `recording.json` (binary, or a channel- and sample-preserving preprocessing chain over binary), the flat sorting under `sorting/`, optional `probe.json`, and `extensions/quality_metrics/metrics.csv`.                                             |
+| Sorting   | NWB (local HDF5)                                         | HDF5 is bundled by default. Reads `/units`, with or without a trace. `--nwb-series` selects an acquisition or processed series; `--dat` pairs a separate raw NWB. See [NWB](integrations.md#nwb).                                                         |
+| Sorting   | NWB-Zarr (local Zarr v2 directory)                       | Default `zarr` feature. Same units and lazy trace reader as HDF5 NWB; `--dat` can mix storage formats. See [NWB](integrations.md#nwb).                                                                                                                    |
+| Sorting   | DANDI NWB / NWB-Zarr (remote)                            | On by default (`dandi`). Read-only range streaming with local journals and layout-aware remote HDF5 trace deferral. See [DANDI remote streaming performance](#dandi-remote-streaming-performance) and [DANDI streaming](integrations.md#dandi-streaming). |
+| Sorting   | Janus generative bundle (`janus-bundle/v1`)              | Directory with `manifest.json` (`schema: "janus-bundle/v1"`). Inspects signal, fitted model, and residual; supports `curation_journal.jsonl` and live refits (`--refit-cmd` / `--refit-socket`).                                                          |
+| Sorting   | Legacy MATLAB `rez.mat` / `rez2.mat`                     | MATLAB v7.3 (HDF5) files from Kilosort 2, 2.5, and 3. See [Legacy MATLAB `rez.mat`](integrations.md#legacy-matlab-rezmat).                                                                                                                                |
+| Spikes    | Neuralynx tetrode `.ntt` file                            | Stored spike snippets on four channels, no continuous recording. See [Neuralynx tetrode files](#neuralynx-tetrode-files).                                                                                                                                 |
+| Recording | SpikeGLX (`*.bin` + `*.meta`)                            | Use as `--dat`; pass `--spikeglx-meta` for sample rate / channels / dtype.                                                                                                                                                                                |
+| Recording | Open Ephys binary (`continuous.dat` + `structure.oebin`) | Use as `--dat`; pass `--oebin` to inherit metadata.                                                                                                                                                                                                       |
+| Recording | Mountainsort MDA (`*.mda`)                               | Use as `--dat`. Note: the CLI maps `--dat` as raw bytes without parsing MDA headers, so pass `--offset`, `--channels`, `--dtype`, and `--sample-rate` explicitly (or convert to raw binary).                                                              |
 
 ## Backend detection
 
-When `--backend` is not specified, the detector is run on the input path:
+When `--backend` is not specified, the detector (`sorrel-io::detect_backend`, preceded by remote URL checks) runs in this order:
 
-1. File path `*.nwb` → NWB (HDF5).
-2. File path `rez.mat` / `rez2.mat` → legacy MATLAB reader (HDF5).
-3. File path `*.ntt` (case-insensitive) → Neuralynx.
-4. Directory containing `spike_times.npy` + `spike_clusters.npy` →
-   phy / Kilosort.
-5. Directory ending in `.nwb.zarr` or with `nwb_version` in root `.zattrs` → NWB (Zarr).
-6. Directory containing `recording.json` (or `binary.json`) and a
-   `sorting/` folder → SortingAnalyzer.
+1. Remote `dandi://` or `https://` locator → DANDI / remote NWB (requires `dandi` feature, on by default).
+2. File path `*.ntt` (case-insensitive) → Neuralynx.
+3. File path `*.nwb` (case-insensitive) → NWB (HDF5).
+4. File path `rez.mat` / `rez2.mat` → legacy MATLAB reader (HDF5).
+5. Directory containing `spike_times.npy` + `spike_clusters.npy` → phy / Kilosort.
+6. Directory ending in `.nwb.zarr` or with `nwb_version` in root `.zattrs` → NWB (Zarr). (Other `.zgroup` / `zarr.json` directories fail with a message explaining how to convert a zarr `SortingAnalyzer` to `binary_folder`.)
+7. Directory containing `recording.json` (or `binary.json`) and a `sorting/` folder → SortingAnalyzer.
+8. Directory containing `manifest.json` with `"schema": "janus-bundle/v1"` → Janus bundle.
 
-If none match, Sorrel exits with a message listing what it looked for.
+If none match (or a directory contains `.ntt` files rather than a single `.ntt` file path), Sorrel exits with a message listing what it looked for.
+
+## DANDI remote streaming performance
+
+Remote HTTPS range streaming (`dandi://` or direct HTTPS NWB URLs) performs very differently depending on how the upstream asset is laid out on disk:
+
+- **Channel-chunked or wide-chunk multi-GB remote HDF5 assets** incur severe byte amplification and chunk fanout over HTTPS range GETs because reading even a 1-second trace window forces HDF5 to fetch and decode large storage blocks or hundreds of chunks across channels.
+- **Large contiguous (unchunked ≥ 2 GiB) remote HDF5 assets** have zero chunks and 1× calculated byte amplification (Sorrel prefetches the requested contiguous byte range directly), but still trip an independent size guard (`large_contiguous`) so remote opens do not silently stream multi-GB raw files without opting in.
+
+To keep remote sessions responsive without saturating the network, Sorrel inspects the HDF5 dataset layout on open (without walking the chunk index) and emits a `remote_hdf5_layout` diagnostic (`crates/sorrel-io/src/nwb/imp/remote_trace.rs`). When `--nwb-series` was not passed explicitly, Sorrel automatically **defers** the remote trace if any of these independent thresholds trip for a 1-second window:
+
+| Warning code         | Trigger condition                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| `large_contiguous`   | Unchunked (`contiguous`) dataset with total size ≥ 2 GiB                              |
+| `chunk_fanout`       | ≥ 128 chunks touched per 1-second window                                              |
+| `large_window`       | > 64 MiB estimated decoded storage bytes per 1-second window                          |
+| `byte_amplification` | ≥ 16× decoded-to-requested byte amplification and ≥ 1 MiB decoded per 1-second window |
+
+When a remote trace is deferred, units, spike times, the verified sample clock, quality metrics, and local curation journals remain immediately usable. Reopen with `--nwb-series <series>` to opt in to streaming that trace anyway, or `--nwb-series none` to skip the trace explicitly. For heavy raw-trace inspection of monolithic or channel-chunked multi-GB HDF5 files, download the asset locally or prefer a time-chunked NWB-Zarr asset.
 
 ## Neuralynx tetrode files
 

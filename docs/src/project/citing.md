@@ -9,16 +9,27 @@ BibTeX, as `cffconvert -f bibtex` emits it from `CITATION.cff` (rename the
 key):
 
 ```bibtex
-@misc{YourReferenceHere,
-author = {Tartanoglu, Can H.},
-month = {12},
-title = {Sorrel},
-url = {https://sorrel.beloda.co/},
-year = {2026}
+@software{Tartanoglu_Sorrel_2026,
+  author = {Tartanoglu, Can H.},
+  license = {MIT OR Apache-2.0},
+  month = {12},
+  title = {{Sorrel}},
+  url = {https://sorrel.beloda.co/},
+  version = {0.6.0},
+  year = {2026}
 }
 ```
 
-Regenerate it after editing `CITATION.cff`:
+## Manuscript co-authors and metadata
+
+`CITATION.cff` is structured for multi-author manuscript submission: commented
+placeholders for `orcid`, `affiliation`, additional co-author entries under
+`authors`, and a `preferred-citation` article block are ready to uncomment and
+fill once co-author details and a preprint or journal DOI are finalized. Keep
+placeholder fields commented out until real values are supplied so CFF 1.2.0
+schema validation stays green.
+
+Validate and regenerate BibTeX after editing `CITATION.cff`:
 
 ```sh
 nix shell nixpkgs#uv -c uvx cffconvert --validate
@@ -27,9 +38,10 @@ nix shell nixpkgs#uv -c uvx cffconvert -f bibtex
 
 ## Authorship and funding
 
-Sorrel is independent work. It was written entirely by Can H. Tartanoglu,
-without institutional affiliation, and funded entirely by the author, with no
-external funding.
+Sorrel was created and is maintained by Can H. Tartanoglu as independent
+open-source work without external funding. Manuscript co-authors contributing
+evaluation, benchmarking, or domain validation are listed in `CITATION.cff`
+once finalized for submission.
 
 ## Acknowledgments
 
