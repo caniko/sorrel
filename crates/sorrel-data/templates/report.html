@@ -54,6 +54,15 @@ polyline.wf.peak{stroke:var(--peak);stroke-width:1.9}
 text.wf{font-size:9px;fill:var(--faint);text-anchor:middle}
 text.wf.peak{fill:var(--peak);font-weight:600}
 .dots{fill:none;stroke:var(--dots);stroke-width:2.4;stroke-linecap:round;opacity:.5;vector-effect:non-scaling-stroke}
+.bg-dots,.fg-dots{fill:none;stroke-linecap:round}
+.bg-dots{stroke:var(--faint);stroke-width:1.6}
+.fg-dots{stroke:var(--peak);stroke-width:2.6;opacity:.85}
+.bg-bars{fill:var(--faint)}
+.fg-bars{fill:var(--peak);fill-opacity:.78}
+.iso-line{stroke:var(--review);stroke-width:1.5;stroke-dasharray:4 3}
+.features{grid-column:span 2}
+.features figcaption span{color:var(--muted)}
+.features figcaption b{color:var(--peak)}
 .tick{font-size:9px;fill:var(--faint)}
 .iqr{fill:var(--dots);fill-opacity:.25}
 .median{fill:none;stroke:var(--peak);stroke-width:1.5;vector-effect:non-scaling-stroke}
@@ -126,6 +135,8 @@ truncated_components: {{ g.truncated_components }}</p>
 <figure>{{ c.svgs.acg|safe }}<figcaption><span>−50</span><b>ACG</b><span>+50 ms</span></figcaption></figure>
 <figure class="amp">{% if let Some(svg) = c.svgs.amplitude %}{{ svg|safe }}{% else %}<p class="none">no amplitudes</p>{% endif %}<figcaption><span>0</span><b>amplitude over time</b><span>{{ duration_min }} min</span></figcaption></figure>
 {% if let Some(svg) = c.svgs.amplitude_iqr %}<figure class="amp">{{ svg|safe }}<figcaption><b>amplitude over time (median + IQR)</b></figcaption></figure>{% endif %}
+{% if let Some(svg) = c.svgs.feature_scatter %}<figure class="features">{{ svg|safe }}<figcaption><b>PC0 vs PC1 · cluster</b><span>background in gray</span></figcaption></figure>{% endif %}
+{% if let Some(svg) = c.svgs.mahalanobis_sep %}<figure class="features">{{ svg|safe }}<figcaption><b>Mahalanobis separation · log₁₀(1 + D²)</b><span>peak-normalized · dashed: isolation distance² when defined</span></figcaption></figure>{% endif %}
 </div>
 <table class="all"><tbody>
 {%- for (name, v) in c.metrics %}

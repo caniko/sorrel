@@ -52,8 +52,9 @@ pub use metrics::{
     sliding_refractory_argmin, std_amplitude, RefractoryParams,
 };
 pub use metrics_iso::{
-    isolation_metrics, lda_d_prime, nn_isolation_metric, pairwise_separation,
-    simplified_silhouette, IsolationMetrics, PairwiseSeparation, MIN_CLUSTER_SPIKES,
+    isolation_metrics, lda_d_prime, mahalanobis_sq_distributions, nn_isolation_metric,
+    pairwise_separation, simplified_silhouette, IsolationMetrics, PairwiseSeparation,
+    MIN_CLUSTER_SPIKES,
 };
 pub use quality::{quality_breakdown, QualityBreakdown};
 pub use refractory::{
