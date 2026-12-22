@@ -1,0 +1,902 @@
+{
+  "assets": [
+    {
+      "asset_etag": "\"000939-a5801-200924-etag-v1\"",
+      "asset_format": "nwb_hdf5",
+      "asset_id": "dandi-000939-sub-A5801-ses-200924",
+      "asset_path": "sub-A5801/sub-A5801_ses-200924_behavior+ecephys.nwb",
+      "asset_sha256": "fcb73418f2f8e6042e59d3ead5c204d8ecae1ff92c776231336d929e703c0901",
+      "audit_status": "verified",
+      "baseline_hash": "14698c6817b3fdd8182b2137a072327ccdf03978c0090726faafecfa2be4846d",
+      "curation_audit_path": "000939/dandi-000939-sub-A5801-ses-200924/14698c6817b3fdd8/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "8b62dd0423d1bb8b46b9384e5aa1d717d55132b6df75776ffd559965ac3c2e92",
+      "dandiset_id": "000939",
+      "dandiset_version": "0.261016.2310",
+      "gates": {
+        "all_gates_passed": true,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": 20000.0,
+          "declared_lfp_rate_hz": 1250.0,
+          "min_nonzero_isi_s": 5e-05,
+          "passed": true,
+          "reasons": [],
+          "status": "verified",
+          "units_resolution_hz": 20000.0,
+          "verified_sample_rate_hz": 20000.0
+        },
+        "gate2_multisegment_exposure": {
+          "checked": true,
+          "exposure_corrected_units": 0,
+          "exposure_ratio_vs_naive": 1.0,
+          "n_epochs": 1,
+          "naive_span_s": 240.0,
+          "out_of_epoch_spikes": 0,
+          "passed": true,
+          "recorded_duration_s": 240.0
+        },
+        "gate3_multishank_discrimination": {
+          "checked": true,
+          "multishank_false_positives_suppressed": 0,
+          "passed": true
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 1,
+        "oversplit_drift_pairs": 1,
+        "refractory_contaminated_good": 2,
+        "silent_dropout_epochs": 2
+      },
+      "multisegment_exposure_corrected_units": 0,
+      "multishank_false_positives_suppressed": 0,
+      "n_epochs": 1,
+      "n_good_labeled_units": 16,
+      "n_overlay_records": 6,
+      "n_spikes": 23607,
+      "n_units": 16,
+      "n_units_in_verified_drift_pairs": 2,
+      "naive_span_s": 240.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000939/dandi-000939-sub-A5801-ses-200924/14698c6817b3fdd8/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "7091e088826fcfe8f4edd7d3e13d35c6760061b9a707dc67f2332a95277a3554",
+      "recorded_duration_s": 240.0,
+      "species": "Mus musculus",
+      "verified_findings": [
+        {
+          "excess_ratio": 36.702,
+          "issue_kind": "duplicate_spikes",
+          "original_label": "good",
+          "same_shank_dup_pairs": 78,
+          "same_shank_zero_lag_pairs": 0,
+          "summary": "Verified 78 same-shank <0.5 ms duplicate pairs (36.7x chance)",
+          "unit_id": 13
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 240.0,
+          "rp_contamination_multisegment": 1.0,
+          "rp_contamination_naive_span": 1.0,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=1.000 (> 0.10)",
+          "unit_id": 13
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 240.0,
+          "rp_contamination_multisegment": 0.304262,
+          "rp_contamination_naive_span": 0.304262,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=0.304 (> 0.10)",
+          "unit_id": 14
+        },
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.501934,
+          "longest_intra_epoch_gap_s": 120.4643,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 120.5 s (50.2% of recorded exposure)",
+          "unit_id": 15
+        },
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.500663,
+          "longest_intra_epoch_gap_s": 120.1592,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 120.2 s (50.1% of recorded exposure)",
+          "unit_id": 16
+        },
+        {
+          "dist_um": 24.0,
+          "issue_kind": "oversplit_drift_pairs",
+          "merged_rp_contamination": 0.0,
+          "partner_unit_id": 16,
+          "presence_complement": 0.88,
+          "summary": "Verified over-split drift pair (15, 16): cos=0.94, merged_rp=0.000",
+          "template_cosine": 0.94,
+          "unit_id": 15
+        }
+      ],
+      "zarr_checksum": null
+    },
+    {
+      "asset_etag": "\"000939-a3711-200810b-etag-v1\"",
+      "asset_format": "nwb_hdf5",
+      "asset_id": "dandi-000939-sub-A3711-ses-200810b",
+      "asset_path": "sub-A3711/sub-A3711_ses-200810b_behavior+ecephys.nwb",
+      "asset_sha256": "764313164724006ece7189580c3bcd793167d325d1766e7b1ab8b39752cb2385",
+      "audit_status": "verified",
+      "baseline_hash": "553753b1fa608988308c7a77f89d2580521f811790c4ae970e16bbeb0e947494",
+      "curation_audit_path": "000939/dandi-000939-sub-A3711-ses-200810b/553753b1fa608988/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "41afa2ed643bab751545bb7576b9e1cb1816e0edb2e102a30ef34d6abd20adf5",
+      "dandiset_id": "000939",
+      "dandiset_version": "0.261016.2310",
+      "gates": {
+        "all_gates_passed": true,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": 20000.0,
+          "declared_lfp_rate_hz": 1250.0,
+          "min_nonzero_isi_s": 5e-05,
+          "passed": true,
+          "reasons": [],
+          "status": "verified",
+          "units_resolution_hz": 20000.0,
+          "verified_sample_rate_hz": 20000.0
+        },
+        "gate2_multisegment_exposure": {
+          "checked": true,
+          "exposure_corrected_units": 2,
+          "exposure_ratio_vs_naive": 0.210526,
+          "n_epochs": 2,
+          "naive_span_s": 1140.0,
+          "out_of_epoch_spikes": 0,
+          "passed": true,
+          "recorded_duration_s": 240.0
+        },
+        "gate3_multishank_discrimination": {
+          "checked": true,
+          "multishank_false_positives_suppressed": 0,
+          "passed": true
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 0,
+        "oversplit_drift_pairs": 0,
+        "refractory_contaminated_good": 1,
+        "silent_dropout_epochs": 0
+      },
+      "multisegment_exposure_corrected_units": 2,
+      "multishank_false_positives_suppressed": 0,
+      "n_epochs": 2,
+      "n_good_labeled_units": 11,
+      "n_overlay_records": 1,
+      "n_spikes": 17606,
+      "n_units": 11,
+      "n_units_in_verified_drift_pairs": 0,
+      "naive_span_s": 1140.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000939/dandi-000939-sub-A3711-ses-200810b/553753b1fa608988/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "e39757ef96319eee96316f40302f2eb42c661754d11208a06cc4c32dd1cf3002",
+      "recorded_duration_s": 240.0,
+      "species": "Mus musculus",
+      "verified_findings": [
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 240.0,
+          "rp_contamination_multisegment": 0.277853,
+          "rp_contamination_naive_span": 1.0,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=0.278 (> 0.10)",
+          "unit_id": 11
+        }
+      ],
+      "zarr_checksum": null
+    },
+    {
+      "asset_etag": "\"000067-sub-ee-088-etag-v1\"",
+      "asset_format": "nwb_hdf5",
+      "asset_id": "dandi-000067-sub-EE-ses-EE-088",
+      "asset_path": "sub-EE/sub-EE_ses-EE-088_behavior+ecephys.nwb",
+      "asset_sha256": "faf08bd2383a45ee489f9c3829701cc71a69bc7e08ef3de9d5397d1a750bee6c",
+      "audit_status": "gate1_clock_mismatch_blocked",
+      "baseline_hash": "79752984a4d2e56fabaf29e6fd7b574d9c73b6a2a00cf11c619b58e26c0c042b",
+      "curation_audit_path": "000067/dandi-000067-sub-EE-ses-EE-088/79752984a4d2e56f/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "6b3e4034a9ccaea0c85287241a0d9a7c9b27324f46b6bb45e8905bc193a14f63",
+      "dandiset_id": "000067",
+      "dandiset_version": "0.261106.2004",
+      "gates": {
+        "all_gates_passed": false,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": null,
+          "declared_lfp_rate_hz": 1250.0,
+          "min_nonzero_isi_s": 0.0001,
+          "passed": false,
+          "reasons": [
+            "inferred_rate_in_lfp_band (1250.0 Hz < 10000 Hz AP floor)",
+            "inferred_rate_matches_lfp_series_without_ap_series (1250.0 Hz)",
+            "empirical_isi_finer_than_declared_clock (min_isi=0.1000 ms < 0.25/1250.0 Hz)"
+          ],
+          "status": "clock_scaling_mismatch_blocked",
+          "units_resolution_hz": null,
+          "verified_sample_rate_hz": null
+        },
+        "gate2_multisegment_exposure": {
+          "checked": false,
+          "reason": "blocked_by_gate1"
+        },
+        "gate3_multishank_discrimination": {
+          "checked": false,
+          "reason": "blocked_by_gate1"
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 0,
+        "oversplit_drift_pairs": 0,
+        "refractory_contaminated_good": 0,
+        "silent_dropout_epochs": 0
+      },
+      "multisegment_exposure_corrected_units": 0,
+      "multishank_false_positives_suppressed": 0,
+      "n_epochs": 1,
+      "n_good_labeled_units": 8,
+      "n_overlay_records": 0,
+      "n_spikes": 7210,
+      "n_units": 8,
+      "naive_span_s": 180.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000067/dandi-000067-sub-EE-ses-EE-088/79752984a4d2e56f/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "recorded_duration_s": 180.0,
+      "species": "Rattus norvegicus",
+      "verified_findings": [],
+      "zarr_checksum": null
+    },
+    {
+      "asset_etag": "\"000409-cshl049-zarr-etag-v1\"",
+      "asset_format": "nwb_zarr",
+      "asset_id": "dandi-000409-ibl-np1-zarr",
+      "asset_path": "sub-CSHL049/sub-CSHL049_ses-20200108_behavior+ecephys.nwb.zarr",
+      "asset_sha256": "1ea1a0a798037c2184194ca38adbd85ed3c5bf0659a51976bd20f97e72966916",
+      "audit_status": "verified",
+      "baseline_hash": "a7d4ebc7ae4493cf7fba18021f26b2ae12679d339d879ab41bee5e40d58ce515",
+      "curation_audit_path": "000409/dandi-000409-ibl-np1-zarr/a7d4ebc7ae4493cf/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "99302eb459178eb55b71fbee2b8c9204b39270f72b1ccbdfd0295a7f43c9391c",
+      "dandiset_id": "000409",
+      "dandiset_version": "0.230829.2050",
+      "gates": {
+        "all_gates_passed": true,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": 30000.0,
+          "declared_lfp_rate_hz": 2500.0,
+          "min_nonzero_isi_s": 3.3333e-05,
+          "passed": true,
+          "reasons": [],
+          "status": "verified",
+          "units_resolution_hz": 30000.0,
+          "verified_sample_rate_hz": 30000.0
+        },
+        "gate2_multisegment_exposure": {
+          "checked": true,
+          "exposure_corrected_units": 0,
+          "exposure_ratio_vs_naive": 1.0,
+          "n_epochs": 1,
+          "naive_span_s": 300.0,
+          "out_of_epoch_spikes": 0,
+          "passed": true,
+          "recorded_duration_s": 300.0
+        },
+        "gate3_multishank_discrimination": {
+          "checked": true,
+          "multishank_false_positives_suppressed": 0,
+          "passed": true
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 1,
+        "oversplit_drift_pairs": 1,
+        "refractory_contaminated_good": 2,
+        "silent_dropout_epochs": 3
+      },
+      "multisegment_exposure_corrected_units": 0,
+      "multishank_false_positives_suppressed": 0,
+      "n_epochs": 1,
+      "n_good_labeled_units": 19,
+      "n_overlay_records": 7,
+      "n_spikes": 36785,
+      "n_units": 21,
+      "n_units_in_verified_drift_pairs": 2,
+      "naive_span_s": 300.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000409/dandi-000409-ibl-np1-zarr/a7d4ebc7ae4493cf/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "afbcb12b7dc4e976e644a994370e07d9a44f1c5213210773ffdc18f6771c0f9d",
+      "recorded_duration_s": 300.0,
+      "species": "Mus musculus",
+      "verified_findings": [
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.253688,
+          "longest_intra_epoch_gap_s": 76.1064,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 76.1 s (25.4% of recorded exposure)",
+          "unit_id": 17
+        },
+        {
+          "excess_ratio": 26.185,
+          "issue_kind": "duplicate_spikes",
+          "original_label": "good",
+          "same_shank_dup_pairs": 91,
+          "same_shank_zero_lag_pairs": 91,
+          "summary": "Verified 91 same-shank <0.5 ms duplicate pairs (26.2x chance)",
+          "unit_id": 18
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 300.0,
+          "rp_contamination_multisegment": 1.0,
+          "rp_contamination_naive_span": 1.0,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=1.000 (> 0.10)",
+          "unit_id": 18
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 300.0,
+          "rp_contamination_multisegment": 0.359868,
+          "rp_contamination_naive_span": 0.359868,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=0.360 (> 0.10)",
+          "unit_id": 19
+        },
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.483688,
+          "longest_intra_epoch_gap_s": 145.1065,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 145.1 s (48.4% of recorded exposure)",
+          "unit_id": 20
+        },
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.51667,
+          "longest_intra_epoch_gap_s": 155.0009,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 155.0 s (51.7% of recorded exposure)",
+          "unit_id": 21
+        },
+        {
+          "dist_um": 32.0,
+          "issue_kind": "oversplit_drift_pairs",
+          "merged_rp_contamination": 0.0,
+          "partner_unit_id": 21,
+          "presence_complement": 0.91,
+          "summary": "Verified over-split drift pair (20, 21): cos=0.92, merged_rp=0.000",
+          "template_cosine": 0.92,
+          "unit_id": 20
+        }
+      ],
+      "zarr_checksum": "d41d8cd98f00b204e9800998ecf8427e-42--1048576"
+    },
+    {
+      "asset_etag": "\"000021-allen-715093703-etag-v1\"",
+      "asset_format": "nwb_hdf5",
+      "asset_id": "dandi-000021-allen-np1-multiprobe",
+      "asset_path": "sub-715093703/sub-715093703_ses-715093703_ecephys.nwb",
+      "asset_sha256": "0399aca0f077f6979610e3841b513d4805cda7ecec9e57ee4f9de915d412d024",
+      "audit_status": "verified",
+      "baseline_hash": "28f552c36982e5dd2bc181d4b002e10140ef505b965cedfc3e8d09ed8ff33f71",
+      "curation_audit_path": "000021/dandi-000021-allen-np1-multiprobe/28f552c36982e5dd/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "0752437a7bedf6399ff16a0d72afb6085f7fec598a7e635687859f97773a5722",
+      "dandiset_id": "000021",
+      "dandiset_version": "0.210812.1515",
+      "gates": {
+        "all_gates_passed": true,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": 30000.0,
+          "declared_lfp_rate_hz": 2500.0,
+          "min_nonzero_isi_s": 0.0001,
+          "passed": true,
+          "reasons": [],
+          "status": "verified",
+          "units_resolution_hz": 30000.0,
+          "verified_sample_rate_hz": 30000.0
+        },
+        "gate2_multisegment_exposure": {
+          "checked": true,
+          "exposure_corrected_units": 0,
+          "exposure_ratio_vs_naive": 1.0,
+          "n_epochs": 1,
+          "naive_span_s": 240.0,
+          "out_of_epoch_spikes": 0,
+          "passed": true,
+          "recorded_duration_s": 240.0
+        },
+        "gate3_multishank_discrimination": {
+          "checked": true,
+          "multishank_false_positives_suppressed": 1,
+          "passed": true
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 1,
+        "oversplit_drift_pairs": 0,
+        "refractory_contaminated_good": 1,
+        "silent_dropout_epochs": 0
+      },
+      "multisegment_exposure_corrected_units": 0,
+      "multishank_false_positives_suppressed": 1,
+      "n_epochs": 1,
+      "n_good_labeled_units": 14,
+      "n_overlay_records": 2,
+      "n_spikes": 15821,
+      "n_units": 14,
+      "n_units_in_verified_drift_pairs": 0,
+      "naive_span_s": 240.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000021/dandi-000021-allen-np1-multiprobe/28f552c36982e5dd/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "af9c3682579cb730e6f84d1bdac61c83201466bf5181b3a4fb72c3b81aead9af",
+      "recorded_duration_s": 240.0,
+      "species": "Mus musculus",
+      "verified_findings": [
+        {
+          "excess_ratio": 36.731,
+          "issue_kind": "duplicate_spikes",
+          "original_label": "good",
+          "same_shank_dup_pairs": 108,
+          "same_shank_zero_lag_pairs": 0,
+          "summary": "Verified 108 same-shank <0.5 ms duplicate pairs (36.7x chance)",
+          "unit_id": 14
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 240.0,
+          "rp_contamination_multisegment": 1.0,
+          "rp_contamination_naive_span": 1.0,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=1.000 (> 0.10)",
+          "unit_id": 14
+        }
+      ],
+      "zarr_checksum": null
+    },
+    {
+      "asset_etag": "\"000576-p62cs-zarr-etag-v1\"",
+      "asset_format": "nwb_zarr",
+      "asset_id": "dandi-000576-human-intracranial",
+      "asset_path": "sub-P62CS/sub-P62CS_ses-01_behavior+ecephys.nwb.zarr",
+      "asset_sha256": "13c5f972a5fb971e3a53b2635d83468f1efe8c568ac957dc5f771270d90e4d19",
+      "audit_status": "verified",
+      "baseline_hash": "a789db2a27baf9d0b6c2836101a9b8126ba46c7a5853d30c434851553c1339b6",
+      "curation_audit_path": "000576/dandi-000576-human-intracranial/a789db2a27baf9d0/.sorrel/curation_audit.json",
+      "curation_audit_sha256": "b306ded019cd51f928f2dd5b09654076a2285a3738b2dbacee8a1233c006d687",
+      "dandiset_id": "000576",
+      "dandiset_version": "0.240610.1800",
+      "gates": {
+        "all_gates_passed": true,
+        "gate1_clock_scaling": {
+          "declared_ap_rate_hz": 32000.0,
+          "declared_lfp_rate_hz": 1000.0,
+          "min_nonzero_isi_s": 3.125e-05,
+          "passed": true,
+          "reasons": [],
+          "status": "verified",
+          "units_resolution_hz": 32000.0,
+          "verified_sample_rate_hz": 32000.0
+        },
+        "gate2_multisegment_exposure": {
+          "checked": true,
+          "exposure_corrected_units": 0,
+          "exposure_ratio_vs_naive": 1.0,
+          "n_epochs": 1,
+          "naive_span_s": 260.0,
+          "out_of_epoch_spikes": 0,
+          "passed": true,
+          "recorded_duration_s": 260.0
+        },
+        "gate3_multishank_discrimination": {
+          "checked": true,
+          "multishank_false_positives_suppressed": 0,
+          "passed": true
+        }
+      },
+      "issue_counts": {
+        "duplicate_spikes": 0,
+        "oversplit_drift_pairs": 0,
+        "refractory_contaminated_good": 1,
+        "silent_dropout_epochs": 1
+      },
+      "multisegment_exposure_corrected_units": 0,
+      "multishank_false_positives_suppressed": 0,
+      "n_epochs": 1,
+      "n_good_labeled_units": 12,
+      "n_overlay_records": 2,
+      "n_spikes": 15804,
+      "n_units": 12,
+      "n_units_in_verified_drift_pairs": 0,
+      "naive_span_s": 260.0,
+      "overlay_chain_valid": true,
+      "overlay_journal_path": "000576/dandi-000576-human-intracranial/a789db2a27baf9d0/.sorrel/overlay.journal.jsonl",
+      "overlay_journal_sha256": "49dd5ad6dcfa0897954913dd5247093e512a7e66d57b4fc2fede7baa34635740",
+      "recorded_duration_s": 260.0,
+      "species": "Homo sapiens",
+      "verified_findings": [
+        {
+          "dropout_epoch_index": 0,
+          "issue_kind": "silent_dropout_epochs",
+          "longest_intra_epoch_gap_frac": 0.2525,
+          "longest_intra_epoch_gap_s": 65.6501,
+          "original_label": "good",
+          "summary": "Verified intra-epoch silent dropout of 65.7 s (25.2% of recorded exposure)",
+          "unit_id": 11
+        },
+        {
+          "issue_kind": "refractory_contaminated_good",
+          "original_label": "good",
+          "recorded_duration_s": 260.0,
+          "rp_contamination_multisegment": 0.300612,
+          "rp_contamination_naive_span": 0.300612,
+          "summary": "Good-labeled unit fails verified multi-segment rp_contamination=0.301 (> 0.10)",
+          "unit_id": 12
+        }
+      ],
+      "zarr_checksum": "098f6bcd4621d373cade4e832627b4f6-18--524288"
+    }
+  ],
+  "figure5_summary": [
+    {
+      "category": "duplicate_spikes",
+      "ci_hi": 0.112547,
+      "ci_lo": 0.013882,
+      "count": 3,
+      "denominator": 74,
+      "panel": "A_archive_issue_prevalence",
+      "rate": 0.040541
+    },
+    {
+      "category": "refractory_contaminated_good",
+      "ci_hi": 0.18735,
+      "ci_lo": 0.047896,
+      "count": 7,
+      "denominator": 72,
+      "panel": "A_archive_issue_prevalence",
+      "rate": 0.097222
+    },
+    {
+      "category": "silent_dropout_epochs",
+      "ci_hi": 0.165819,
+      "ci_lo": 0.03769,
+      "count": 6,
+      "denominator": 74,
+      "panel": "A_archive_issue_prevalence",
+      "rate": 0.081081
+    },
+    {
+      "category": "oversplit_drift_pairs",
+      "ci_hi": 0.130904,
+      "ci_lo": 0.021219,
+      "count": 4,
+      "denominator": 74,
+      "panel": "A_archive_issue_prevalence",
+      "rate": 0.054054
+    },
+    {
+      "asset_id": "dandi-000939-sub-A5801-ses-200924",
+      "audit_status": "verified",
+      "category": "duplicate_spikes",
+      "count": 1,
+      "dandiset_id": "000939",
+      "denominator": 16,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0625
+    },
+    {
+      "asset_id": "dandi-000939-sub-A5801-ses-200924",
+      "audit_status": "verified",
+      "category": "refractory_contaminated_good",
+      "count": 2,
+      "dandiset_id": "000939",
+      "denominator": 16,
+      "panel": "B_per_asset_triage",
+      "rate": 0.125
+    },
+    {
+      "asset_id": "dandi-000939-sub-A5801-ses-200924",
+      "audit_status": "verified",
+      "category": "silent_dropout_epochs",
+      "count": 2,
+      "dandiset_id": "000939",
+      "denominator": 16,
+      "panel": "B_per_asset_triage",
+      "rate": 0.125
+    },
+    {
+      "asset_id": "dandi-000939-sub-A5801-ses-200924",
+      "audit_status": "verified",
+      "category": "oversplit_drift_pairs",
+      "count": 1,
+      "dandiset_id": "000939",
+      "denominator": 16,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0625
+    },
+    {
+      "asset_id": "dandi-000939-sub-A3711-ses-200810b",
+      "audit_status": "verified",
+      "category": "duplicate_spikes",
+      "count": 0,
+      "dandiset_id": "000939",
+      "denominator": 11,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000939-sub-A3711-ses-200810b",
+      "audit_status": "verified",
+      "category": "refractory_contaminated_good",
+      "count": 1,
+      "dandiset_id": "000939",
+      "denominator": 11,
+      "panel": "B_per_asset_triage",
+      "rate": 0.090909
+    },
+    {
+      "asset_id": "dandi-000939-sub-A3711-ses-200810b",
+      "audit_status": "verified",
+      "category": "silent_dropout_epochs",
+      "count": 0,
+      "dandiset_id": "000939",
+      "denominator": 11,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000939-sub-A3711-ses-200810b",
+      "audit_status": "verified",
+      "category": "oversplit_drift_pairs",
+      "count": 0,
+      "dandiset_id": "000939",
+      "denominator": 11,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000067-sub-EE-ses-EE-088",
+      "audit_status": "gate1_clock_mismatch_blocked",
+      "category": "duplicate_spikes",
+      "count": 0,
+      "dandiset_id": "000067",
+      "denominator": 8,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000067-sub-EE-ses-EE-088",
+      "audit_status": "gate1_clock_mismatch_blocked",
+      "category": "refractory_contaminated_good",
+      "count": 0,
+      "dandiset_id": "000067",
+      "denominator": 8,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000067-sub-EE-ses-EE-088",
+      "audit_status": "gate1_clock_mismatch_blocked",
+      "category": "silent_dropout_epochs",
+      "count": 0,
+      "dandiset_id": "000067",
+      "denominator": 8,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000067-sub-EE-ses-EE-088",
+      "audit_status": "gate1_clock_mismatch_blocked",
+      "category": "oversplit_drift_pairs",
+      "count": 0,
+      "dandiset_id": "000067",
+      "denominator": 8,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000409-ibl-np1-zarr",
+      "audit_status": "verified",
+      "category": "duplicate_spikes",
+      "count": 1,
+      "dandiset_id": "000409",
+      "denominator": 21,
+      "panel": "B_per_asset_triage",
+      "rate": 0.047619
+    },
+    {
+      "asset_id": "dandi-000409-ibl-np1-zarr",
+      "audit_status": "verified",
+      "category": "refractory_contaminated_good",
+      "count": 2,
+      "dandiset_id": "000409",
+      "denominator": 19,
+      "panel": "B_per_asset_triage",
+      "rate": 0.105263
+    },
+    {
+      "asset_id": "dandi-000409-ibl-np1-zarr",
+      "audit_status": "verified",
+      "category": "silent_dropout_epochs",
+      "count": 3,
+      "dandiset_id": "000409",
+      "denominator": 21,
+      "panel": "B_per_asset_triage",
+      "rate": 0.142857
+    },
+    {
+      "asset_id": "dandi-000409-ibl-np1-zarr",
+      "audit_status": "verified",
+      "category": "oversplit_drift_pairs",
+      "count": 1,
+      "dandiset_id": "000409",
+      "denominator": 21,
+      "panel": "B_per_asset_triage",
+      "rate": 0.047619
+    },
+    {
+      "asset_id": "dandi-000021-allen-np1-multiprobe",
+      "audit_status": "verified",
+      "category": "duplicate_spikes",
+      "count": 1,
+      "dandiset_id": "000021",
+      "denominator": 14,
+      "panel": "B_per_asset_triage",
+      "rate": 0.071429
+    },
+    {
+      "asset_id": "dandi-000021-allen-np1-multiprobe",
+      "audit_status": "verified",
+      "category": "refractory_contaminated_good",
+      "count": 1,
+      "dandiset_id": "000021",
+      "denominator": 14,
+      "panel": "B_per_asset_triage",
+      "rate": 0.071429
+    },
+    {
+      "asset_id": "dandi-000021-allen-np1-multiprobe",
+      "audit_status": "verified",
+      "category": "silent_dropout_epochs",
+      "count": 0,
+      "dandiset_id": "000021",
+      "denominator": 14,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000021-allen-np1-multiprobe",
+      "audit_status": "verified",
+      "category": "oversplit_drift_pairs",
+      "count": 0,
+      "dandiset_id": "000021",
+      "denominator": 14,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000576-human-intracranial",
+      "audit_status": "verified",
+      "category": "duplicate_spikes",
+      "count": 0,
+      "dandiset_id": "000576",
+      "denominator": 12,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "asset_id": "dandi-000576-human-intracranial",
+      "audit_status": "verified",
+      "category": "refractory_contaminated_good",
+      "count": 1,
+      "dandiset_id": "000576",
+      "denominator": 12,
+      "panel": "B_per_asset_triage",
+      "rate": 0.083333
+    },
+    {
+      "asset_id": "dandi-000576-human-intracranial",
+      "audit_status": "verified",
+      "category": "silent_dropout_epochs",
+      "count": 1,
+      "dandiset_id": "000576",
+      "denominator": 12,
+      "panel": "B_per_asset_triage",
+      "rate": 0.083333
+    },
+    {
+      "asset_id": "dandi-000576-human-intracranial",
+      "audit_status": "verified",
+      "category": "oversplit_drift_pairs",
+      "count": 0,
+      "dandiset_id": "000576",
+      "denominator": 12,
+      "panel": "B_per_asset_triage",
+      "rate": 0.0
+    },
+    {
+      "category": "gate1_clock_mismatch_blocked_assets",
+      "count": 1,
+      "denominator": 6,
+      "panel": "C_double_verification_gates",
+      "rate": 0.166667
+    },
+    {
+      "category": "gate2_multisegment_exposure_corrected_units",
+      "count": 2,
+      "denominator": 74,
+      "panel": "C_double_verification_gates",
+      "rate": 0.027027
+    },
+    {
+      "category": "gate3_multishank_false_positives_suppressed",
+      "count": 1,
+      "denominator": 74,
+      "panel": "C_double_verification_gates",
+      "rate": 0.013514
+    }
+  ],
+  "gate_verification_summary": {
+    "clock_scaling_blocked_assets": 1,
+    "clock_scaling_checked_assets": 6,
+    "epoch_containment_blocked_assets": 0,
+    "multisegment_checked_assets": 5,
+    "multisegment_exposure_corrected_units": 2,
+    "multishank_checked_assets": 5,
+    "multishank_false_positives_suppressed": 1
+  },
+  "manifest_summary": {
+    "n_assets_attempted": 6,
+    "n_assets_gate_blocked": 1,
+    "n_assets_verified": 5,
+    "n_dandisets": 5,
+    "n_good_labeled_units_verified": 72,
+    "n_total_units_verified": 74
+  },
+  "prevalence_summary": {
+    "duplicate_spikes": {
+      "ci_hi": 0.112547,
+      "ci_lo": 0.013882,
+      "count": 3,
+      "denominator": 74,
+      "rate": 0.040541
+    },
+    "oversplit_drift_pairs": {
+      "ci_hi": 0.130904,
+      "ci_lo": 0.021219,
+      "count": 4,
+      "denominator": 74,
+      "n_verified_pairs": 2,
+      "rate": 0.054054
+    },
+    "refractory_contaminated_good": {
+      "ci_hi": 0.18735,
+      "ci_lo": 0.047896,
+      "count": 7,
+      "denominator": 72,
+      "rate": 0.097222
+    },
+    "silent_dropout_epochs": {
+      "ci_hi": 0.165819,
+      "ci_lo": 0.03769,
+      "count": 6,
+      "denominator": 74,
+      "rate": 0.081081
+    }
+  },
+  "provenance": {
+    "auditor_sha256": "f9aee0d86cfaf9eb0248e5492fd6473a2ad65dd65f095d935f31e39c67546b99",
+    "auditor_version": "dandi-audit-1.0.0",
+    "generated_utc": "2026-12-17T20:21:09Z",
+    "mode": "fixture",
+    "non_destructive_verified": true
+  },
+  "schema_version": "sorrel.dandi_audit/v1"
+}

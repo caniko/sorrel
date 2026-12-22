@@ -1,0 +1,160 @@
+{
+  "dandi_asset_pin": {
+    "asset_etag": "\"000021-allen-715093703-etag-v1\"",
+    "asset_format": "nwb_hdf5",
+    "asset_id": "dandi-000021-allen-np1-multiprobe",
+    "asset_path": "sub-715093703/sub-715093703_ses-715093703_ecephys.nwb",
+    "asset_sha256": "0399aca0f077f6979610e3841b513d4805cda7ecec9e57ee4f9de915d412d024",
+    "dandiset_id": "000021",
+    "dandiset_version": "0.210812.1515",
+    "non_destructive": true,
+    "pin_provenance": "fixture_synthetic_pin",
+    "zarr_checksum": null
+  },
+  "dataset": {
+    "baseline_hash": "28f552c36982e5dd2bc181d4b002e10140ef505b965cedfc3e8d09ed8ff33f71",
+    "channel_count": 384,
+    "duration_samples": 7200000,
+    "duration_seconds": 240.0,
+    "duration_source": "verified_multisegment_epochs",
+    "expected_spikes": 15821,
+    "final_spikes": 15821,
+    "final_units": 14,
+    "final_units_by_label": {
+      "good": 14,
+      "mua": 0,
+      "noise": 0,
+      "unsorted": 0
+    },
+    "initial_root_units": 14,
+    "initial_spikes": 15821,
+    "sample_rate_hz": 30000.0,
+    "spike_conservation": true
+  },
+  "double_verification_gates": {
+    "all_gates_passed": true,
+    "gate1_clock_scaling": {
+      "declared_ap_rate_hz": 30000.0,
+      "declared_lfp_rate_hz": 2500.0,
+      "min_nonzero_isi_s": 0.0001,
+      "passed": true,
+      "reasons": [],
+      "status": "verified",
+      "units_resolution_hz": 30000.0,
+      "verified_sample_rate_hz": 30000.0
+    },
+    "gate2_multisegment_exposure": {
+      "checked": true,
+      "exposure_corrected_units": 0,
+      "exposure_ratio_vs_naive": 1.0,
+      "n_epochs": 1,
+      "naive_span_s": 240.0,
+      "out_of_epoch_spikes": 0,
+      "passed": true,
+      "recorded_duration_s": 240.0
+    },
+    "gate3_multishank_discrimination": {
+      "checked": true,
+      "multishank_false_positives_suppressed": 1,
+      "passed": true
+    }
+  },
+  "lineage": {
+    "final_units_by_origin": {
+      "root": 14
+    },
+    "parent_depth": {
+      "max": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0
+    }
+  },
+  "schema": "sorrel.curation_audit/v1",
+  "software": {
+    "backend": "dandi_nwb_hdf5",
+    "feature_flags": [
+      "dandi",
+      "non_destructive_overlay"
+    ],
+    "sorrel_version": "dandi-audit-1.0.0"
+  },
+  "telemetry": {
+    "active_path": {
+      "active_ms": 0,
+      "clock_skew_events": 0,
+      "node_count": 2,
+      "sensitivity_ms": {
+        "120000": 0,
+        "180000": 0,
+        "30000": 0,
+        "300000": 0,
+        "60000": 0,
+        "600000": 0
+      },
+      "uncapped_ms": 0
+    },
+    "actors": {
+      "Algo:dandi-audit-1.0.0": {
+        "active_path": {
+          "active_ms": 0,
+          "commands": {
+            "Note": 2,
+            "Tag": 2
+          },
+          "edits": 2
+        },
+        "active_seconds_per_curated_root": 0.0,
+        "curated_root_units": 1,
+        "full_dag": {
+          "active_ms": 0,
+          "commands": {
+            "Note": 2,
+            "Tag": 2
+          },
+          "edits": 2
+        },
+        "survival_rate": 1.0
+      }
+    },
+    "branch_count": 1,
+    "chain_valid": true,
+    "full_dag": {
+      "active_ms": 0,
+      "clock_skew_events": 0,
+      "node_count": 2,
+      "sensitivity_ms": {
+        "120000": 0,
+        "180000": 0,
+        "30000": 0,
+        "300000": 0,
+        "60000": 0,
+        "600000": 0
+      },
+      "uncapped_ms": 0
+    },
+    "head": 1,
+    "head_hash": "6da56463ffd8e8f5",
+    "head_moves": 0,
+    "idle_cap_ms": 180000,
+    "journal_hash": "af9c3682579cb730e6f84d1bdac61c83201466bf5181b3a4fb72c3b81aead9af",
+    "node_count": 2,
+    "propose_only": {
+      "acceptance_precision": null,
+      "accepted_proposals": 0,
+      "active_accepts": 0,
+      "branch_reverts": 0,
+      "decision_source": "journal_evidence",
+      "explicit_rejections": 0,
+      "human_override_rate": null,
+      "modified_accepts": 0,
+      "modified_after_accept_units": 0,
+      "negative_feedback_edits": 0,
+      "pending": 0,
+      "superseded": 0
+    },
+    "sealed_original_present": true
+  },
+  "verified_findings_count": 2
+}
