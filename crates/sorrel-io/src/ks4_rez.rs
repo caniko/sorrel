@@ -75,6 +75,7 @@ mod imp {
     /// moving runs between machines).
     #[derive(Debug, Clone, Default)]
     pub struct Ks4RezOpenParams {
+        /// Explicit paths must open; only stale paths embedded in MATLAB are optional.
         pub dat_path: Option<PathBuf>,
     }
 
@@ -156,13 +157,14 @@ mod imp {
             let channel_positions: Vec<[f32; 2]> =
                 (0..np).map(|i| [xs[i] as f32, ys[i] as f32]).collect();
 
+            let explicit = overrides.dat_path.is_some();
             let dat_path = overrides
                 .dat_path
                 .or_else(|| read_string_dataset(&ops, "fbinary").map(PathBuf::from))
                 .or_else(|| read_string_dataset(&ops, "fproc").map(PathBuf::from));
             let identity_bytes = provider_identity_bytes(path, dat_path.as_deref());
             let (trace_mmap, trace_ptr, trace_byte_len, n_samples) = match &dat_path {
-                Some(p) => map_dat(p, n_channels)?,
+                Some(p) => map_dat(p, n_channels, explicit)?,
                 None => (None, std::ptr::null(), 0usize, SampleIndex::new(0)),
             };
             let raw = trace_mmap.as_ref().and(dat_path).map(|path| RawFile {
@@ -310,8 +312,12 @@ mod imp {
         None
     }
 
-    fn map_dat(p: &Path, n_channels: u32) -> Result<(Option<Mmap>, *const u8, usize, SampleIndex)> {
-        if !p.exists() {
+    fn map_dat(
+        p: &Path,
+        n_channels: u32,
+        explicit: bool,
+    ) -> Result<(Option<Mmap>, *const u8, usize, SampleIndex)> {
+        if !explicit && !p.exists() {
             log::warn!(
                 "rez.mat recording path {} does not exist; trace view disabled",
                 p.display()
