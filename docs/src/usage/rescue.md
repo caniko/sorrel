@@ -65,6 +65,28 @@ A dry run is the default. It prints one row per target unit:
 | `isi_after`  | ISI-violation fraction after. Step 5 above applies to this column.             |
 | `min_r2`     | Lowest feature-calibration R² (see [New spike features](#new-spike-features)). |
 
+## Checking the null calibration
+
+`sorrel rescue <DATA_DIR> --json` reports `null_diagnostic` for each unit.
+Only the channel-shifted null sets `threshold` (the unit's `theta`). Two
+additional checks use the same residual without hybrid injections or channel
+shifts. One reverses each template in time. The other flips the polarity of
+the filter scores before peak selection. Both use the same competition and
+refractory rules as the real scan.
+
+- `ks_shifted_vs_reversed` and `ks_shifted_vs_flipped` measure the largest
+  gap between the cumulative peak-score distributions. These are distances
+  from 0 to 1, not p-values.
+- `fdr_shifted`, `fdr_reversed` and `fdr_flipped` count null peaks at or
+  above `threshold` per replicate, divided by the number of real detections
+  at that threshold before the ISI check. The ratios can exceed 1.
+- `calibration_failed` is `true` if either alternative ratio exceeds `--q`.
+  Review the unit before applying additions. The warning does not change
+  which spikes pass.
+
+`null_diagnostic` is `null` if any null has no peaks or the shifted null
+cannot set a threshold. This is not a passing calibration.
+
 ## Hybrid check
 
 `--hybrid-frac F` injects F × `n_spikes` copies of each unit's template at

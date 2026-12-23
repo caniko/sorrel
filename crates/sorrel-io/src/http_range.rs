@@ -1,10 +1,9 @@
 //! Identity-pinned, read-only HTTP range I/O. URLs and HTTP-library errors
 //! never escape this module's request boundary (they can contain signatures).
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use lru::LruCache;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::mem::MaybeUninit;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -308,20 +307,73 @@ impl Source {
 
 // The ID is unique to an Object within this cache. Its source identity can
 // only be set once, and every fill must match that identity, ETag and size.
+type BlockKey = (usize, u64);
+
+struct BlockLru {
+    map: HashMap<BlockKey, (u64, Box<[u8]>)>,
+    order: BTreeMap<u64, BlockKey>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl BlockLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            tick: 0,
+            max_entries,
+        }
+    }
+
+    fn contains(&self, key: &BlockKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn get(&mut self, key: &BlockKey) -> Option<&[u8]> {
+        let (stamp, block) = self.map.get_mut(key)?;
+        self.order.remove(stamp);
+        self.tick += 1;
+        *stamp = self.tick;
+        self.order.insert(self.tick, *key);
+        Some(block)
+    }
+
+    fn push(&mut self, key: BlockKey, block: Box<[u8]>) -> Option<Box<[u8]>> {
+        self.tick += 1;
+        let stamp = self.tick;
+        if let Some((old_stamp, old_block)) = self.map.insert(key, (stamp, block)) {
+            self.order.remove(&old_stamp);
+            self.order.insert(stamp, key);
+            return Some(old_block);
+        }
+        self.order.insert(stamp, key);
+        if self.map.len() > self.max_entries {
+            return self.pop_lru();
+        }
+        None
+    }
+
+    fn pop_lru(&mut self) -> Option<Box<[u8]>> {
+        let (_, key) = self.order.pop_first()?;
+        self.map.remove(&key).map(|(_, block)| block)
+    }
+}
+
 struct Blocks {
-    entries: LruCache<(usize, u64), Box<[u8]>>,
+    entries: BlockLru,
     bytes: usize,
     limit: usize,
 }
 
 impl Blocks {
     fn put(&mut self, key: (usize, u64), block: &[u8]) {
-        if let Some((_, old)) = self.entries.push(key, block.into()) {
+        if let Some(old) = self.entries.push(key, block.into()) {
             self.bytes -= old.len();
         }
         self.bytes += block.len();
         while self.bytes > self.limit {
-            let (_, old) = self.entries.pop_lru().expect("nonempty byte cache");
+            let old = self.entries.pop_lru().expect("nonempty byte cache");
             self.bytes -= old.len();
         }
     }
@@ -347,7 +399,7 @@ impl Cache {
         assert!(limit >= BLOCK as usize);
         Self {
             blocks: Arc::new(Mutex::new(Blocks {
-                entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
+                entries: BlockLru::new(MAX_ENTRIES),
                 limit,
                 bytes: 0,
             })),
@@ -605,5 +657,26 @@ mod tests {
         let error = source.fetch(0, 3, Some(8), Some("\"v2\"")).unwrap_err();
         assert!(format!("{error:#}").contains("ETag changed"));
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn block_lru_evicts_least_recently_used_and_updates_in_place() {
+        let mut lru = BlockLru::new(2);
+        assert!(lru.push((1, 0), vec![1u8; 4].into()).is_none());
+        assert!(lru.push((1, 1), vec![2u8; 4].into()).is_none());
+        // Touch (1, 0) so (1, 1) becomes LRU.
+        assert_eq!(lru.get(&(1, 0)).map(|b| b[0]), Some(1));
+        // Overwrite (1, 0) in place without eviction.
+        let replaced = lru.push((1, 0), vec![9u8; 4].into()).unwrap();
+        assert_eq!(replaced[0], 1);
+        // Inserting a third entry must evict (1, 1).
+        let evicted = lru.push((1, 2), vec![3u8; 4].into()).unwrap();
+        assert_eq!(evicted[0], 2);
+        assert!(!lru.contains(&(1, 1)));
+        assert!(lru.contains(&(1, 0)));
+        assert!(lru.contains(&(1, 2)));
+        assert_eq!(lru.pop_lru().unwrap()[0], 9);
+        assert_eq!(lru.pop_lru().unwrap()[0], 3);
+        assert!(lru.pop_lru().is_none());
     }
 }

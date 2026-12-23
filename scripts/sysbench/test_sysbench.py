@@ -294,6 +294,11 @@ def test_quick_smoke_end_to_end() -> None:
         # All cold-cache trial states preserved
         cs = data["benchmarks"]["NP1"]["sorrel"]["startup"]["cold_cache"]["cache_state"]
         assert len(cs["per_trial"]) == 7
+        # Cluster switch must exercise waveform+ACG probe plus QC fetch, not bare cached QC lookup
+        csw = data["benchmarks"]["NP1"]["sorrel"]["cluster_switch"]
+        assert csw["operation"] == "probe(waveform,acg)+metrics"
+        assert csw["cached_qc_lookup"]["sequential_summary"]["n"] == csw["sequential"]["n_switches"] == 100
+        assert csw["cached_qc_lookup"]["random_summary"]["n"] == csw["random"]["n_switches"] == 100
         # Trial count >= 7 honored across save, brief, qc, and NWB streaming
         assert len(data["benchmarks"]["NP1"]["sorrel"]["curation_edits"]["save_export"]["trials_ms"]) == 7
         assert len(data["benchmarks"]["NP1"]["sorrel"]["brief_encoding"]["levels"]["L1"]["trials_ms"]) == 7
@@ -302,7 +307,6 @@ def test_quick_smoke_end_to_end() -> None:
         # Startup post-load steady-state memory explicitly separated from describe memory
         assert data["benchmarks"]["NP1"]["sorrel"]["startup"]["cold_cache"]["post_load_steady_state_memory"]["private_dirty_peak_kib"] is not None
         assert data["benchmarks"]["NP1"]["sorrel"]["startup"]["cold_cache"]["post_load_steady_state_memory"]["file_clean_mmap_peak_kib"] is not None
-
 
 def test_ingest_sorrel_gui_profile_preserves_full_profile_v1_schema() -> None:
     """Verify Thread 7 sysbench preserves all Thread 6 `profile.rs` schema v1 fields including `trace_by_backend`."""

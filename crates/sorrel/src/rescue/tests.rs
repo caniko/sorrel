@@ -252,6 +252,48 @@ fn dry_run_recovers_omitted_spikes_within_the_fdr() {
 }
 
 #[test]
+fn json_challenges_the_shifted_threshold_with_both_alternative_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let omitted = write_fixture(dir.path());
+    // Include strong inverted events in the uninjected residual. They should
+    // challenge the shifted budget, not become accepted real spikes.
+    let path = dir.path().join("recording.dat");
+    let mut raw = std::fs::read(&path).unwrap();
+    for &t in &omitted[..5] {
+        let start = (t as usize - PRE) * NC * 2;
+        for bytes in raw[start..start + NT * NC * 2].as_chunks_mut::<2>().0 {
+            let v = i16::from_le_bytes(*bytes);
+            *bytes = (-v * 3 / 2).to_le_bytes();
+        }
+    }
+    std::fs::write(path, raw).unwrap();
+    let s = open(dir.path());
+    let a = args(&["--cpu", "--json", "--units", "0", "--block-seconds", "5"]);
+    let out = run(&s, &a, &[]).unwrap();
+    let mut bytes = vec![];
+    a.write_report(&out, &mut bytes).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let unit = &doc["units"][0];
+    let d = &unit["null_diagnostic"];
+    assert!(d.is_object(), "{doc}");
+    assert_eq!(d["threshold"], unit["theta"]);
+    for key in [
+        "threshold",
+        "ks_shifted_vs_reversed",
+        "ks_shifted_vs_flipped",
+        "fdr_shifted",
+        "fdr_reversed",
+        "fdr_flipped",
+    ] {
+        assert!(d[key].as_f64().is_some_and(f64::is_finite), "{key}: {d}");
+    }
+    assert!(d["fdr_shifted"].as_f64().unwrap() <= f64::from(a.q));
+    assert!(d["fdr_flipped"].as_f64().unwrap() > f64::from(a.q));
+    assert_eq!(d["calibration_failed"], true);
+    assert!(out.added > 0);
+}
+
+#[test]
 fn hybrid_injection_reports_high_recall() {
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path());

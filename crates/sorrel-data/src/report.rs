@@ -12,6 +12,10 @@
 //! template already gives.
 
 use crate::cache::correlograms::cluster_acg;
+use crate::feature_subspace::{
+    collect_pc_subspace_with_cache, PcSubspace, DEFAULT_CHANNEL_IDX, DEFAULT_D,
+    DEFAULT_MAX_BACKGROUND,
+};
 use crate::generative::GenerativeSummary;
 use crate::qc_export::{collect_qc_rows, QcRow};
 use crate::quality_ext::{pair_histogram, segment_breaks};
@@ -20,7 +24,7 @@ use anyhow::{Context, Result};
 use askama::Template;
 use rayon::prelude::*;
 use sorrel_compute::refractory::SpikeSegments;
-use sorrel_compute::{isi_histogram, isi_histogram_log};
+use sorrel_compute::{isi_histogram, isi_histogram_log, mahalanobis_sq_distributions};
 use sorrel_io::{ClusterId, DataProvider, SampleIndex, SessionSpan};
 use std::fmt::Write;
 use std::path::Path;
@@ -44,6 +48,8 @@ pub struct ClusterSvgs {
     pub acg: String,
     pub amplitude: Option<String>,
     pub amplitude_iqr: Option<String>,
+    pub feature_scatter: Option<String>,
+    pub mahalanobis_sep: Option<String>,
 }
 
 const W: f32 = 240.0;
@@ -132,6 +138,18 @@ fn render_cluster_svgs_with<P: DataProvider>(
     let acg = cluster_acg(session, cluster, bin, window, use_cache, segments);
     let amps = session.spike_amplitudes(cluster);
     let span = session.unit_span(cluster);
+    let sub = if session.has_pc_features() {
+        collect_pc_subspace_with_cache(
+            session,
+            cluster,
+            DEFAULT_D.min(session.pc_shape().0),
+            DEFAULT_CHANNEL_IDX,
+            DEFAULT_MAX_BACKGROUND,
+            use_cache,
+        )
+    } else {
+        None
+    };
     ClusterSvgs {
         waveform,
         isi: svg_bars(&isi, W, H),
@@ -139,7 +157,100 @@ fn render_cluster_svgs_with<P: DataProvider>(
         acg: svg_bars(&acg, W, H),
         amplitude: (!amps.is_empty()).then(|| svg_dots(spikes, amps, span.clone())),
         amplitude_iqr: svg_amplitude_iqr(spikes, amps, &span),
+        feature_scatter: sub.as_ref().and_then(svg_feature_scatter),
+        mahalanobis_sep: sub.as_ref().and_then(|sub| {
+            let (a, b) = mahalanobis_sq_distributions(&sub.features, &sub.is_in_cluster, sub.d)?;
+            svg_mahalanobis_sep(&a, &b)
+        }),
     }
+}
+
+fn svg_feature_scatter(sub: &PcSubspace) -> Option<String> {
+    if sub.d < 2 {
+        return None;
+    }
+    let points = sub
+        .features
+        .chunks_exact(sub.d)
+        .zip(&sub.is_in_cluster)
+        .filter(|(row, _)| row[0].is_finite() && row[1].is_finite())
+        .map(|(row, &inside)| (f64::from(row[0]), f64::from(row[1]), inside));
+    let mut counts = [0usize; 2];
+    let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ymin, mut ymax) = (xmin, xmax);
+    for (x, y, inside) in points.clone() {
+        counts[inside as usize] += 1;
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+    }
+    if xmin >= xmax || ymin >= ymax {
+        return None;
+    }
+    let mut svg = format!(
+        r#"<svg viewBox="0 0 {W} {H}" role="img" aria-label="PC feature scatter: PC0 versus PC1, cluster over background">"#
+    );
+    for (class, inside) in [("bg-dots", false), ("fg-dots", true)] {
+        let stride = counts[inside as usize].div_ceil(MAX_DOTS).max(1);
+        write!(svg, r#"<path class="{class}" d=""#).unwrap();
+        for (x, y, _) in points.clone().filter(|p| p.2 == inside).step_by(stride) {
+            let x = 2.0 + (x - xmin) / (xmax - xmin) * f64::from(W - 4.0);
+            let y = 2.0 + (ymax - y) / (ymax - ymin) * f64::from(H - 4.0);
+            write!(svg, "M{x:.1} {y:.1}h0").unwrap();
+        }
+        svg.push_str(r#""/>"#);
+    }
+    svg.push_str("</svg>");
+    Some(svg)
+}
+
+fn svg_mahalanobis_sep(in_d2: &[f64], out_d2: &[f64]) -> Option<String> {
+    const BINS: usize = 40;
+    let valid = |v: &f64| v.is_finite() && *v >= 0.0;
+    // Both order statistics are invariant under the monotone log transform.
+    let mut pooled = Vec::with_capacity(in_d2.len() + out_d2.len());
+    pooled.extend(out_d2.iter().copied().filter(valid));
+    let n_out = pooled.len();
+    pooled.extend(in_d2.iter().copied().filter(valid));
+    let n_in = pooled.len() - n_out;
+    if n_in == 0 || n_out == 0 {
+        return None;
+    }
+    let iso = (n_out >= n_in).then(|| {
+        *pooled[..n_out]
+            .select_nth_unstable_by(n_in - 1, f64::total_cmp)
+            .1
+    });
+    let log = |v: f64| (1.0 + v).log10();
+    let lo = log(pooled.iter().copied().fold(f64::INFINITY, f64::min));
+    let p99 = pooled.len() * 99 / 100;
+    let hi = log(*pooled.select_nth_unstable_by(p99, f64::total_cmp).1);
+    let position = |v| {
+        if hi > lo {
+            ((log(v) - lo) / (hi - lo)).min(1.0)
+        } else {
+            0.0
+        }
+    };
+    let mut svg = format!(
+        r#"<svg viewBox="0 0 {W} {H}" role="img" aria-label="Mahalanobis separation: log10(1 + squared distance), cluster and background">"#
+    );
+    for (class, values) in [("bg-bars", out_d2), ("fg-bars", in_d2)] {
+        let mut counts = [0u32; BINS];
+        for v in values.iter().copied().filter(valid) {
+            counts[((position(v) * BINS as f64) as usize).min(BINS - 1)] += 1;
+        }
+        // Scale each class to its own peak so a large background doesn't hide the unit.
+        let bars = bar_rects(&counts, W, H);
+        write!(svg, r#"<g class="{class}">{bars}</g>"#).unwrap();
+    }
+    if let Some(iso) = iso {
+        let x = position(iso) * f64::from(W);
+        write!(svg, r#"<line class="iso-line" x1="{x:.1}" x2="{x:.1}" y1="0" y2="{H}"><title>Isolation distance²: {iso:.2}</title></line>"#).unwrap();
+    }
+    svg.push_str("</svg>");
+    Some(svg)
 }
 
 fn range(values: &[f32]) -> (f32, f32) {
@@ -248,10 +359,15 @@ pub fn svg_bars(counts: &[u32], w: f32, h: f32) -> String {
 }
 
 fn bar_elements(counts: &[u32], w: f32, h: f32) -> String {
+    let bars = bar_rects(counts, w, h);
+    format!(r#"<g class="bars">{bars}</g><line class="axis" x1="0" x2="{w}" y1="{h}" y2="{h}"/>"#)
+}
+
+fn bar_rects(counts: &[u32], w: f32, h: f32) -> String {
     let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
     let n = counts.len().max(1) as f32;
     let bw = w / n;
-    let bars: String = counts
+    counts
         .iter()
         .enumerate()
         .filter(|(_, &c)| c > 0)
@@ -265,8 +381,7 @@ fn bar_elements(counts: &[u32], w: f32, h: f32) -> String {
                 bh
             )
         })
-        .collect();
-    format!(r#"<g class="bars">{bars}</g><line class="axis" x1="0" x2="{w}" y1="{h}" y2="{h}"/>"#)
+        .collect()
 }
 
 /// Amplitude against recording time as one dotted path (round caps on
@@ -578,6 +693,72 @@ mod tests {
     use super::*;
     use crate::journal::Journal;
     use crate::qc_export::tests::MockProvider;
+
+    #[test]
+    fn feature_plots_require_seeded_pcs() {
+        use sorrel_io::{kilosort::KilosortProvider, npy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("recording.dat"), [0; 512]).unwrap();
+        std::fs::write(
+            root.join("params.py"),
+            "n_channels_dat = 1\nsample_rate = 1000\ndtype = 'int16'\n",
+        )
+        .unwrap();
+        npy::write_1d_u64_atomic(&root.join("spike_times.npy"), &[10, 30, 50, 70, 90, 110])
+            .unwrap();
+        npy::write_1d_u32_atomic(&root.join("spike_clusters.npy"), &[0, 0, 0, 1, 1, 1]).unwrap();
+        npy::write_1d_u32_atomic(&root.join("pc_feature_ind.npy"), &[0]).unwrap();
+        npy::write_f32_atomic(
+            &root.join("pc_features.npy"),
+            &[6, 2, 1],
+            &[0., 0., 1., 0., 0., 1., 5., 5., 6., 5., 5., 6.],
+        )
+        .unwrap();
+        let provider = KilosortProvider::open(root, Default::default()).unwrap();
+        let mut s = Session::new(provider, Journal::open(&root.join("j.journal")).unwrap());
+        let report =
+            |s: &Session<_>| render_report(s, |_| "good", &ReportFilter::default()).unwrap();
+        let absent = report(&s);
+        s.seed_pc_features();
+        let seeded = report(&s);
+        for label in ["PC feature scatter", "Mahalanobis separation"] {
+            let attr = format!("aria-label=\"{label}");
+            assert!(!absent.contains(&attr));
+            assert_eq!(seeded.matches(&attr).count(), 2);
+        }
+        for class in ["bg-dots", "fg-dots", "bg-bars", "fg-bars", "iso-line"] {
+            assert!(seeded.contains(&format!("class=\"{class}\"")));
+        }
+    }
+
+    #[test]
+    fn feature_plot_bounds_sampling_and_isolation_rank() {
+        let mut sub = PcSubspace {
+            features: vec![0., 0., 1., f32::NAN],
+            is_in_cluster: vec![true, false],
+            d: 2,
+        };
+        assert!(svg_feature_scatter(&sub).is_none());
+        sub.features[3] = 0.;
+        assert!(svg_feature_scatter(&sub).is_none());
+        sub.features = [0., 1., 1., 0.].repeat(MAX_DOTS * 2);
+        sub.is_in_cluster = [true, false].repeat(MAX_DOTS * 2);
+        assert_eq!(
+            svg_feature_scatter(&sub).unwrap().matches('M').count(),
+            2 * MAX_DOTS
+        );
+        sub.d = 1;
+        assert!(svg_feature_scatter(&sub).is_none());
+
+        assert!(svg_mahalanobis_sep(&[], &[1.]).is_none());
+        assert!(svg_mahalanobis_sep(&[1.], &[f64::NAN]).is_none());
+        let svg = svg_mahalanobis_sep(&[0., 0.], &[99., 9., 1.]).unwrap();
+        assert!(svg.contains(r#"class="iso-line" x1="120.0""#));
+        let svg = svg_mahalanobis_sep(&[0., 1., 2.], &[3., 4.]).unwrap();
+        assert!(!svg.contains("iso-line"));
+    }
 
     #[test]
     fn askama_report_renders_waveforms_log_isi_and_amplitude_iqr() {

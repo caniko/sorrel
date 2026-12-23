@@ -46,8 +46,8 @@ fn label_str(l: &PhyLabel) -> &'static str {
 /// The monomorphised sessions a `#[pyclass]` (which cannot be generic) can
 /// hold. One arm per backend the Python API supports.
 enum AnySession {
-    Phy(sorrel_data::Session<KilosortProvider>),
-    Sa(sorrel_data::Session<SortingAnalyzerProvider>),
+    Phy(Box<sorrel_data::Session<KilosortProvider>>),
+    Sa(Box<sorrel_data::Session<SortingAnalyzerProvider>>),
 }
 
 macro_rules! with_session {
@@ -114,12 +114,12 @@ impl Session {
             Backend::Kilosort => {
                 let mut s = open_phy(root, KilosortOpenParams::default(), &opts).map_err(err)?;
                 seed_phy(&mut s).map_err(err)?;
-                (AnySession::Phy(s), true)
+                (AnySession::Phy(Box::new(s)), true)
             }
             Backend::SortingAnalyzer => {
                 let mut s = open_sorting_analyzer(root, &opts).map_err(err)?;
                 s.replay_journal().map_err(err)?;
-                (AnySession::Sa(s), false)
+                (AnySession::Sa(Box::new(s)), false)
             }
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -179,7 +179,7 @@ impl Session {
         with_session!(self, s => sorrel_data::nwb_export::unit_name(&s.provider, ClusterId(cluster)))
     }
 
-    fn _nwb_units(&self, py: Python<'_>, starting_time: f64) -> PyResult<PyObject> {
+    fn _nwb_units<'py>(&self, py: Python<'py>, starting_time: f64) -> PyResult<Bound<'py, PyAny>> {
         use sorrel_io::nwb_units::Values;
         let table = with_session!(self, s =>
             s.provider.exact_sample_rate().and_then(|rate|
@@ -188,15 +188,15 @@ impl Session {
         let columns: Vec<_> = table
             .columns
             .into_iter()
-            .map(|c| {
-                let (dtype, data): (&str, PyObject) = match c.data {
-                    Values::Float(v) => ("float64", v.into_py(py)),
-                    Values::Int(v) => ("int64", v.into_py(py)),
-                    Values::Text(v) => ("str", v.into_py(py)),
+            .map(|c| -> PyResult<_> {
+                let (dtype, data): (&str, Bound<'py, PyAny>) = match c.data {
+                    Values::Float(v) => ("float64", v.into_pyobject(py)?.into_any()),
+                    Values::Int(v) => ("int64", v.into_pyobject(py)?.into_any()),
+                    Values::Text(v) => ("str", v.into_pyobject(py)?.into_any()),
                 };
-                (c.name, c.description, dtype, data, c.index)
+                Ok((c.name, c.description, dtype, data, c.index))
             })
-            .collect();
+            .collect::<PyResult<_>>()?;
         Ok((
             table.description,
             table.resolution,
@@ -204,7 +204,8 @@ impl Session {
             columns,
             table.generated_by.to_vec(),
         )
-            .into_py(py))
+            .into_pyobject(py)?
+            .into_any())
     }
 
     /// Tags of `cluster` (`src:human`, `review:*`, ...).

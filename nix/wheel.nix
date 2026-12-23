@@ -26,17 +26,29 @@
     filter = path: _: baseNameOf path != "__pycache__" && !(lib.hasSuffix ".pyc" path);
   };
 
+  readme = builtins.readFile (../crates/sorrel-py + "/${project.readme}");
   metadata = pkgs.writeText "METADATA" (lib.concatStringsSep "\n" ([
       "Metadata-Version: 2.1"
       "Name: ${project.name}"
       "Version: ${version}"
       "Summary: ${project.description}"
+    ]
+    ++ map (a: "Author: ${a.name}") (project.authors or [])
+    ++ lib.optional (project ? license && project.license ? text) "License: ${project.license.text}"
+    ++ lib.optional (project ? keywords) "Keywords: ${lib.concatStringsSep "," project.keywords}"
+    ++ map (c: "Classifier: ${c}") (project.classifiers or [])
+    ++ lib.mapAttrsToList (label: url: "Project-URL: ${label}, ${url}") (project.urls or {})
+    ++ [
       "Requires-Python: ${project.requires-python}"
     ]
     ++ lib.concatLists (lib.mapAttrsToList (extra: reqs:
         ["Provides-Extra: ${extra}"] ++ map (r: "Requires-Dist: ${r}; extra == \"${extra}\"") reqs)
       project.optional-dependencies)
-    ++ [""]));
+    ++ [
+      "Description-Content-Type: text/markdown"
+      ""
+      readme
+    ]));
 
   # PyPI `sorrel` belongs to another project; the distribution is
   # `sorrel-ephys` (wheel names normalise `-` to `_`), the import stays `sorrel`.

@@ -38,12 +38,15 @@ const RIDGE_FRAC: f64 = 1e-4;
 
 // Preserve the unregularised Schmitzer-Torbert metric on full-rank data.
 // Small pivots (including N <= D) need regularisation, not a matrix inverse.
-fn covariance_factor(mut cov: Sym) -> Option<Sym> {
+fn covariance_factor(mut cov: Sym, allow_ridge: bool) -> Option<Sym> {
     let scale = (0..cov.d).map(|i| cov.get(i, i)).sum::<f64>() / cov.d as f64;
     if scale <= 0.0 {
         return None;
     }
     cholesky(&cov, scale * 1e-8).or_else(|| {
+        if !allow_ridge {
+            return None;
+        }
         cov.ridge(scale * RIDGE_FRAC);
         cholesky(&cov, 0.0)
     })
@@ -184,25 +187,55 @@ pub fn mahalanobis_metrics(features: &[f32], labels: &[bool], d: usize) -> (f32,
     mahalanobis_rows(&a, &b, d)
 }
 
-fn mahalanobis_rows(in_rows: &[f64], out_rows: &[f64], d: usize) -> (f32, f32) {
-    let (n_in, n_out) = (in_rows.len() / d, out_rows.len() / d);
-    if n_in < 2 || n_out < 2 {
-        return (f32::NAN, f32::NAN);
+/// Squared distances to the cluster centroid, in input order within each
+/// class (cluster first, then background). Skip non-finite rows. Unlike the
+/// scalar QC metrics, omit the plot data for a singular cluster covariance.
+pub fn mahalanobis_sq_distributions(
+    features: &[f32],
+    labels: &[bool],
+    d: usize,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if d == 0 || labels.len().checked_mul(d) != Some(features.len()) {
+        return None;
     }
-    let Some(l) = covariance_factor(covariance(in_rows, n_in, d)) else {
-        return (f32::NAN, f32::NAN);
-    };
-    let mu = row_mean(in_rows, n_in, d);
-    // ||L^-1 (x - mu)||², without forming the precision matrix.
+    let (a, b) = partition_rows(features, labels, d);
+    let n = a.len() / d;
+    if n <= d || b.len() / d < 2 {
+        return None;
+    }
+    let l = covariance_factor(covariance(&a, n, d), false)?;
+    let mu = row_mean(&a, n, d);
+    Some((
+        mahalanobis_d2_vec(&a, &mu, &l),
+        mahalanobis_d2_vec(&b, &mu, &l),
+    ))
+}
+
+// ||L^-1 (x - mu)||², without forming the precision matrix.
+fn mahalanobis_d2_vec(rows: &[f64], mu: &[f64], l: &Sym) -> Vec<f64> {
+    let d = mu.len();
     let mut delta = vec![0.0; d];
-    let mut d2 = Vec::with_capacity(n_out);
-    for row in out_rows.chunks_exact(d) {
+    let mut d2 = Vec::with_capacity(rows.len() / d);
+    for row in rows.chunks_exact(d) {
         for j in 0..d {
             delta[j] = row[j] - mu[j];
         }
         l.forward(&mut delta);
         d2.push(delta.iter().map(|x| x * x).sum::<f64>());
     }
+    d2
+}
+
+fn mahalanobis_rows(in_rows: &[f64], out_rows: &[f64], d: usize) -> (f32, f32) {
+    let (n_in, n_out) = (in_rows.len() / d, out_rows.len() / d);
+    if n_in < 2 || n_out < 2 {
+        return (f32::NAN, f32::NAN);
+    }
+    let Some(l) = covariance_factor(covariance(in_rows, n_in, d), true) else {
+        return (f32::NAN, f32::NAN);
+    };
+    let mu = row_mean(in_rows, n_in, d);
+    let mut d2 = mahalanobis_d2_vec(out_rows, &mu, &l);
 
     // Isolation distance: Mahalanobis² of the n_in-th closest non-cluster
     // point. If there are fewer than n_in non-cluster points, the metric is
@@ -459,7 +492,7 @@ pub fn lda_d_prime(features: &[f32], is_in_cluster: &[bool], d: usize) -> f32 {
             sw.set(r, c, v);
         }
     }
-    let Some(l) = covariance_factor(sw) else {
+    let Some(l) = covariance_factor(sw, true) else {
         return f32::NAN;
     };
     if mu_in == mu_out {
@@ -531,6 +564,22 @@ pub fn simplified_silhouette(features: &[f32], is_in_cluster: &[bool], d: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distance_distributions_share_the_cluster_scale_and_skip_invalid_rows() {
+        let labels = [true, false, true, true, false, false];
+        let x = [-1., 3., 0., 1., f32::NAN, 2.];
+        let (a, b) = mahalanobis_sq_distributions(&x, &labels, 1).unwrap();
+        assert_eq!(a, [1., 0., 1.]);
+        assert_eq!(b, [9., 4.]);
+        assert!(mahalanobis_sq_distributions(&[], &[], 0).is_none());
+        assert!(mahalanobis_sq_distributions(&x, &labels, 2).is_none());
+        assert!(mahalanobis_sq_distributions(&x[..5], &labels[..5], 1).is_none());
+        assert!(mahalanobis_sq_distributions(&[1., 2., 3.], &[true, false, false], 1).is_none());
+        let singular = [0., 0., 3., 3., 1., 1., 2., 2., 4., 4., 5., 5.];
+        assert!(mahalanobis_sq_distributions(&singular, &labels, 2).is_none());
+        assert!(mahalanobis_metrics(&singular, &labels, 2).0.is_finite());
+    }
 
     /// Generate a 2-D Gaussian cloud at `mu` with isotropic spread `sigma`.
     fn cloud(n: usize, mu: [f32; 2], sigma: f32, seed: u32) -> Vec<f32> {

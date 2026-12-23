@@ -81,6 +81,11 @@ def _find_sorrel_binary(explicit: str | None) -> str:
         if not p.exists():
             raise FileNotFoundError(f"--sorrel-bin not found: {p}")
         return str(p)
+    env_bin = os.environ.get("SORREL_BIN")
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
     release_candidate = _REPO_ROOT / "target" / "release" / "sorrel"
     if release_candidate.exists() and os.access(release_candidate, os.X_OK):
         return str(release_candidate)
@@ -763,6 +768,9 @@ def benchmark_sorrel_scale(
 
         seq_ms: list[float] = []
         rand_ms: list[float] = []
+        seq_qc_ms: list[float] = []
+        rand_qc_ms: list[float] = []
+        switch_operation = "probe(waveform,acg)+metrics"
         split_ms: list[float] = []
         merge_ms: list[float] = []
         undo_ms: list[float] = []
@@ -778,21 +786,54 @@ def benchmark_sorrel_scale(
             if len(live_ids) < 3:
                 live_ids = sorted(cid for cid, _ in clusters)
 
-            # Warmup one metrics call
-            cli.call_tool("metrics", {"cluster": live_ids[0]})
+            def _probe_has_error_line(res: dict[str, Any]) -> bool:
+                txt = "\n".join(
+                    c.get("text", "") for c in res.get("content", []) if isinstance(c, dict)
+                )
+                return any(line.lstrip().startswith("error:") for line in txt.splitlines())
 
-            # 2a. 100 sequential & 100 random cluster switches
+            # Warmup one metrics + probe inspection call and verify raw waveform support using
+            # a single-query probe (multi-query probes report per-query failures as `error:` text
+            # rather than `isError: true`).
+            cli.call_tool("metrics", {"cluster": live_ids[0]})
+            use_raw_waveform = True
+            try:
+                _, wf_res = cli.call_tool("probe", {"q": f"waveform {live_ids[0]}"})
+                if _probe_has_error_line(wf_res):
+                    raise RuntimeError("waveform probe returned error line")
+                _, acg_res = cli.call_tool("probe", {"q": f"acg {live_ids[0]}"})
+                if _probe_has_error_line(acg_res):
+                    raise RuntimeError("acg probe returned error line")
+            except RuntimeError:
+                use_raw_waveform = False
+                switch_operation = "probe(acg,epochs)+metrics"
+                cli.call_tool("probe", {"q": [f"acg {live_ids[0]}", f"epochs {live_ids[0]}"]})
+
+            def _switch_queries(cid: int) -> list[str]:
+                if use_raw_waveform:
+                    return [f"waveform {cid}", f"acg {cid}"]
+                return [f"acg {cid}", f"epochs {cid}"]
+
+            # 2a. 100 sequential & 100 random cluster switches exercising raw waveform + ACG
+            # inspection plus QC row fetch (equivalent to phy2 select + get_waveforms + get_features).
             for i in range(n_switches):
                 cid = live_ids[i % len(live_ids)]
-                ms, _ = cli.call_tool("metrics", {"cluster": cid})
-                seq_ms.append(ms)
+                ms_probe, p_res = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                if _probe_has_error_line(p_res):
+                    raise RuntimeError(f"cluster_switch probe failed for cluster {cid}: {p_res}")
+                ms_qc, _ = cli.call_tool("metrics", {"cluster": cid})
+                seq_ms.append(ms_probe + ms_qc)
+                seq_qc_ms.append(ms_qc)
 
             rng = random.Random(DEFAULT_SEED)
             for _ in range(n_switches):
                 cid = live_ids[rng.randrange(len(live_ids))]
-                ms, _ = cli.call_tool("metrics", {"cluster": cid})
-                rand_ms.append(ms)
-
+                ms_probe, p_res = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                if _probe_has_error_line(p_res):
+                    raise RuntimeError(f"cluster_switch probe failed for cluster {cid}: {p_res}")
+                ms_qc, _ = cli.call_tool("metrics", {"cluster": cid})
+                rand_ms.append(ms_probe + ms_qc)
+                rand_qc_ms.append(ms_qc)
             # 2b. Cold suggest baseline before edits
             rerank_cold_ms, _ = cli.call_tool("suggest", {})
 
@@ -983,6 +1024,7 @@ def benchmark_sorrel_scale(
         "startup": startup,
         "cluster_switch": {
             "status": "ok",
+            "operation": switch_operation,
             "sequential": {
                 "n_switches": len(seq_ms),
                 "trials_ms": seq_ms,
@@ -992,6 +1034,10 @@ def benchmark_sorrel_scale(
                 "n_switches": len(rand_ms),
                 "trials_ms": rand_ms,
                 "summary": summarize_trials(rand_ms),
+            },
+            "cached_qc_lookup": {
+                "sequential_summary": summarize_trials(seq_qc_ms),
+                "random_summary": summarize_trials(rand_qc_ms),
             },
             "memory": interactive_mem,
         },

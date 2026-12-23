@@ -5,6 +5,17 @@ All notable changes to Sorrel are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `sorrel report` plots cluster and background PC scores and their squared Mahalanobis distances when the recording has usable PC features.
+- `sorrel rescue --json` checks each unit's channel-shifted threshold against time-reversed templates and inverted polarity. The diagnostic does not change spike selection.
+
+### Fixed
+
+- Opening a legacy MATLAB `rez.mat` now reports a missing explicit recording path instead of silently disabling traces.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

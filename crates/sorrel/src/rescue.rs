@@ -7,19 +7,20 @@
 //! is spike time `w + PRE`. That keeps whatever alignment the sorter used.
 //!
 //! The recording is streamed in chunks (never written back): preprocess
-//! (CMR + HP, like the trace view), optionally inject hybrid spikes, subtract
-//! every accepted spike, then score all units with one matched-filter pass
-//! plus `replicates` channel-shifted null passes.
+//! (CMR + HP, like the trace view), subtract accepted spikes, then optionally
+//! inject hybrid spikes. All nulls use the uninjected residual.
 
 use super::{save_session, seeded, OpenCtx, Seed, SessionVisitor};
 use anyhow::{bail, ensure, Result};
 use clap::Args;
+use serde::Serialize;
 use sorrel_compute::linalg::Sym;
 use sorrel_compute::rescue::{
     apply_margin, apply_refractory, estimate_noise_cov_inv, fdr_threshold, isi_violation_fraction,
     matched_filter_reference, matched_filter_weights, pick_peaks, ridge_fit, ridge_predict,
     ridge_r2, Fdr, RidgeModel,
 };
+use sorrel_compute::rescue_features::{diagnose_rescue_nulls, NullDiagnostic, NullScores};
 use sorrel_data::command::SpikeBatch;
 use sorrel_data::rescue_calibration::{CalibrationMode, DirectPcBasisOwned, RescuePcCalibrator};
 use sorrel_data::session::ApplyPhyLabel;
@@ -653,11 +654,39 @@ struct Cand {
     pc_snip: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NullDiagnosticReport {
+    pub threshold: f32,
+    pub ks_shifted_vs_reversed: f32,
+    pub ks_shifted_vs_flipped: f32,
+    pub fdr_shifted: f64,
+    pub fdr_reversed: f64,
+    pub fdr_flipped: f64,
+    pub calibration_failed: bool,
+}
+
+impl From<NullDiagnostic> for NullDiagnosticReport {
+    fn from(d: NullDiagnostic) -> Self {
+        let [ks_shifted_vs_reversed, ks_shifted_vs_flipped] = d.ks;
+        let [fdr_shifted, fdr_reversed, fdr_flipped] = d.fdr;
+        Self {
+            threshold: d.threshold,
+            ks_shifted_vs_reversed,
+            ks_shifted_vs_flipped,
+            fdr_shifted,
+            fdr_reversed,
+            fdr_flipped,
+            calibration_failed: d.calibration_failed,
+        }
+    }
+}
+
 pub struct UnitReport {
     pub id: u32,
     pub existing: usize,
     pub added: usize,
     pub theta: Option<f32>,
+    pub null_diagnostic: Option<NullDiagnosticReport>,
     pub false_positives: f32,
     pub isi_before: f32,
     pub isi_after: f32,
@@ -844,6 +873,10 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
 
     let mut real: Vec<Vec<Cand>> = (0..n_u).map(|_| vec![]).collect();
     let mut null: Vec<Vec<f32>> = (0..n_u).map(|_| vec![]).collect();
+    let mut null_rev = vec![Vec::new(); n_u];
+    let mut null_flip = vec![Vec::new(); n_u];
+    let zero = vec![0; nc];
+    let mut shifts = vec![0; nc];
     let tail = NT + NT / 2;
     let n_blocks = n_samples.div_ceil(block);
     for b in 0..n_blocks {
@@ -865,6 +898,15 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
             nt: NT as u32,
             c_per_unit: c as u32,
         };
+        // Spatial whitening commutes with time reversal and preserves h.
+        // Reverse each channel separately, never the channel order.
+        let reversed = a.json.then(|| {
+            let mut filters = filt.clone();
+            for channel in filters.as_chunks_mut::<NT>().0 {
+                channel.reverse();
+            }
+            filters
+        });
         let mut st = b_lo;
         while st < b_hi {
             let len = chunk.min(b_hi - st);
@@ -931,29 +973,18 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
 
             let lo_s = margin.saturating_sub(NT / 2);
             let hi_s = (margin + len + NT / 2 + 1).min(n_time - NT + 1);
-            for pass in 0..=a.replicates {
-                let shifts: Vec<i32> = (0..nc)
-                    .map(|_| {
-                        if pass == 0 {
-                            0
-                        } else {
-                            1 + rng.below(n_time as u64 - 1) as i32
-                        }
-                    })
-                    .collect();
-                let src = match (pass, &clean) {
-                    (1.., Some(cl)) => cl,
-                    _ => &buf,
-                };
-                let scores = match mf.as_ref().map(|m| m.run(src, nc as u32, &bank, &shifts)) {
-                    Some(Ok(v)) => v,
-                    other => {
-                        if let Some(Err(e)) = other {
+            let score = |src: &[f32], bank: &MatchedFilterBank<'_>, shifts: &[i32]| {
+                if let Some(m) = &mf {
+                    match m.run(src, nc as u32, bank, shifts) {
+                        Ok(scores) => return scores,
+                        Err(e) => {
                             log::warn!("GPU matched filter failed, using the CPU reference: {e}");
                         }
-                        matched_filter_reference(src, nc, &filt, &chans_flat, NT, c, &shifts)
                     }
-                };
+                }
+                matched_filter_reference(src, nc, bank.filters, bank.chans, NT, c, shifts)
+            };
+            let mut collect = |scores: &[f32], mut null_scores: Option<&mut [Vec<f32>]>| {
                 // Best and second-best explained energy over all units.
                 let mut best = vec![0f32; n_time];
                 let mut second = vec![0f32; n_time];
@@ -1002,7 +1033,9 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
                         .collect();
                     existing.sort_unstable();
                     let peaks = apply_refractory(&peaks, &existing, refr);
-                    if pass == 0 {
+                    if let Some(dest) = null_scores.as_deref_mut() {
+                        dest[ui].extend(peaks.iter().map(|p| p.delta_e));
+                    } else {
                         for p in peaks {
                             let wl = p.t as usize;
                             let x = u.feat(&u.window(&buf, nc, wl), b);
@@ -1018,10 +1051,31 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
                                 pc_snip,
                             });
                         }
-                    } else {
-                        null[ui].extend(peaks.iter().map(|p| p.delta_e));
                     }
                 }
+            };
+            let residual = clean.as_deref().unwrap_or(&buf);
+            // Keep at most one unit-by-time score matrix alive.
+            if let Some(filters) = &reversed {
+                let rev_bank = MatchedFilterBank { filters, ..bank };
+                collect(&score(residual, &rev_bank, &zero), Some(&mut null_rev));
+            }
+            {
+                let mut scores = score(&buf, &bank, &zero);
+                collect(&scores, None);
+                // Reuse real scores unless they contain hybrid injections.
+                if a.json {
+                    if let Some(clean) = clean.as_deref() {
+                        drop(scores);
+                        scores = score(clean, &bank, &zero);
+                    }
+                    scores.iter_mut().for_each(|g| *g = -*g);
+                    collect(&scores, Some(&mut null_flip));
+                }
+            }
+            for _ in 0..a.replicates {
+                shifts.fill_with(|| 1 + rng.below(n_time as u64 - 1) as i32);
+                collect(&score(residual, &bank, &shifts), Some(&mut null));
             }
         }
     }
@@ -1033,6 +1087,23 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
     for (ui, u) in units.iter().enumerate().filter(|(_, u)| u.target) {
         let de: Vec<f32> = real[ui].iter().map(|c| c.de).collect();
         let fdr: Option<Fdr> = fdr_threshold(&de, &null[ui], a.replicates, a.q);
+        let null_diagnostic = diagnose_rescue_nulls(
+            &de,
+            NullScores {
+                scores: &null[ui],
+                replicates: a.replicates,
+            },
+            NullScores {
+                scores: &null_rev[ui],
+                replicates: 1,
+            },
+            NullScores {
+                scores: &null_flip[ui],
+                replicates: 1,
+            },
+            a.q,
+        )
+        .map(NullDiagnosticReport::from);
         let mut kept: Vec<Cand> = match fdr {
             Some(f) => std::mem::take(&mut real[ui])
                 .into_iter()
@@ -1111,6 +1182,7 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
             existing: u.times.len(),
             added: kept.len(),
             theta: fdr.map(|f| f.theta),
+            null_diagnostic,
             false_positives: if kept.is_empty() {
                 0.0
             } else {
@@ -1237,19 +1309,9 @@ fn pct(v: f32) -> String {
     }
 }
 
-impl SessionVisitor for Rescue {
-    fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
-    where
-        P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
-    {
-        let a = self.0;
-        anyhow::ensure!(!P::READ_ONLY, "rescue requires a writable phy session");
-        if a.hybrid_frac.is_some() && (a.apply || a.save) {
-            log::warn!("--hybrid-frac is a dry run; ignoring --apply/--save");
-        }
-        let mut session = seeded(session, seed)?;
-        let out = run(&session, &a, &ctx.shanks)?;
-        if a.json {
+impl RescueArgs {
+    fn write_report(&self, out: &Outcome, mut w: impl std::io::Write) -> Result<()> {
+        if self.json {
             let units: Vec<_> = out
                 .units
                 .iter()
@@ -1257,6 +1319,7 @@ impl SessionVisitor for Rescue {
                     serde_json::json!({
                         "unit": r.id, "existing": r.existing, "added": r.added,
                         "theta": r.theta, "est_false_positives": r.false_positives,
+                        "null_diagnostic": r.null_diagnostic,
                         "isi_before": r.isi_before, "isi_after": r.isi_after,
                         "min_r2": r.min_r2, "note": r.note,
                         "pc_calibration": r.pc_calibration,
@@ -1273,12 +1336,16 @@ impl SessionVisitor for Rescue {
                 "added": out.added, "applied": out.cmd.is_some(), "units": units,
                 "unmodelled_units": out.unmodelled,
             });
-            serde_json::to_writer_pretty(std::io::stdout().lock(), &doc)?;
-            println!();
+            serde_json::to_writer_pretty(&mut w, &doc)?;
+            writeln!(w)?;
         } else {
-            println!("unit\texisting\tadded\ttheta\test_fp\tisi_before\tisi_after\tmin_r2\tnote");
+            writeln!(
+                w,
+                "unit\texisting\tadded\ttheta\test_fp\tisi_before\tisi_after\tmin_r2\tnote"
+            )?;
             for r in &out.units {
-                println!(
+                writeln!(
+                    w,
                     "{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{:.3}\t{}",
                     r.id,
                     r.existing,
@@ -1289,12 +1356,16 @@ impl SessionVisitor for Rescue {
                     pct(r.isi_after),
                     r.min_r2,
                     r.note
-                );
+                )?;
             }
             if out.units.iter().any(|r| r.recall.is_some()) {
-                println!("hybrid recall (unit, injected, overall, low/mid/high amplitude tercile)");
+                writeln!(
+                    w,
+                    "hybrid recall (unit, injected, overall, low/mid/high amplitude tercile)"
+                )?;
                 for (r, (v, n)) in out.units.iter().filter_map(|r| r.recall.map(|x| (r, x))) {
-                    println!(
+                    writeln!(
+                        w,
                         "{}\t{}\t{}\t{}/{}/{}",
                         r.id,
                         n,
@@ -1302,22 +1373,41 @@ impl SessionVisitor for Rescue {
                         pct(v[1]),
                         pct(v[2]),
                         pct(v[3])
-                    );
+                    )?;
                 }
             }
             if !out.unmodelled.is_empty() {
-                println!(
+                writeln!(
+                    w,
                     "{} units could not be modelled (detections near their spikes are rejected): {:?}",
                     out.unmodelled.len(),
                     out.unmodelled
-                );
+                )?;
             }
-            println!(
+            writeln!(
+                w,
                 "{} spikes found{}",
                 out.added,
                 if out.cmd.is_some() { "" } else { " (dry run)" }
-            );
+            )?;
         }
+        Ok(())
+    }
+}
+
+impl SessionVisitor for Rescue {
+    fn visit<P>(self, session: Session<P>, seed: Seed<P>, ctx: OpenCtx<P>) -> Result<()>
+    where
+        P: DataProvider<Label = PhyLabel> + ApplyPhyLabel + HasGeometry,
+    {
+        let a = self.0;
+        anyhow::ensure!(!P::READ_ONLY, "rescue requires a writable phy session");
+        if a.hybrid_frac.is_some() && (a.apply || a.save) {
+            log::warn!("--hybrid-frac is a dry run; ignoring --apply/--save");
+        }
+        let mut session = seeded(session, seed)?;
+        let out = run(&session, &a, &ctx.shanks)?;
+        a.write_report(&out, std::io::stdout().lock())?;
         if let Some(cmd) = out.cmd {
             session.dispatch(cmd)?;
             if a.save {

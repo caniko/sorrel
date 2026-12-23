@@ -57,8 +57,7 @@ impl BundleSession {
         let client = self.client.as_mut().ok_or_else(|| {
             PyRuntimeError::new_err("attach a refit handler or connect_refit first")
         })?;
-        py.allow_threads(|| client.refit_window(request))
-            .map_err(err)
+        py.detach(|| client.refit_window(request)).map_err(err)
     }
 }
 
@@ -89,15 +88,16 @@ impl BundleSession {
     fn templates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let model = &self.inner.provider;
         let channels = model.manifest().n_channels as usize;
-        let templates = PyList::empty_bound(py);
+        let templates = PyList::empty(py);
         for version in model.template_versions() {
             let coefficients = model
                 .template_coefficients(version.template_version_idx)
                 .map_err(err)?;
             let knots = coefficients
                 .chunks_exact(channels)
-                .map(|row| PyList::new_bound(py, row));
-            templates.append(PyList::new_bound(py, knots))?;
+                .map(|row| PyList::new(py, row))
+                .collect::<PyResult<Vec<_>>>()?;
+            templates.append(PyList::new(py, knots)?)?;
         }
         Ok(templates)
     }
@@ -129,7 +129,7 @@ impl BundleSession {
     }
 
     fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let labels = PyDict::new_bound(py);
+        let labels = PyDict::new(py);
         for (i, label) in self.inner.labels().iter().enumerate() {
             if let Some(unit) = self.inner.janus_unit_idx(ClusterId(i as u32)) {
                 labels.set_item(unit, label_str(label))?;
@@ -146,8 +146,8 @@ impl BundleSession {
         socket: Option<PathBuf>,
     ) -> PyResult<()> {
         let mut client = match (cmd, socket) {
-            (Some(cmd), None) => py.allow_threads(|| RefitClient::spawn(cmd)),
-            (None, Some(path)) => py.allow_threads(|| RefitClient::connect_unix(&path)),
+            (Some(cmd), None) => py.detach(|| RefitClient::spawn(cmd)),
+            (None, Some(path)) => py.detach(|| RefitClient::connect_unix(&path)),
             _ => {
                 return Err(PyValueError::new_err(
                     "specify exactly one of refit_cmd or refit_socket",
@@ -155,7 +155,7 @@ impl BundleSession {
             }
         }
         .map_err(err)?;
-        py.allow_threads(|| client.health()).map_err(err)?;
+        py.detach(|| client.health()).map_err(err)?;
         self.disconnect_refit(py);
         self.client = Some(client);
         Ok(())
@@ -164,7 +164,7 @@ impl BundleSession {
     fn disconnect_refit(&mut self, py: Python<'_>) {
         // Drop shuts down an owned process but never stops a shared socket server.
         if let Some(client) = self.client.take() {
-            py.allow_threads(move || drop(client));
+            py.detach(move || drop(client));
         }
     }
 

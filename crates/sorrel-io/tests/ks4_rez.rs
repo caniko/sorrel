@@ -3,7 +3,8 @@
 
 use hdf5_metno as hdf5;
 use sorrel_io::{
-    ClusterId, DataProvider, HasSpikeTemplates, Ks4RezOpenParams, Ks4RezProvider, SampleIndex,
+    ClusterId, DataProvider, HasGeometry, HasSpikeTemplates, Ks4RezOpenParams, Ks4RezProvider,
+    SampleIndex, TraceSamples,
 };
 use std::path::Path;
 
@@ -23,10 +24,18 @@ fn write_rez(path: &Path, write_spikes: impl FnOnce(&hdf5::Group)) {
 }
 
 #[test]
-fn reads_matlab_columns_as_sorted_zero_based_spike_trains() {
+fn opens_valid_rez_mat_with_and_without_dat() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rez.mat");
     write_rez(&path, |rez| {
+        for (name, coords) in [("xc", [12.5, 37.5]), ("yc", [-20.0, 40.0])] {
+            rez.new_dataset::<f64>()
+                .shape((1, 2))
+                .create(name)
+                .unwrap()
+                .write_raw(&coords)
+                .unwrap();
+        }
         // MATLAB stores the four columns of this six-spike table consecutively.
         let st3 = [
             31.0_f64, 1.0, 11.0, 51.0, 0.0, 61.0, // samples (1-based)
@@ -44,6 +53,8 @@ fn reads_matlab_columns_as_sorted_zero_based_spike_trains() {
 
     let p = Ks4RezProvider::open(&path, Ks4RezOpenParams::default()).unwrap();
     assert_eq!(p.trace_provenance()["mode"], "units-only");
+    assert_eq!(p.n_samples(), SampleIndex(0));
+    assert!(p.trace(SampleIndex(0), 1).samples.is_empty());
     assert_eq!(p.sample_rate(), 30_000.0);
     assert_eq!(p.n_channels(), 2);
     assert_eq!(p.n_clusters(), 3);
@@ -60,7 +71,8 @@ fn reads_matlab_columns_as_sorted_zero_based_spike_trains() {
     assert_eq!(p.spike_templates(ClusterId(2)), [2, 2]);
 
     let dat = dir.path().join("trace.dat");
-    std::fs::write(&dat, [0_u8; 256]).unwrap();
+    let frames: Vec<_> = (0_i16..64).map(|i| [100 + i, -200 - i]).collect();
+    std::fs::write(&dat, bytemuck::cast_slice::<_, u8>(&frames)).unwrap();
     let with_trace = Ks4RezProvider::open(
         &path,
         Ks4RezOpenParams {
@@ -69,7 +81,19 @@ fn reads_matlab_columns_as_sorted_zero_based_spike_trains() {
     )
     .unwrap();
     assert_eq!(with_trace.trace_provenance()["mode"], "trace");
-    assert!(!with_trace.trace(SampleIndex(0), 1).samples.is_empty());
+    assert_eq!(with_trace.n_samples(), SampleIndex(64));
+    assert_eq!(
+        with_trace.channel_positions(),
+        &[[12.5, -20.0], [37.5, 40.0]]
+    );
+    for id in [ClusterId(0), ClusterId(1), ClusterId(2)] {
+        assert_eq!(with_trace.spike_times(id), p.spike_times(id));
+        assert_eq!(with_trace.spike_templates(id), p.spike_templates(id));
+    }
+    let TraceSamples::I16(samples) = with_trace.trace(SampleIndex(10), 2).samples else {
+        panic!("expected interleaved int16 samples");
+    };
+    assert_eq!(samples, &[110, -210, 111, -211]);
 }
 
 #[test]
@@ -91,7 +115,7 @@ fn no_usable_spikes_means_no_clusters() {
 }
 
 #[test]
-fn rejects_missing_or_malformed_spike_tables() {
+fn rejects_missing_st3_and_invalid_shape() {
     let dir = tempfile::tempdir().unwrap();
     for (name, shape, expected) in [
         ("missing", &[][..], "missing /rez/st3"),
@@ -109,4 +133,21 @@ fn rejects_missing_or_malformed_spike_tables() {
             .expect("malformed rez.mat must be rejected");
         assert!(err.to_string().contains(expected), "{name}: {err:#}");
     }
+
+    let path = dir.path().join("rez.mat");
+    write_rez(&path, |rez| {
+        rez.new_dataset::<f64>()
+            .shape((2, 1))
+            .create("st3")
+            .unwrap()
+            .write_raw(&[1.0, 1.0])
+            .unwrap();
+    });
+    let params = Ks4RezOpenParams {
+        dat_path: Some(dir.path().join("missing.dat")),
+    };
+    let err = Ks4RezProvider::open(path, params)
+        .err()
+        .expect("an explicit recording must exist");
+    assert!(err.to_string().contains("missing.dat"), "{err:#}");
 }

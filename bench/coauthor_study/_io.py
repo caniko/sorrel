@@ -1478,11 +1478,87 @@ def resolve_pristine_dir(
     )
 
 
+def _dtype_itemsize(dtype_spec: Any) -> Optional[int]:
+    """Return byte width for a phy `params.py` dtype string without requiring NumPy."""
+    if dtype_spec is None:
+        return 2
+    s = str(dtype_spec).strip().lower().lstrip("<>=|")
+    table = {
+        "int8": 1, "uint8": 1, "i1": 1, "u1": 1, "b": 1,
+        "int16": 2, "uint16": 2, "i2": 2, "u2": 2, "float16": 2, "f2": 2,
+        "int32": 4, "uint32": 4, "i4": 4, "u4": 4, "float32": 4, "f4": 4,
+        "int64": 8, "uint64": 8, "i8": 8, "u8": 8, "float64": 8, "f8": 8,
+    }
+    return table.get(s)
+
+
+def _infer_total_samples_from_params(
+    data_dir: Path,
+    fallback_dir: Optional[Path],
+    params_dir: Optional[Path],
+    params: Dict[str, Any],
+) -> Optional[int]:
+    """Infer exact recording sample count from `params.py` raw binary size when available."""
+    raw_dat = params.get("dat_path")
+    n_ch_raw = params.get("n_channels_dat")
+    if not raw_dat or n_ch_raw is None:
+        return None
+    try:
+        n_ch = int(n_ch_raw)
+        offset = max(0, int(params.get("offset", 0) or 0))
+    except (TypeError, ValueError):
+        return None
+    itemsize = _dtype_itemsize(params.get("dtype", "int16"))
+    if n_ch <= 0 or itemsize is None or itemsize <= 0:
+        return None
+
+    if isinstance(raw_dat, (list, tuple)):
+        raw_items = [str(x).strip() for x in raw_dat if isinstance(x, str) and str(x).strip()]
+    elif isinstance(raw_dat, str) and raw_dat.strip():
+        raw_items = [raw_dat.strip()]
+    else:
+        return None
+    if not raw_items:
+        return None
+
+    search_dirs: List[Path] = []
+    for d in (params_dir, data_dir, fallback_dir):
+        if d is not None and d not in search_dirs:
+            search_dirs.append(d)
+
+    stride = n_ch * itemsize
+    total = 0
+    for item in raw_items:
+        p = Path(item)
+        resolved: Optional[Path] = None
+        if p.is_absolute():
+            if p.is_file():
+                resolved = p
+        else:
+            for base in search_dirs:
+                cand = base / p
+                if cand.is_file():
+                    resolved = cand
+                    break
+        if resolved is None:
+            return None
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            return None
+        if size < offset:
+            return None
+        total += (size - offset) // stride
+    return total if total > 0 else None
+
+
 def load_phy_curation(
     data_dir: Path,
     fallback_dir: Optional[Path] = None,
     use_templates_as_clusters: bool = False,
     sample_rate_override: Optional[float] = None,
+    total_samples_override: Optional[int] = None,
+    duration_s_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Load spike times, cluster assignments, labels, and optional waveforms/geometry."""
     def _find(name: str) -> Optional[Path]:
@@ -1553,11 +1629,32 @@ def load_phy_curation(
     for cid in cluster_ids:
         labels.setdefault(cid, "unsorted")
 
-    total_samples = max(spike_times) + 1 if spike_times else 0
+    spike_derived = max(spike_times) + 1 if spike_times else 0
+    if total_samples_override is not None and int(total_samples_override) > 0:
+        total_samples = max(int(total_samples_override), spike_derived)
+        total_samples_source = "override"
+    elif duration_s_override is not None and float(duration_s_override) > 0.0:
+        total_samples = max(int(round(float(duration_s_override) * sample_rate)), spike_derived)
+        total_samples_source = "duration_override"
+    else:
+        raw_samples = _infer_total_samples_from_params(
+            data_dir,
+            fallback_dir,
+            params_path.parent if params_path is not None else None,
+            params,
+        )
+        if raw_samples is not None and raw_samples > 0:
+            total_samples = max(raw_samples, spike_derived)
+            total_samples_source = "raw_recording"
+        else:
+            total_samples = spike_derived
+            total_samples_source = "spike_times_fallback"
 
     return {
         "sample_rate": sample_rate,
         "total_samples": total_samples,
+        "total_samples_source": total_samples_source,
+        "reconstructed_from_templates": bool(use_templates_as_clusters),
         "spike_times": spike_times,
         "spike_clusters": spike_clusters,
         "amplitudes": amplitudes,

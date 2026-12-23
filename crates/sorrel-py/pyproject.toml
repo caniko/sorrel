@@ -6,8 +6,46 @@ build-backend = "maturin"
 name = "sorrel-ephys"
 version = "0.6.0"
 description = "Native curation GUI for SpikeInterface sortings"
+readme = "README.md"
 requires-python = ">=3.8"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Can H. Tartanoglu" }]
+keywords = [
+  "electrophysiology",
+  "spike-sorting",
+  "neuroscience",
+  "phy",
+  "kilosort",
+  "spikeinterface",
+  "nwb",
+  "dandi",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://sorrel.beloda.co/"
+Documentation = "https://sorrel.beloda.co/docs/"
+Repository = "https://github.com/caniko/sorrel"
+Issues = "https://github.com/caniko/sorrel/issues"
+Changelog = "https://github.com/caniko/sorrel/blob/trunk/CHANGELOG.md"
 
 [project.optional-dependencies]
 # 0.104 is the first release whose apply_curation accepts the list
