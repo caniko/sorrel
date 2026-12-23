@@ -22,7 +22,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
-- **Security advisory and dependency updates ([#112](https://github.com/caniko/sorrel/pull/112)).** Upgraded `crates/sorrel-py` to `pyo3 0.29.3` (closing `RUSTSEC-2025-0020` and `RUSTSEC-2026-0177` while preserving `abi3-py38` compatibility), replaced direct `lru 0.16` usage in `sorrel-io` with a safe std-only `BlockLru` (clearing `RUSTSEC-2026-0253`), updated `hdf5-metno-derive` to `0.10.2` (dropping `proc-macro-error2` / `RUSTSEC-2026-0173`), and synchronized both lockfiles.
+- **Security advisory and dependency updates ([#112](https://github.com/caniko/sorrel/pull/112), [#113](https://github.com/caniko/sorrel/pull/113)).** Upgraded `hdf5-metno` to `0.15.5` and `hdf5-metno-sys` to `0.12.8` (`hdf5-metno-src 0.10.6` / bundled HDF5 2.3.0, closing `RUSTSEC-2026-0719`), upgraded `crates/sorrel-py` to `pyo3 0.29.3` (closing `RUSTSEC-2025-0020` and `RUSTSEC-2026-0177` while preserving `abi3-py38` compatibility), replaced direct `lru 0.16` usage in `sorrel-io` with a safe std-only `BlockLru` (clearing direct `RUSTSEC-2026-0253`), updated `hdf5-metno-derive` to `0.10.2` (dropping `proc-macro-error2` / `RUSTSEC-2026-0173`), and synchronized both lockfiles.
 - Bumped isolation metrics cache `ALGO_VERSION` to `3` after fixing LDA d-prime and silhouette calculations ([#110](https://github.com/caniko/sorrel/pull/110)).
 
 ### Fixed
