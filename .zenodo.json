@@ -1,0 +1,21 @@
+{
+  "title": "Sorrel: Manual curation of spike-sorted electrophysiology data",
+  "upload_type": "software",
+  "description": "Sorrel provides a desktop application, command-line tools and Python bindings for inspecting and curating spike-sorted electrophysiology data. The source is available under either the MIT or Apache-2.0 license, at the user's option.",
+  "creators": [
+    {
+      "name": "Tartanoglu, Can H.",
+      "affiliation": "Independent Researcher",
+      "orcid": "0000-0001-5167-0678"
+    }
+  ],
+  "access_right": "open",
+  "license": "mit",
+  "keywords": [
+    "electrophysiology",
+    "spike sorting",
+    "manual curation",
+    "neuroscience",
+    "Rust"
+  ]
+}

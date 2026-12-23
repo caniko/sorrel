@@ -11,6 +11,7 @@ key):
 ```bibtex
 @software{Tartanoglu_Sorrel_2026,
   author = {Tartanoglu, Can H.},
+  doi = {10.5281/zenodo.25547319},
   license = {MIT OR Apache-2.0},
   month = {12},
   title = {{Sorrel}},
@@ -20,13 +21,12 @@ key):
 }
 ```
 
-## Manuscript co-authors and metadata
+## Citation metadata and Zenodo archive
 
-`CITATION.cff` is structured for multi-author manuscript submission: commented
-placeholders for `orcid`, `affiliation`, additional co-author entries under
-`authors`, and a `preferred-citation` article block are ready to uncomment and
-fill once co-author details and a preprint or journal DOI are finalized. Keep
-placeholder fields commented out until real values are supplied so CFF 1.2.0
+`CITATION.cff` carries the maintainer ORCID, the Zenodo concept DOI
+(`10.5281/zenodo.25547319`, resolving to the latest archived release), and the
+current release version. Add co-author entries under `authors` or a
+`preferred-citation` block only once real values are finalized so CFF 1.2.0
 schema validation stays green.
 
 Validate and regenerate BibTeX after editing `CITATION.cff`:
