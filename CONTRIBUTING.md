@@ -2,6 +2,10 @@
 
 Use [GitHub issues](https://github.com/caniko/sorrel/issues) for bugs, feature requests, data compatibility reports, and hardware verification results. Include the Sorrel version or commit, OS, backend, and the smallest public or synthetic example that shows the problem. Do not upload private recordings or credentials. See [SECURITY.md](SECURITY.md) for vulnerabilities.
 
+## User support
+
+For usage questions, installation help, or troubleshooting, open a [GitHub issue](https://github.com/caniko/sorrel/issues). Describe what you tried and what happened.
+
 ## Pull requests
 
 Pull request creation on `caniko/sorrel` is restricted to repository collaborators (`collaborators_only`). If you want to propose a code change or help test on hardware we do not have, open an issue first to coordinate before asking for contributor access.
