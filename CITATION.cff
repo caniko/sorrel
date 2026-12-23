@@ -18,8 +18,8 @@ authors:
   #   given-names: FirstName
   #   orcid: "https://orcid.org/0000-0000-0000-0000"
   #   affiliation: "Institution, Department, City, Country"
-version: 0.6.0
-date-released: "2026-12-17"
+version: 0.7.0
+date-released: "2026-12-23"
 license:
   - MIT
   - Apache-2.0

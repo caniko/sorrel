@@ -15,7 +15,7 @@ key):
   month = {12},
   title = {{Sorrel}},
   url = {https://sorrel.beloda.co/},
-  version = {0.6.0},
+  version = {0.7.0},
   year = {2026}
 }
 ```
