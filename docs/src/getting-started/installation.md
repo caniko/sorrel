@@ -1,7 +1,7 @@
 # Installation
 
 Desktop users should [download the native build for their OS](/download/).
-The stable 0.6.0 release ships these builds:
+The stable 0.7.0 release ships these builds:
 
 | OS      | CPU           | Download                          |
 | ------- | ------------- | --------------------------------- |
@@ -12,7 +12,7 @@ The stable 0.6.0 release ships these builds:
 | Windows | ARM64         | `.zip` or standalone `.exe` files |
 
 Release binaries follow the [code signing policy](../project/code-signing.md).
-The 0.6.0 binaries include phy export and bundle HDF5 for reading NWB
+The 0.7.0 binaries include phy export and bundle HDF5 for reading NWB
 and legacy MATLAB `rez.mat`.
 
 ## Python
@@ -39,7 +39,7 @@ wheel.
 
 ### Windows package managers
 
-For 0.6.0, [download the ZIP for Windows x64 or ARM64](/download/#downloads).
+For 0.7.0, [download the ZIP for Windows x64 or ARM64](/download/#downloads).
 Chocolatey and Winget catalog updates can lag behind the GitHub release.
 
 On x64, Chocolatey installs the version currently available in its catalog
@@ -129,7 +129,7 @@ to the CPU on its own when a backend rejects the compute kernels.
 
 ## With Cargo
 
-Sorrel 0.6.0 enables `phy-export`, `hdf5`, `zarr`, and `dandi` by default when
+Sorrel 0.7.0 enables `phy-export`, `hdf5`, `zarr`, `dandi`, and `web-review` by default when
 built with Cargo. It reads NWB (HDF5/Zarr), DANDI remote assets, and MATLAB
 v7.3 `rez.mat`, and bundles HDF5 at build time. Use a C compiler and CMake 3.26
 or newer; no system HDF5 library is needed.
