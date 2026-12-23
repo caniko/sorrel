@@ -1,5 +1,5 @@
 ---
-title: 'Sorrel: Replaying manual decisions in extracellular spike sorting'
+title: "Sorrel: Replaying manual decisions in extracellular spike sorting"
 tags:
   - Rust
   - Python
@@ -10,7 +10,7 @@ tags:
 authors:
   - name: Can H. Tartanoglu
     corresponding: true
-    orcid: '0000-0001-5167-0678'
+    orcid: "0000-0001-5167-0678"
     affiliation: 1
 affiliations:
   - name: Independent Researcher
