@@ -199,14 +199,8 @@ fn parse_shape(s: &str) -> Result<Vec<usize>> {
 /// map starts at the file head; `header.data_offset` is where the payload
 /// begins (see [`payload`]). Mapping instead of reading keeps peak memory
 /// at one copy: the decoded `Vec` is the only allocation.
-pub(crate) fn read_payload(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
+fn read_payload_raw(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
     let header = read_header(path)?;
-    if header.fortran_order {
-        bail!(
-            "fortran-order arrays unsupported (file: {})",
-            path.display()
-        );
-    }
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     // SAFETY: the file is opened read-only and sorrel never writes an npy it
     // is reading; concurrent external modification is a documented hazard
@@ -215,6 +209,17 @@ pub(crate) fn read_payload(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
         unsafe { memmap2::Mmap::map(&f) }.with_context(|| format!("mmap {}", path.display()))?;
     if (map.len() as u64) < header.data_offset {
         bail!("{}: shorter than its header", path.display());
+    }
+    Ok((header, map))
+}
+
+pub(crate) fn read_payload(path: &Path) -> Result<(NpyHeader, memmap2::Mmap)> {
+    let (header, map) = read_payload_raw(path)?;
+    if header.fortran_order {
+        bail!(
+            "fortran-order arrays unsupported (file: {})",
+            path.display()
+        );
     }
     Ok((header, map))
 }
@@ -268,6 +273,41 @@ pub fn read_npy_f32_flat(path: &Path) -> Result<(Vec<f32>, Vec<usize>)> {
     let n: usize = h.shape.iter().product();
     let v = decode_f32(&h, bytes, n)?;
     Ok((v, h.shape))
+}
+
+/// Read an N-D array of `f32` (accepts `<f4` and `<f8`) as a flat C row-major
+/// buffer plus the original shape, transparently transposing Fortran-order
+/// (column-major) payloads into C row-major order.
+pub fn read_npy_f32_row_major(path: &Path) -> Result<(Vec<f32>, Vec<usize>)> {
+    let (h, map) = read_payload_raw(path)?;
+    let bytes = payload(&h, &map);
+    let n: usize = h
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow::anyhow!("shape overflow in {}", path.display()))?;
+    let raw = decode_f32(&h, bytes, n)?;
+    if !h.fortran_order || h.shape.len() <= 1 || n == 0 {
+        return Ok((raw, h.shape));
+    }
+    let rank = h.shape.len();
+    let mut f_strides = vec![1usize; rank];
+    for axis in 1..rank {
+        f_strides[axis] = f_strides[axis - 1] * h.shape[axis - 1];
+    }
+    let mut out = vec![0.0f32; n];
+    for (c_idx, dst) in out.iter_mut().enumerate() {
+        let mut rem = c_idx;
+        let mut f_idx = 0usize;
+        for axis in (0..rank).rev() {
+            let dim = h.shape[axis];
+            let coord = rem % dim;
+            rem /= dim;
+            f_idx += coord * f_strides[axis];
+        }
+        *dst = raw[f_idx];
+    }
+    Ok((out, h.shape))
 }
 
 /// Same idea for `u32`-shaped integer arrays of any rank.
@@ -963,5 +1003,51 @@ mod tests {
         assert!(enc("<u4", &[-1.0]).is_err());
         assert!(enc("<u8", &[f32::NAN]).is_err());
         assert!(enc("<i8", &[9.3e18]).is_err()); // above i64::MAX
+    }
+
+    #[test]
+    fn read_npy_f32_row_major_reads_fortran_2d_and_3d_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_fortran = |path: &Path, shape_str: &str, vals: &[f32]| {
+            let dict = format!("{{'descr': '<f4', 'fortran_order': True, 'shape': {shape_str}, }}");
+            let mut header = dict.into_bytes();
+            while (10 + header.len() + 1) % 64 != 0 {
+                header.push(b' ');
+            }
+            header.push(b'\n');
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(b"\x93NUMPY\x01\x00").unwrap();
+            f.write_all(&(header.len() as u16).to_le_bytes()).unwrap();
+            f.write_all(&header).unwrap();
+            for v in vals {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        };
+
+        // 2x3 row-major [[1,2,3],[4,5,6]] stored column-major as [1,4,2,5,3,6].
+        let p2 = dir.path().join("f2d.npy");
+        write_fortran(&p2, "(2, 3)", &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert!(read_npy_f32_flat(&p2).is_err());
+        let (v2, s2) = read_npy_f32_row_major(&p2).unwrap();
+        assert_eq!(s2, vec![2, 3]);
+        assert_eq!(v2, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // 2x2x3 array: out[(i*2 + j)*3 + k] = i*100 + j*10 + k
+        let mut f_vals = vec![0.0f32; 12];
+        let mut expected = vec![0.0f32; 12];
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..3 {
+                    let val = (i * 100 + j * 10 + k) as f32;
+                    expected[(i * 2 + j) * 3 + k] = val;
+                    f_vals[(k * 2 + j) * 2 + i] = val;
+                }
+            }
+        }
+        let p3 = dir.path().join("f3d.npy");
+        write_fortran(&p3, "(2, 2, 3)", &f_vals);
+        let (v3, s3) = read_npy_f32_row_major(&p3).unwrap();
+        assert_eq!(s3, vec![2, 2, 3]);
+        assert_eq!(v3, expected);
     }
 }

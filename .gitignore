@@ -24,3 +24,26 @@ __pycache__/
 *.diff.png
 *.new.png
 *.old.png
+# LaTeX build artefacts under paper/
+/paper/*.aux
+/paper/*.bbl
+/paper/*.blg
+/paper/*.fdb_latexmk
+/paper/*.fls
+/paper/*.log
+/paper/*.out
+/paper/*.lof
+/paper/*.lot
+/paper/*.pdf
+/paper/*.toc
+/paper/supplement/*.aux
+/paper/supplement/*.bbl
+/paper/supplement/*.blg
+/paper/supplement/*.fdb_latexmk
+/paper/supplement/*.fls
+/paper/supplement/*.log
+/paper/supplement/*.out
+/paper/supplement/*.lof
+/paper/supplement/*.lot
+/paper/supplement/*.pdf
+/paper/supplement/*.toc

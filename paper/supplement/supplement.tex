@@ -1,0 +1,360 @@
+% =============================================================================
+% Sorrel Manuscript — Supplementary Information (Standalone Compilation Root)
+%
+% Contents:
+%   Supplementary Note S1 : Formal statement & complete proof of Proposition 1
+%                           (Threshold-Preserving Decision-Lossless Quantisation
+%                           & Two-Part MDL Mode-Delta Coding), Corollaries S1-S2,
+%                           and Remark S1 (f32::MAX overflow boundary)
+%   Supplementary Table S1: Complete phy TemplateGUI v2.1 parity matrix
+%   Supplementary Table S2: MClust feature-cutting & tetrode parity matrix
+%   Supplementary Table S3: DANDI archive verification gates & refusal taxonomy
+%   Supplementary Table S4 & Fig S1: Representation, vision & local-LLM ablations
+%   Supplementary Table S5 & Fig S2: Idle-gap sensitivity (60/180/300 s caps)
+%   Supplementary Fig S3  : Archived remote DANDI receipt (log scale) & Gate funnel
+% =============================================================================
+
+\newif\ifcompactvenue
+\compactvenuefalse
+
+\documentclass[11pt,onecolumn,letterpaper]{article}
+
+\makeatletter
+\def\input@path{{../}}
+\makeatother
+
+\input{../preamble}
+
+\renewcommand{\thesection}{S\arabic{section}}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\renewcommand{\theequation}{S\arabic{equation}}
+\renewcommand{\theproposition}{S\arabic{proposition}}
+\renewcommand{\thecorollary}{S\arabic{corollary}}
+\renewcommand{\theremark}{S\arabic{remark}}
+
+\title{\textbf{Supplementary Information}\\[4pt]
+{\large Sorrel: A High-Performance, Provenance-Preserving Workbench for Reproducible Manual and Human--AI Co-Curation of Extracellular Electrophysiology}}
+\author{Can H.\ Tartanoglu\textsuperscript{1,*}}
+\date{Version 0.6.0 --- \today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+
+% =============================================================================
+% SUPPLEMENTARY NOTE S1 — PROPOSITION 1 & COMPLETE MATHEMATICAL PROOF
+% =============================================================================
+\section{Supplementary Note S1: Formal Statement and Complete Proof of Proposition~1}
+\label{sec:supp_prop1}
+
+This note formalizes the mathematical properties of \sorrel{}'s \citep{tartanoglu2026sorrel} decision-lossless \cmdbrief{} serialization (\code{crates/sorrel-data/src/brief.rs}), establishing exact predicate invariance under adaptive radix-$b$ rounding and exact two-part minimum-description-length (MDL) optimality of population mode-delta flag coding.
+
+\subsection{Definitions and notation}
+
+Let a recording session contain $U \ge 1$ live clusters indexed by $u \in \{1,\dots,U\}$, each characterized by a metric vector $x^{(u)} = (x^{(u)}_1, \dots, x^{(u)}_d) \in (\R \cup \{\NaN\})^d$ over $d \ge 1$ scalar metrics.
+
+\begin{definition}[Axis-aligned rule predicate family and effective threshold sets]
+\label{def:predicates}
+Let $\Rules = \{r_1, \dots, r_K\}$ ($K \ge 1$) be a finite set of axis-aligned predicates, where each $r_k : (\R \cup \{\NaN\})^d \to \{0,1\}$ tests a single coordinate $j(k) \in \{1,\dots,d\}$ against a finite threshold $\tau_k \in \R$ via one of eight relational operators:
+\begin{equation}
+  \mathrm{op}_k \in \{<,\; \le,\; >,\; \ge,\; |<|,\; |\le|,\; |>|,\; |\ge|\},
+  \label{eq:supp_ops}
+\end{equation}
+where $|{\bowtie}|$ evaluates $|x_{j(k)}| \bowtie \tau_k$. Following IEEE-754 unordered comparison semantics (and \code{crates/sorrel-data/src/rules.rs::cond\_holds}), $r_k(x) = 0$ whenever $x_{j(k)}$ is non-finite (including $\NaN$).
+For each metric coordinate $j \in \{1,\dots,d\}$, define its finite \emph{effective threshold set}:
+\begin{equation}
+  \Thresh{j} :=
+  \bigcup_{\substack{k :\, j(k) = j \\ \mathrm{op}_k \in \{<,\le,>,\ge\}}} \{\tau_k\}
+  \;\cup\;
+  \bigcup_{\substack{k :\, j(k) = j \\ \mathrm{op}_k \in \{|<|,|\le|,|>|,|\ge|\}}} \{\tau_k,\; -\tau_k\}
+  \;\subset\; \R.
+  \label{eq:supp_thresh}
+\end{equation}
+Auxiliary scalar cutoffs (such as the ledger's clean-unit quality boundary $q_{\mathrm{clean}} = 0.7$ and any user-supplied TOML rule thresholds) are incorporated into $\Rules$ and hence into $\Thresh{j}$.
+\end{definition}
+
+\begin{definition}[Nested significant-digit radix-$b$ rounding hierarchy and threshold-preserving quantiser]
+\label{def:quantiser}
+Fix a radix $b \in \{2, 10\}$ (decimal $b=10$ in \cmdbrief{}, or dyadic $b=2$) and minimum/maximum grid precisions $1 \le p_{\min} \le p_{\max} < \infty$. For each integer $p \ge 1$, let $\Grid{p} \subset \R$ be the set of all real numbers representable with at most $p$ significant base-$b$ digits:
+\begin{equation}
+  \Grid{p} := \{0\} \cup \bigl\{\pm m \cdot b^{e - p + 1} : m \in \{b^{p-1},\dots,b^p - 1\},\; e \in \Z\bigr\},
+\end{equation}
+so that $\Grid{p} \subset \Grid{p+1}$ and $\bigcup_{p \ge p_{\min}} \Grid{p}$ is dense in $\R$. For each $p \in \Z_{\ge 1}$, let $\rho_p : \R \to \Grid{p}$ be a deterministic nearest-point rounding operator (with ties broken consistently, e.g., round-half-to-even), and let $\rho_\infty(x) := x$ denote the exact fallback ($\Grid{\infty} = \R$). For any non-zero $x \in \R$ with exponent $e = \lfloor \log_b |x| \rfloor$, the local grid spacing is $\Delta_p(x) := b^{e - p + 1}$, giving $|x - \rho_p(x)| \le \frac{1}{2}\Delta_p(x)$ and closed quantisation interval
+\begin{equation}
+  I_p(x) := \Bigl[\rho_p(x) - \tfrac{1}{2}\Delta_p(x),\; \rho_p(x) + \tfrac{1}{2}\Delta_p(x)\Bigr] \ni x.
+\end{equation}
+For finite $x \in \R$, define the \emph{unrestricted} minimal sign-preserving precision
+\begin{equation}
+  p^{\mathrm{unr}}_j(x) := \min \Bigl\{ p \in \Z_{\ge p_{\min}} \cup \{\infty\} \;:\; \forall \tau \in \Thresh{j},\;\; \sgn\!\bigl(\rho_p(x) - \tau\bigr) = \sgn(x - \tau) \Bigr\},
+  \label{eq:supp_punr}
+\end{equation}
+and define the \emph{capped implementation precision} $p^*_j(x) \in \{p_{\min},\dots,p_{\max},\infty\}$ by
+\begin{equation}
+  p^*_j(x) :=
+  \begin{cases}
+    p^{\mathrm{unr}}_j(x) & \text{if } p^{\mathrm{unr}}_j(x) \le p_{\max}, \\
+    \infty                & \text{otherwise.}
+  \end{cases}
+  \label{eq:supp_pstar}
+\end{equation}
+Set $\QuantCoord{j}{\NaN} := \NaN$, $\QuantCoord{j}{x} := \rho_{p^*_j(x)}(x)$ for $x \in \R$, and $\Quant{x} := \bigl(\QuantCoord{1}{x_1},\dots,\QuantCoord{d}{x_d}\bigr)$.
+\end{definition}
+
+In \code{crates/sorrel-data/src/brief.rs::quantise}, $b = 10$, $p_{\min} = 2$, $p_{\max} = 7$, and sign preservation is checked via \code{p.partial\_cmp(t) == v.partial\_cmp(t)}, with exact shortest round-trip IEEE-754 \code{f32} printing serving as $\rho_\infty$ (see \cref{cor:ieee,rem:f32max} for finite IEEE-754 bounds).
+
+\subsection{Main Proposition and Proof}
+
+\begin{proposition}[Threshold-Preserving Decision-Lossless Quantisation and MDL Mode-Delta Coding]
+\label{prop:supp_main}
+Under \cref{def:predicates,def:quantiser}, let $f(u) := \bigl(r_1(x^{(u)}),\dots,r_K(x^{(u)})\bigr) \in \{0,1\}^K$ denote unit $u$'s binary flag vector, with population firing counts $c_k := \sum_{u=1}^U f_k(u)$ and mode vector $\Mode \in \{0,1\}^K$ defined by $\Mode_k := \ind{2 c_k > U}$. Then:
+\begin{enumerate}
+  \item[\textbf{(a)}] \textbf{Well-posedness, closed-interval sufficiency, and unrestricted precision bound.} For every $x \in \R$, both $p^{\mathrm{unr}}_j(x)$ and $p^*_j(x)$ are uniquely defined, and $\QuantCoord{j}{x} \in \R$ is finite and satisfies $\sgn(\QuantCoord{j}{x} - \tau) = \sgn(x - \tau)$ for all $\tau \in \Thresh{j}$. Whenever $x \notin \Thresh{j}$ and $I_p(x) \cap \Thresh{j} = \emptyset$, precision $p$ satisfies the sign-preservation condition in \eqref{eq:supp_punr}. Moreover, for $x = 0 \notin \Thresh{j}$, $p^{\mathrm{unr}}_j(0) = p^*_j(0) = p_{\min}$; for any non-zero $x \notin \Thresh{j}$ with margin $\delta_j(x) := \min_{\tau \in \Thresh{j}} |x - \tau| > 0$ (taking $\delta_j(x) = +\infty$ if $\Thresh{j} = \emptyset$), the unrestricted minimal precision satisfies
+  \begin{equation}
+    p^{\mathrm{unr}}_j(x) \le \max\!\Bigl(p_{\min},\; \lfloor \log_b |x| \rfloor + 2 + \bigl\lfloor -\log_b\!\bigl(2\,\delta_j(x)\bigr) \bigr\rfloor\Bigr),
+    \label{eq:supp_pbound}
+  \end{equation}
+  and the capped precision satisfies $p^*_j(x) = p^{\mathrm{unr}}_j(x)$ whenever $p^{\mathrm{unr}}_j(x) \le p_{\max}$ and $p^*_j(x) = \infty$ otherwise.
+  \item[\textbf{(b)}] \textbf{Exact decision invariance.} For every unit metric vector $x \in (\R \cup \{\NaN\})^d$ and every rule predicate $r \in \Rules$,
+  \begin{equation}
+    r\bigl(\Quant{x}\bigr) = r(x).
+    \label{eq:supp_invariance}
+  \end{equation}
+  \item[\textbf{(c)}] \textbf{Exact two-part MDL optimality and token complexity.} Across all candidate reference flag vectors $m \in \{0,1\}^K$, the majority-threshold mode $\Mode$ simultaneously minimizes both the Hamming delta count and the two-part MDL symbol count:
+  \begin{align}
+    \Mode &\in \arg\min_{m \in \{0,1\}^K} \sum_{u=1}^U \Hamm{f(u) \oplus m},
+           & \sum_{u=1}^U \Hamm{f(u) \oplus \Mode} &= \sum_{k=1}^K \min(c_k,\, U - c_k) \le \frac{U K}{2}, \label{eq:supp_hamming_opt} \\
+    \Mode &\in \arg\min_{m \in \{0,1\}^K} \Bigl( \Hamm{m} + \sum_{u=1}^U \Hamm{f(u) \oplus m} \Bigr),
+           & & \label{eq:supp_mdl_opt}
+  \end{align}
+  with lossless decoding $f_k(u) = \Mode_k \oplus \ind{k \in D(u; \Mode)}$, where $D(u; \Mode) := \{k : f_k(u) \neq \Mode_k\}$. Including the once-per-session header of token length $\Theta(d + K)$, total flag-and-header representation length is $O\!\bigl(d + K + \sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\bigr)$ (or $O\!\bigl(d + K + U + \sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\bigr)$ when emitting an explicit \code{=} sentinel per non-RLE card row), versus $\Theta(U K)$ for dense per-unit flag serialization.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+We establish parts (a), (b), and (c) in sequence.
+
+\medskip\noindent\textbf{Proof of (a).}
+Because $\rho_\infty(x) = x$, the equality $\sgn(\rho_\infty(x)-\tau) = \sgn(x-\tau)$ holds identically for every $\tau \in \Thresh{j}$. Thus $\infty$ always belongs to the feasible set in \eqref{eq:supp_punr}, so $p^{\mathrm{unr}}_j(x)$ and $p^*_j(x)$ exist and are unique, and $\QuantCoord{j}{x} = \rho_{p^*_j(x)}(x) \in \R$ satisfies sign preservation for every $\tau \in \Thresh{j}$ (at $p^{\mathrm{unr}}_j(x)$ if $\le p_{\max}$, or via $\rho_\infty(x) = x$ otherwise).
+
+Now suppose $x \notin \Thresh{j}$ and $I_p(x) \cap \Thresh{j} = \emptyset$. Both $x$ and $\rho_p(x)$ lie in the connected closed interval $I_p(x)$. For any $\tau \in \Thresh{j}$, disjointness implies either $\tau < \min I_p(x) \le \min(x, \rho_p(x))$ (so $x - \tau > 0$ and $\rho_p(x) - \tau > 0$) or $\tau > \max I_p(x) \ge \max(x, \rho_p(x))$ (so $x - \tau < 0$ and $\rho_p(x) - \tau < 0$). In both cases $\sgn(\rho_p(x) - \tau) = \sgn(x - \tau)$, confirming that non-straddling of $I_p(x)$ is sufficient for sign preservation.
+
+If $x = 0 \notin \Thresh{j}$, then $0 \in \Grid{p_{\min}}$ implies $\rho_{p_{\min}}(0) = 0$, so $p^{\mathrm{unr}}_j(0) = p^*_j(0) = p_{\min}$. If $\Thresh{j} = \emptyset$, the condition holds vacuously at $p^{\mathrm{unr}}_j(x) = p^*_j(x) = p_{\min}$. Otherwise let $x \neq 0$, $x \notin \Thresh{j}$, $e = \lfloor \log_b |x| \rfloor$, and $\delta = \delta_j(x) > 0$. Write $|x| = \tilde{m}\,b^e$ with $\tilde{m} \in [1, b)$. Nearest-point rounding to $\Grid{p}$ satisfies $|x - \rho_p(x)| \le \frac{1}{2} b^{e - p + 1}$ (including the boundary case where $\tilde{m}$ rounds up to $b$, which occurs only when $b - \tilde{m} \le \frac{1}{2} b^{-(p-1)}$). Whenever $|x - \rho_p(x)| < \delta$, no $\tau \in \Thresh{j}$ can lie between $x$ and $\rho_p(x)$ or equal $\rho_p(x)$, because the closed segment connecting $x$ and $\rho_p(x)$ stays strictly inside the open interval $(x - \delta, x + \delta)$ disjoint from $\Thresh{j}$; hence $\sgn(\rho_p(x) - \tau) = \sgn(x - \tau)$ for all $\tau \in \Thresh{j}$. A strict sufficient condition for $\frac{1}{2} b^{e - p + 1} < \delta$ is
+\begin{equation}
+  b^{e - p + 1} < 2\delta \iff e - p + 1 < \log_b(2\delta) \iff p > e + 1 - \log_b(2\delta).
+\end{equation}
+The smallest integer strictly greater than $y = e + 1 - \log_b(2\delta)$ is $\lfloor y \rfloor + 1 = e + 2 + \lfloor -\log_b(2\delta) \rfloor$ (since $e \in \Z$). Taking the maximum with $p_{\min}$ yields \eqref{eq:supp_pbound} for $p^{\mathrm{unr}}_j(x)$, and \eqref{eq:supp_pstar} yields $p^*_j(x)$.
+
+\medskip\noindent\textbf{Proof of (b).}
+Fix any predicate $r_k \in \Rules$ acting on coordinate $j = j(k)$ with threshold $\tau = \tau_k$. Let $z := \QuantCoord{j}{x_j}$.
+\begin{itemize}
+  \item \emph{Case 1 ($x_j = \NaN$):} By \cref{def:quantiser}, $z = \NaN$. By \cref{def:predicates}, $r_k(\Quant{x}) = 0 = r_k(x)$.
+  \item \emph{Case 2 ($x_j \in \R$ and $\mathrm{op}_k \in \{<, \le, >, \ge\}$):} By \eqref{eq:supp_thresh}, $\tau \in \Thresh{j}$. By part~(a), $z \in \R$ is finite and $\sgn(z - \tau) = \sgn(x_j - \tau)$. Since each of the four order relations is a pure function of $\sgn(\cdot - \tau)$ ($<$ iff $-1$; $\le$ iff $\in \{-1,0\}$; $>$ iff $+1$; $\ge$ iff $\in \{0,+1\}$), $r_k(\Quant{x}) = r_k(x)$.
+  \item \emph{Case 3 ($x_j \in \R$ and $\mathrm{op}_k \in \{|<|, |\le|, |>|, |\ge|\}$):} If $\tau < 0$, then $|z| \ge 0 > \tau$ and $|x_j| \ge 0 > \tau$ for all finite $z, x_j \in \R$, so the predicate is identically $1$ (for $|>|, |\ge|$) or identically $0$ (for $|<|, |\le|$) on both $z$ and $x_j$. If $\tau \ge 0$, then by \eqref{eq:supp_thresh} both $+\tau \in \Thresh{j}$ and $-\tau \in \Thresh{j}$, so part~(a) guarantees simultaneously $\sgn(z - \tau) = \sgn(x_j - \tau)$ and $\sgn(z + \tau) = \sgn(x_j + \tau)$. For every real $w$ and $\tau \ge 0$, all four magnitude comparisons decompose strictly into those two signs:
+  \begin{align*}
+    |w| > \tau   &\iff \bigl(\sgn(w - \tau) = +1\bigr) \lor \bigl(\sgn(w + \tau) = -1\bigr), \\
+    |w| \ge \tau &\iff \bigl(\sgn(w - \tau) \ge 0\bigr)  \lor \bigl(\sgn(w + \tau) \le 0\bigr), \\
+    |w| < \tau   &\iff \bigl(\sgn(w - \tau) = -1\bigr) \land \bigl(\sgn(w + \tau) = +1\bigr), \\
+    |w| \le \tau &\iff \bigl(\sgn(w - \tau) \le 0\bigr)  \land \bigl(\sgn(w + \tau) \ge 0\bigr)
+  \end{align*}
+  (noting at $\tau = 0$ that $|w| \ge 0$ holds identically, $|w| < 0$ is identically false, and $|w| \le 0 \iff w = 0$, matching the right-hand expressions identically). Hence $r_k(\Quant{x}) = r_k(x)$ in all cases.
+\end{itemize}
+
+\medskip\noindent\textbf{Proof of (c).}
+By part~(b), the binary flag matrix $f(u) \in \{0,1\}^K$ computed from quantised metrics $\Quant{x^{(u)}}$ equals the raw flag matrix identically. For any candidate reference $m \in \{0,1\}^K$, the total Hamming delta count separates additively across the $K$ coordinates:
+\begin{equation}
+  \Delta(m) := \sum_{u=1}^U \Hamm{f(u) \oplus m}
+             = \sum_{k=1}^K \sum_{u=1}^U |f_k(u) - m_k|
+             = \sum_{k=1}^K \bigl[(1 - m_k) c_k + m_k (U - c_k)\bigr].
+\end{equation}
+Each coordinate term is minimized over $m_k \in \{0,1\}$ by $\min(c_k, U - c_k)$, attained at $\Mode_k = \ind{2 c_k > U}$ (when $2 c_k = U$, both $m_k \in \{0,1\}$ attain $U/2$). Since $\min(c_k, U - c_k) \le U/2$, summing over $k=1,\dots,K$ proves \eqref{eq:supp_hamming_opt}.
+
+Now consider the two-part MDL symbol count $J(m) := \Hamm{m} + \Delta(m)$, which charges 1 symbol for declaring each active coordinate of $m$ in the session header plus 1 delta symbol for each unit mismatch:
+\begin{equation}
+  J(m) = \sum_{k=1}^K \bigl[m_k + (1 - m_k) c_k + m_k (U - c_k)\bigr]
+       = \sum_{k=1}^K \bigl[c_k + m_k (1 + U - 2 c_k)\bigr].
+\end{equation}
+Because $c_k, U \in \Z$, the coefficient $1 + U - 2 c_k$ satisfies:
+\begin{itemize}
+  \item $1 + U - 2 c_k > 0 \iff 2 c_k \le U$, in which case $m_k = 0$ is the \emph{unique} strict minimizer;
+  \item $1 + U - 2 c_k = 0 \iff 2 c_k = U + 1$ (odd $U$, e.g., $U = 3, c_k = 2$), in which case $m_k = 0$ and $m_k = 1$ tie at cost $c_k$;
+  \item $1 + U - 2 c_k < 0 \iff 2 c_k \ge U + 2$, in which case $m_k = 1$ is the \emph{unique} strict minimizer.
+\end{itemize}
+Combining all three integer regimes, setting $\Mode_k = \ind{2 c_k > U}$ is an exact global minimizer of $J(m)$ over $\{0,1\}^K$, proving \eqref{eq:supp_mdl_opt}. Lossless reconstruction follows immediately from $m^*_k \oplus \ind{k \in D(u; \Mode)} = m^*_k \oplus (f_k(u) \oplus m^*_k) = f_k(u)$ (with \code{+k} denoting $m^*_k=0, f_k(u)=1$ and \code{-k} denoting $m^*_k=1, f_k(u)=0$).
+
+Finally, transmitting the session header once (population quantiles for $d$ metrics, $K$ flag definitions, and $\Hamm{\Mode} \le K$ mode codes) takes $\Theta(d + K)$ tokens (with $O(1)$ tokens per metric/flag). Emitting each signed delta symbol for $k \in D(u;\Mode)$ requires $O(1)$ tokens per entry, giving total flag-and-header cost $O\!\bigl(d + K + \sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\bigr)$ (plus at most $U$ tokens if every explicit card row with $D(u;\Mode)=\emptyset$ emits a 1-token \code{=} sentinel, whereas Level~1 run-length encodes clean unflagged ranges in $O(\text{runs})$ tokens). By contrast, naive dense flag serialization across $U$ units emits $\Theta(U K)$ tokens.
+\end{proof}
+
+\begin{corollary}[IEEE-754 \code{f32} guarantee over non-overflowing finite metrics]
+\label{cor:ieee}
+Let $v$ and every $\tau \in \Thresh{j}$ be finite IEEE-754 single-precision floats ($\F_{32}^{\mathrm{fin}}$). Assume $|v|$ lies inside the non-overflowing decimal rounding range where every formatted candidate $\rho_p(v)$ ($p \in \{2,\dots,7\}$) parses back to a finite \code{f32} (which holds for all $|v| \le 3.40 \times 10^{38}$, encompassing every physical electrophysiology metric). Because Rust's exact fallback \code{format!("\{v\}")} emits the shortest round-trip decimal string parsing back bit-identically to $v \in \F_{32}^{\mathrm{fin}}$, \code{brief.rs::\allowbreak quantise} always returns a finite parsed value $p_{\mathrm{val}}$ satisfying $\sgn(p_{\mathrm{val}} - \tau) = \sgn(v - \tau)$ for all $\tau \in \Thresh{j}$, and hence \cref{prop:supp_main}(b) holds without exception---even when $v = \tau$ or $|v - \tau| = 1\,\ulp_{\F_{32}}(\tau)$.
+\end{corollary}
+
+\begin{remark}[Extreme \code{f32::MAX} overflow edge case in \code{brief.rs::quantise} v0.6.0]
+\label{rem:f32max}
+At the extreme exponent boundary of IEEE-754 \code{f32} (e.g., $v = \code{f32::MAX} \approx 3.4028235 \times 10^{38}$ against $\tau = 3.401 \times 10^{38}$), decimal rounding at $p=4$ yields \code{3.403e38}, which overflows \code{f32} parsing to $+\infty$. Because \code{brief.rs::quantise} checks \code{p.partial\_cmp(t) == v.partial\_cmp(t)} without an explicit \code{p.is\_finite()} check, $+\infty > \tau$ matches $v > \tau$ and returns \code{"inf"} before reaching the exact fallback; \code{rules.rs::cond\_holds} subsequently evaluates \code{v.is\_finite()}, flipping the predicate from \code{true} to \code{false}. Guarding the loop with \code{p.is\_finite()} extends \cref{cor:ieee} unconditionally to all of $\F_{32}^{\mathrm{fin}}$.
+\end{remark}
+
+\begin{corollary}[Distribution-free expected delta complexity under arbitrary unit correlation]
+\label{cor:jensen}
+Let the binary flag vectors $\{f(u)\}_{u=1}^U$ follow any joint probability distribution (without assuming independence across units) with marginal firing rates $p_k := \frac{1}{U}\sum_{u=1}^U \Prob(f_k(u) = 1) \in [0,1]$. Then the expected total delta count satisfies
+\begin{equation}
+  \E\!\left[\sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\right]
+  = \sum_{k=1}^K \E\!\bigl[\min(C_k,\, U - C_k)\bigr]
+  \le U \sum_{k=1}^K \min(p_k,\, 1 - p_k)
+  \le \frac{U K}{2},
+\end{equation}
+where $C_k = \sum_{u=1}^U f_k(u)$ has $\E[C_k] = U p_k$. In particular, balanced columns ($p_k = 1/2$) attain $\Theta(UK)$ at $UK/2$, whereas skewed columns with $\frac{1}{K}\sum_{k=1}^K \min(p_k, 1 - p_k) \ll 1$ achieve strictly sub-$UK$ flag token scaling.
+\end{corollary}
+
+\begin{proof}
+For each $k$, $g(c) := \min(c, U - c)$ is the pointwise minimum of two affine functions on $[0, U]$ and is therefore concave. Applying Jensen's inequality coordinatewise gives $\E[g(C_k)] \le g(\E[C_k]) = U \min(p_k, 1-p_k) \le U/2$. Summing over $k = 1,\dots,K$ yields the bound.
+\end{proof}
+
+\paragraph{Worked numerical verification of boundary and capped precisions.}
+Take $b = 10$, $p_{\min} = 2$, $p_{\max} = 7$, $x = 1.004$, and $\tau = 1.000$: here $e = 0$ and $\delta = 0.004$, so \eqref{eq:supp_pbound} gives $p^{\mathrm{unr}} \le 0 + 2 + \lfloor -\log_{10}(0.008)\rfloor = 4 \le p_{\max}$ (indeed $\rho_3(1.004) = 1.00 = \tau$ fails, while $\rho_4(1.004) = 1.004$ succeeds). Now take $x = 1 + 2^{-23} \approx 1.0000001192$ and $\tau = 1$: \eqref{eq:supp_pbound} bounds the unrestricted precision by $p^{\mathrm{unr}} \le 0 + 2 + \lfloor -\log_{10}(2^{-22})\rfloor = 8$; since every finite precision $p \le p_{\max} = 7$ rounds $x$ to $1$, \eqref{eq:supp_pstar} sets $p^* = \infty$ and falls back to exact round-trip representation, preserving $x > \tau$.
+
+% =============================================================================
+% SUPPLEMENTARY TABLES & FIGURES
+% =============================================================================
+\clearpage
+\section{Supplementary Tables and Figures}
+\label{sec:supp_tables}
+
+\begin{table}[ht!]
+  \centering
+  \caption{\textbf{Parity matrix against \phytwo{} TemplateGUI v2.1.} Summarized directly from \code{docs/src/reference/phy-parity.md} (\sorrel{} v0.6.0; target \phytwo{} \citealp{rossant2016phy}).}
+  \label{tab:supp_phy_parity}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{P{1.4cm} P{3.3cm} L P{1.35cm}}
+    \toprule
+    \textbf{Category} & \textbf{\phytwo{} Feature} & \textbf{\sorrel{} Equivalent \& Extensions} & \textbf{Status} \\
+    \midrule
+    Views & \code{ClusterView} / \code{SimilarityView} & Sortable/filterable \textbf{Clusters} \& \textbf{Similar} with quality/metric columns and tooltips & Done \\
+    & \code{WaveformView} & \textbf{Waveforms}: raw snippets + mean, mean-only, templates, time-brush mean $\pm$ SD & Done \\
+    & \code{FeatureView} (2D) & \textbf{Features}: 4$\times$4 grid, live-tracking toggle, computed PCs when \code{pc\_features.npy} absent; plus 3D \textbf{FeatureView3D} & Done+ \\
+    & \code{TemplateFeatureView} & \textbf{Tmpl features}: pairwise template projections for 2-cluster selection & Done \\
+    & \code{AmplitudeView} & \textbf{Amplitudes}: template, feature, raw amplitudes; stable-epoch markers & Done+ \\
+    & \code{CorrelogramView} / \code{ISIView} & \textbf{CCG} (symmetrized phylib binning) \& \textbf{ISI} (linear/log + sliding-RP/posterior tooltip) & Done+ \\
+    & \code{TraceView} / \code{TraceImageView} & \wgpu{}-accelerated \textbf{Trace} (global CMR + HP; CPU LTTB) and \textbf{Trace image} heatmap & Done \\
+    & \code{ProbeView} / \code{RasterView} / \code{TemplateView} & \textbf{Probe}, \textbf{Raster} (click-seek, Ctrl/Shift select), \textbf{Templates} grid, \textbf{Scatter}, \textbf{Rate}, \textbf{Spike data} & Done \\
+    \midrule
+    Workflow & Keyboard \& snippets & \code{G} merge, \code{K} lasso keep, \code{Alt+G/M/N/U} labels, \code{Ctrl+Z/Y} branching undo/redo, \code{:g}, \code{:k}, \code{:c}, \code{:l}, \code{:tg}, \code{:f}, \code{:s}, \code{:frb} & Done \\
+    & CLI & \code{sorrel open}, \code{sorrel describe}, \code{sorrel clear-cache}, plus headless \code{qc}, \code{report}, \code{mcp}, \code{rehome}, \code{rerun}, \code{rescue}, \code{journal stats}, \code{journal audit-card} & Done+ \\
+    \midrule
+    Exclusions & \code{IPythonView} \& Python plugins & Deliberately excluded; scripting uses \code{sorrel-py} (PyO3) and \code{sorrel mcp} JSON-RPC & Excluded \\
+    & \code{kwik-gui}, \code{trace-gui}, \code{alf-convert} & Out of TemplateGUI scope; \nwb{}/\dandi{} and \spikeinterface{} cover archival I/O & Excluded \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{table}[ht!]
+  \centering
+  \caption{\textbf{\mclust{} tetrode cutting and feature-space curation parity matrix.} Summarized from \code{docs/src/usage/backends.md} and \code{crates/sorrel-data/tests/mclust\_features.rs} (cf.\ \citealp{redish_mclust,schmitzertorbert2005isolation}).}
+  \label{tab:supp_mclust_parity}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{P{2.8cm} L P{1.0cm}}
+    \toprule
+    \textbf{\mclust{} Capability} & \textbf{\sorrel{} Native Implementation} & \textbf{Status} \\
+    \midrule
+    Neuralynx \code{.ntt} ingest & Direct \code{mmap} of 4-ch $\times$ 32-sample \code{.ntt} calibrated to $\mu$V via \code{ADBitVolts} (\code{InputInverted} honored); source file untouched; per-tetrode journal + \code{ntt\_source.json} & Done \\
+    Iterative pool cutting & Starts in unsorted cluster~0; polygon lasso + \code{K} keeps enclosed spikes in cluster~0 and moves remainder to a new unsorted cluster; tests all projected spikes & Done \\
+    Multi-projection limits & Combine selection limits across multiple feature projections; toggle live lasso tracking & Done \\
+    Feature bases & Switchable PC, waveform energy, peak, and valley bases; density contours \& same-shank neighbors & Done \\
+    Isolation \& log-ISI QC & Schmitzer-Torbert Isolation Distance \& L-ratio, pairwise feature separation preview before merge, log-ISI histogram with refractory marker & Done \\
+    Duplicate spike removal & Single undoable atomic split removing weaker within-tolerance duplicate spikes (\code{duplicate\_spike\_indices}) & Done \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{table}[ht!]
+  \centering
+  \caption{\textbf{\dandi{} public archive verification gates, refusal taxonomy, and remote HDF5 layout thresholds.} Verified directly from \code{crates/sorrel-io/src/dandi.rs}, \code{remote\_trace.rs}, and \code{bench/dandi\_audit/} (\citealp{rubel2022nwb,dandi_archive}).}
+  \label{tab:supp_dandi_gates}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{P{2.85cm} P{4.1cm} L}
+    \toprule
+    \textbf{Gate / Diagnostic} & \textbf{Trigger Condition} & \textbf{Enforced Behavior} \\
+    \midrule
+    Published version pinning & \code{dandi://dandi/\allowbreak <id>@0.YYMMDD.HHMM/\allowbreak <path>} & Resolves immutable published snapshot; local journals stored separately; signed URLs never persisted \\
+    Draft asset verification & \code{@draft} or unversioned asset-ID URL & Refuses combining two distinct draft assets; requires post-capture API \code{verify-pin} check or local SHA-256 \\
+    Gate~1: Clock \& schema validation & Missing \code{/units/spike\_times}, absent clock, or \code{timestamps\_\allowbreak reference\_\allowbreak time} mismatch & Explicit refusal emitting zero false issue flags; Units-only files require explicit analysis-grid \code{--sample-rate} override \\
+    Gate~2: Multi-segment exposure & Discontinuous multi-interval recording spans & Computes exact within-interval pair exposure; prevents cross-segment boundary spikes from inflating ISI violations \\
+    Gate~3: Multi-shank isolation & Multi-shank probe geometry metadata & Restricts drift/duplicate screening to verified same-shank neighborhoods, suppressing cross-shank false positives \\
+    \code{large\_contiguous} / \code{chunk\_fanout} / \code{large\_window} / \code{byte\_amplification} & Unchunked $\ge 2$\,GiB; $\ge 128$ chunks/s; $>64$\,MiB/s decoded; or $\ge 16\times$ on $\ge 1$\,MiB & Logs \code{remote\_hdf5\_layout} JSON warning and defers automatic trace fetch unless explicitly requested \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\clearpage
+\begin{table}[ht!]
+  \centering
+  \caption{\textbf{Extended encoding, multimodal PNG probe, and local open-weight model ablation matrix.} Bound directly to \code{regime\_eval\_summary.json:/ablations} (\code{bench/ablations/run\_ablations.py}) alongside the verified \cmdbrief{} compression receipt (\code{CHANGELOG.md}, v0.3.0; cf.\ \citealp{lin2007sax,fabre2023bombcell,jain2025unitrefine}).}
+  \label{tab:supp_ablations}
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\textwidth}{P{3.6cm} L L L}
+    \toprule
+    \textbf{Configuration} & \textbf{Mean Input / Vision Tokens} & \textbf{Curation F1} & \textbf{Notes / Provenance} \\
+    \midrule
+    Unquantised \code{raw\_json} & \TTwoRawJsonTokens{} & \TTwoRawJsonFOne{} & Baseline (verified 1.5\,MB on 110-unit sort) \\
+    Flat \code{text\_table} & \TTwoTextTableTokens{} & \TTwoTextTableFOne{} & Tabular columns without MDL mode-delta or SAX \\
+    \cmdbrief{} (\code{brief\_mdl\_sax}) & \TTwoBriefTokens{} & \TTwoBriefFOne{} & Compression: \TTwoBriefCompressionRatio{}$\times$; predicate flips: \TTwoBriefPredicateFlips{} (verified 34\,KB on 110 units) \\
+    \code{text\_only} modality & \TTwoBriefTokens{} & \TTwoVisionTextOnlyFOne{} & Text-only anchor model baseline \\
+    \code{multimodal\_png\_probe} & +\TTwoVisionMeanTokens{} vision & \TTwoVisionPngProbeFOne{} & Deterministic 640$\times$480 indexed PNG probes \\
+    Frontier cloud LLM & --- & \TTwoCloudModelFOne{} & Cloud API anchor tier \\
+    Local open-weight LLM (\TTwoLocalModelName{}) & --- & \TTwoLocalModelFOne{} & Mean wall latency: \TTwoLocalModelWallS{}\,s (\$0 API cost, offline) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/generated/figS1_representation_ablations.pdf}
+  \caption{\textbf{Verified \cmdbrief{} byte compression and encoding, modality, and local-LLM ablations.} \textbf{(A)}~Verified payload compression from 1.5\,MB to 34\,KB ($\approx 44\times$) on a 110-unit sort (\code{CHANGELOG.md}, v0.3.0). \textbf{(B)}~Curation F1 across \code{raw\_json}, \code{text\_table}, \code{brief\_mdl\_sax}, \code{multimodal\_png\_probe}, and local open-weight models (\code{regime\_eval\_summary.json}).}
+  \label{fig:supp_ablations}
+\end{figure}
+
+\begin{table}[ht!]
+  \centering
+  \caption{\textbf{Idle-gap cap sensitivity (60\,s, 180\,s, and 300\,s) across retrospective and prospective wet-lab co-author study arms.} Bound to \code{coauthor\_summary.json}; retrospective and prospective (naive + $\ge 28$-day washed-out) regimes are never pooled.}
+  \label{tab:supp_idle_caps}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{P{3.65cm} P{2.85cm} L L L}
+    \toprule
+    \textbf{Familiarity Regime} & \textbf{Curation Arm} & \textbf{60\,s Cap (s)} & \textbf{180\,s Cap (s)} & \textbf{300\,s Cap (s)} \\
+    \midrule
+    Retrospective (\code{retrospective\_recurated}) & \phytwo{} manual (active) & \TEightRetroPhyCapShort{} & \TEightRetroPhyCapMid{} & \TEightRetroPhyCapLong{} \\
+    & \sorrel{} manual (active) & \TEightRetroSorrelCapShort{} & \TEightRetroSorrelCapMid{} & \TEightRetroSorrelCapLong{} \\
+    & \phytwo{} / \sorrel{} (winsorized, 180\,s) & --- & \TEightRetroPhyWinCapMid{} / \TEightRetroSorrelWinCapMid{} & --- \\
+    \midrule
+    Prospective (naive / $\ge 28$\,d washout) & \phytwo{} manual (active) & \TEightXoverPhyCapShort{} & \TEightXoverPhyCapMid{} & \TEightXoverPhyCapLong{} \\
+    & \sorrel{} manual (active) & \TEightXoverSorrelCapShort{} & \TEightXoverSorrelCapMid{} & \TEightXoverSorrelCapLong{} \\
+    & \sorrel{} \mcp{} \proposeonly{} (active) & \TEightXoverMcpCapShort{} & \TEightXoverMcpCapMid{} & \TEightXoverMcpCapLong{} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/generated/figS2_idle_gap_sensitivity.pdf}
+  \caption{\textbf{Active curation-duration sensitivity across 60\,s, 180\,s, and 300\,s idle-gap caps.} \textbf{(A)}~Retrospective \phytwo{} versus \sorrel{} timing. \textbf{(B)}~Prospective eligible Latin-square crossover timing across \phytwo{} manual, \sorrel{} manual, and \sorrel{} \mcp{} \proposeonly{} (\code{coauthor\_summary.json}).}
+  \label{fig:supp_idle}
+\end{figure}
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/generated/figS3_dandi_remote_profile.pdf}
+  \caption{\textbf{Archived remote \dandi{} HTTPS streaming latency (logarithmic scale) and archive verification gate funnel.} \textbf{(A)}~Archived external Atlas qualification medians on \dandi{} \code{000044@0.261106.0236} (Buddy, 5.44\,GB HDF5, 128\,ch $\times$ 1,250\,Hz, 6.41M spikes, commit \code{943e686}) plotted on a true $\log_{10}$ latency axis ($10^{-5}$--$10^{2}$\,s): 0.89\,s resolve, 5.64\,s metadata/Units, 37.49\,s first 1\,s window, 20.11\,s different 1\,s window, and 0.0152\,ms process-cached repeat. \textbf{(B)}~Three-gate verification funnel (Gate~1 clock-blocked assets, Gate~2 multi-segment corrected units, Gate~3 multi-shank false-positive suppression) from \code{dandi\_audit.json}.}
+  \label{fig:supp_dandi}
+\end{figure}
+
+\bibliographystyle{\SorrelBibStyle}
+\bibliography{../references}
+
+\end{document}

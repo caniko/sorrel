@@ -34,35 +34,55 @@ format does not embed an additional header inside the archive.
 
 ## Cache Keys
 
-Every cache key includes:
+Cache entries are **content-addressed**, not globally keyed on the moving
+journal head. Every cache key includes:
 
-- Provider identity bytes derived from input content, not the dataset path.
-- Journal head, so any replay-visible curation change produces a miss.
+- Provider identity bytes derived from input metadata and headers (for example, filenames, file sizes, modification times, and NPY headers for Kilosort rather than a full payload hash of every `.npy` file), not the dataset path.
 - Artifact `algo_version`, bumped whenever the archive shape or computation changes.
-- Artifact parameters such as dimensionality, channel index, bin size, window, or k-NN.
-- Per-cluster spike fingerprints where applicable.
+- Artifact parameters such as dimensionality, channel index, bin size, window,
+  `max_background`, or `k_nn`.
+- Content fingerprints for the specific inputs the artifact depends on:
 
-Per-cluster PC subspaces and isolation metrics include a fingerprint of the
-cluster's current spike membership. Correlograms include spike-time
-fingerprints for the cluster or ordered cluster pair. Cross-correlogram keys
-are directional: `(a, b)` and `(b, a)` are different entries.
+| Artifact (`kind`)                                    | `ALGO_VERSION` | Key inputs (in addition to `provider_identity` & `algo_version`)                                                                                                       | Invalidated when                                                                    |
+| ---------------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `amplitudes` (`cache/amplitudes.rs`, `session.rs`)   | `1`            | Immutable `journal.baseline()` root hash (passed via `FingerprintBuilder::add_journal_head`)                                                                           | Provider baseline changes; curation edits never invalidate or evict it.             |
+| `correlogram_acg` (`cache/correlograms.rs`)          | `2`            | Per-cluster BLAKE3 spike-time fingerprint (`cluster_spike_fingerprint`), `bin_size_samples`, `window_samples`                                                          | That cluster's spike times change (not on unrelated edits or relabels).             |
+| `correlogram_ccg` (`cache/correlograms.rs`)          | `2`            | Ordered pair of BLAKE3 spike-time fingerprints (`cluster_a_spike_fingerprint`, `cluster_b_spike_fingerprint`), `bin_size_samples`, `window_samples`                    | Either cluster's spike times change. Directional: `(a, b)` ≠ `(b, a)`.              |
+| `pc_subspace` (`cache/pc_subspace.rs`, `session.rs`) | `2`            | `n_spikes_total`, `cluster_id`, `cluster_spike_count`, `cluster_spike_fingerprint` (BLAKE3 over sorted global spike indices), `d_pcs`, `channel_idx`, `max_background` | That cluster's spike membership changes, or `n_spikes_total` changes (`AddSpikes`). |
+| `isolation` (`cache/isolation.rs`)                   | `2`            | Full `pc_subspace` key (`subspace_kind`, `subspace_algo_version`, `subspace_fingerprint`) and `k_nn`                                                                   | Its underlying `pc_subspace` key changes.                                           |
+
+Neither correlograms nor PC subspaces / isolation metrics carry the moving
+journal head in their cache keys, so reading an unchanged cluster's key does
+not miss merely because the journal head advanced. Multi-segment recordings
+bypass the continuous-train correlogram disk cache and compute per-segment
+histograms directly so cross-segment pairs are never mixed.
 
 ## Lifecycle
 
-On read, Sorrel builds the key from the current provider identity, journal
-head, parameters, and cluster inputs. A matching rkyv archive is memory-mapped
-and bytechecked before use. Corrupt archives are treated as misses and evicted.
+On read, Sorrel builds the content-addressed key from the current provider
+identity, artifact parameters, and per-cluster spike fingerprints (or the
+immutable `journal.baseline()` for seeded amplitudes). A matching rkyv archive
+is memory-mapped and bytechecked before use. Corrupt archives are treated as
+misses and evicted.
 
 On miss, the caller computes the artifact normally and writes the archive
-atomically through a temporary file plus rename. The next open can then use the
-archive without recomputing.
+atomically through a temporary file plus rename. The next open—or any later
+state where a cluster has the same spike membership—can then reuse the archive
+without recomputing.
 
-When a `CurationCommand` is dispatched, the journal append changes the journal
-head. The running session records a bounded in-memory invalidation log with the
-previous head and affected cluster identities. Sorrel does not evict on every
-command; it invalidates opportunistically at save and quit so the current
-session keeps warm caches while editing. The journal-head component still
-forces newly requested artifacts to miss after the command.
+When a `CurationCommand` changes the session version, `Session` records a
+bounded in-memory invalidation log (`MAX_CACHE_INVALIDATIONS = 1024`) capturing
+the previous and new head versions, the pre-edit `n_spikes`, and the pre-edit
+`CacheClusterIdentity` (cluster ID, spike count, and global-index fingerprint)
+of each cluster associated with the command (including the named cluster for
+`Relabel` / `SetNote`, and every cluster for head moves such as `Undo` / `Redo`
+or branch switches). While editing in the running session, untouched clusters
+keep hitting their content-addressed keys on read. At GUI save and quit
+boundaries, `Session::invalidate_caches` / `invalidate_dataset_caches` walks
+this log and evicts the default `pc_subspace` and `isolation` archives for the
+recorded clusters from disk (even when a command such as `Relabel` or `Undo`
+left a cluster's spike membership unchanged); correlograms and seeded
+amplitudes are not evicted by this pass.
 
 ## Garbage Collection
 
@@ -72,9 +92,11 @@ forces newly requested artifacts to miss after the command.
 - Entries older than `SORREL_CACHE_MAX_AGE_DAYS`, default `30`.
 - Least-recently-modified entries when total cache bytes exceed `SORREL_CACHE_MAX_BYTES`, default `4294967296` bytes.
 
-The open-time sweep scans at most 1000 cache files per call to avoid turning a
-large cache into a visible startup stall. Larger caches finish over multiple
-opens.
+The open-time sweep scans at most 1000 cache files per call from the start of
+directory enumeration without a persistent cursor, capping startup overhead.
+Because enumeration restarts on each open, a directory whose first 1000 visited
+entries are all retained can leave later orphaned entries unvisited until
+earlier entries expire or `sorrel clear-cache` is run.
 
 ## User Operations
 

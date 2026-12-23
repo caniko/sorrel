@@ -6,8 +6,7 @@ use egui::{Color32, Sense, Stroke, Ui};
 use sorrel_data::Session;
 use sorrel_io::{ClusterId, DataProvider, SampleIndex};
 use sorrel_render::{
-    build_trace_vertices_cfg_shanked, build_trace_vertices_gpu_shanked, GpuTracePreproc,
-    TracePreproc, TraceVertex,
+    buffers::build_trace_with_backend, GpuTracePreproc, TracePreproc, TraceVertex,
 };
 use std::sync::Arc;
 
@@ -158,25 +157,17 @@ pub fn trace_view<P: DataProvider>(
     let fetching = session.provider.pending_fetches() > 0;
     if janus.is_none() && (cache.key != Some(key) || fetching) {
         let start = SampleIndex(window_start);
-        let verts = match gpu {
-            Some(g) => build_trace_vertices_gpu_shanked(
-                session,
-                start,
-                window_len,
-                target_points,
-                cfg,
-                g,
-                shanks,
-            ),
-            None => build_trace_vertices_cfg_shanked(
-                session,
-                start,
-                window_len,
-                target_points,
-                cfg,
-                shanks,
-            ),
-        };
+        let started = crate::profile::enabled().then(std::time::Instant::now);
+        let (verts, accelerated, samples) =
+            build_trace_with_backend(session, start, window_len, target_points, cfg, gpu, shanks);
+        if let Some(started) = started.filter(|_| !verts.is_empty() && !cfg.is_off()) {
+            let filter = match (cfg.has_cmr(), cfg.hp().is_some()) {
+                (true, true) => "cmr_hp",
+                (true, false) => "cmr",
+                _ => "hp",
+            };
+            crate::profile::trace(started, window_start, samples, accelerated, filter);
+        }
         cache.peak = verts.iter().fold(0.0, |m, v| m.max(v.pos[1].abs()));
         cache.verts = Arc::new(verts);
         cache.generation = fresh_generation();
@@ -212,8 +203,12 @@ pub fn trace_view<P: DataProvider>(
     // The time strip sits below the plot and the channel labels in a 40 px
     // gutter left of it, so neither overprints the traces.
     let data = axes_data_rect(rect, false);
+    let strip = data.width() >= 160.0 && data.height() >= 75.0;
     let plot = egui::Rect::from_min_max(
-        egui::pos2(data.left() + 40.0, data.top()),
+        egui::pos2(
+            data.left() + 40.0,
+            data.top() + if strip { 26.0 } else { 0.0 },
+        ),
         data.right_bottom(),
     );
     if !plot.is_positive() {
@@ -235,7 +230,7 @@ pub fn trace_view<P: DataProvider>(
         }
     }
     let row_h = plot.height() / n_channels as f32;
-    let label_every = (13.0 / row_h).ceil().max(1.0) as u32;
+    let label_every = (15.0 / row_h).ceil().max(1.0) as u32;
     // Display row of a channel (rows count from the top).
     let row_of = |ch: u32| {
         if display.flip {
@@ -250,9 +245,14 @@ pub fn trace_view<P: DataProvider>(
         if row > 0 {
             painter.hline(plot.x_range(), y, Stroke::new(0.5_f32, theme.grid));
         }
-        if display.labels && row % label_every == 0 {
+        let center = y + row_h * 0.5;
+        if display.labels
+            && row % label_every == 0
+            && center >= plot.top() + 7.0
+            && center <= plot.bottom() - 7.0
+        {
             painter.text(
-                egui::pos2(plot.left() - 6.0, y + row_h * 0.5),
+                egui::pos2(plot.left() - 6.0, center),
                 egui::Align2::RIGHT_CENTER,
                 format!("{ch}"),
                 egui::FontId::monospace(11.0),
@@ -267,6 +267,33 @@ pub fn trace_view<P: DataProvider>(
     // knob if users want it fixed.
     let row_clip_height = 2.0 / n_channels as f32;
     let amp_scale = row_clip_height * 0.5 / peak.max(f32::EPSILON) * display.gain;
+    if strip && peak > 0.0 {
+        let span_ms = if janus.is_some() {
+            t_span * 1000.0 / session.provider.sample_rate()
+        } else {
+            t_span * 1000.0
+        };
+        crate::waveform_view::scale_bar(
+            &painter,
+            data.left_top() + egui::vec2(8.0, 21.0),
+            plot.width() / span_ms,
+            amp_scale * plot.height() * 0.5,
+            janus.is_some(),
+            &theme,
+        );
+        if let Some(hz) = cfg
+            .hp()
+            .filter(|_| janus.is_none() && data.width() >= 270.0)
+        {
+            painter.text(
+                data.right_top() + egui::vec2(-6.0, 13.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("HP {hz} Hz"),
+                egui::FontId::proportional(11.0),
+                theme.text,
+            );
+        }
+    }
 
     let callback = TraceCallback {
         vertices: Arc::clone(verts),
@@ -284,10 +311,14 @@ pub fn trace_view<P: DataProvider>(
             [0.235, 0.235, 0.235, 1.0]
         },
     };
-    ui.painter()
-        .add(eframe::egui_wgpu::Callback::new_paint_callback(
-            plot, callback,
-        ));
+    if crate::profile::software() {
+        crate::profile::trace_image(&painter, plot, &callback);
+    } else {
+        ui.painter()
+            .add(eframe::egui_wgpu::Callback::new_paint_callback(
+                plot, callback,
+            ));
+    }
     if let Some((frame, _)) = janus {
         // Only y uses the shared TracePipeline. Overlay strips have independent
         // LTTB ticks and footprints may cover just part of this window.
@@ -652,6 +683,9 @@ pub(crate) mod janus {
             if self.frame.as_ref().is_none_or(|(k, _)| *k != key) || self.shanks != shanks {
                 self.shanks.clear();
                 self.shanks.extend_from_slice(shanks);
+                // Janus stores the spike band, so only the live grouped CMR
+                // runs here. Don't count cached tiles or claim another HP.
+                let started = (cmr && crate::profile::enabled()).then(std::time::Instant::now);
                 let trace = build_janus_trace(
                     session,
                     JanusTraceRequest {
@@ -667,6 +701,17 @@ pub(crate) mod janus {
                         footprints: self.layers.footprints,
                     },
                 );
+                if let (Some(start), Ok(tile)) = (started, &trace) {
+                    if !tile.signal.is_empty() {
+                        crate::profile::trace(
+                            start,
+                            window.0,
+                            tile.samples,
+                            tile.gpu_cmr,
+                            "janus_cmr",
+                        );
+                    }
+                }
                 // Cache errors under the same key: never display a previous
                 // window's traces or energy for a failed preview.
                 self.frame = Some((key, trace.map(Frame::new)));

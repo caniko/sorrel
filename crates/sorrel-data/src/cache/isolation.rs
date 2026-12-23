@@ -4,7 +4,8 @@ use sorrel_compute::IsolationMetrics;
 
 pub const KIND: &str = "isolation";
 // v2: added LDA d-prime and simplified silhouette fields.
-pub const ALGO_VERSION: u32 = 2;
+// v3: SI-parity isolation distance, L-ratio, tie-aware NN isolation, and LDA d-prime.
+pub const ALGO_VERSION: u32 = 3;
 
 #[derive(Archive, Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct CachedIsolationMetrics {

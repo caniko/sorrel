@@ -46,18 +46,44 @@ wheels built by `nix/wheel.nix` also include the GUI binary.
 
 ## Use
 
+### In-process SpikeInterface & NWB round-trips
+
+```python
+import sorrel
+
+# Open a SortingAnalyzer object or binary_folder path directly in-process
+s = sorrel.open_sorting_analyzer("my_run/sorting_analyzer")
+s.set_label(0, "good")
+s.merge([1], 2)
+child = s.split(3, [0, 1, 2])
+
+# Export SpikeInterface curation.json (verifies representability)
+doc = sorrel.export_curation_json(s, out_path="curation.json")
+s.save()
+del s  # release single-writer journal lock
+
+# Apply the Sorrel journal back onto a SpikeInterface Sorting or SortingAnalyzer
+curated = sorrel.apply_sorrel_journal_to_sorting(analyzer, "my_run/sorting_analyzer")
+
+# Write curated units + provenance + QC metrics into an NWBFile (requires [nwb])
+units = sorrel.export_nwb_units("my_run/sorting_analyzer", nwbfile, starting_time=0.0)
+```
+
+### Interactive GUI launch
+
 ```python
 import sorrel
 import spikeinterface.extractors as se
 
 recording = se.read_spikeglx("...")
-sorting   = se.read_kilosort("...")
+sorting = se.read_kilosort("...")
 
 # Exports to a tempdir, launches the GUI, blocks until the user exits.
-sorrel.open(recording, sorting)
+result_dir = sorrel.open(recording, sorting)
+curated = sorrel.apply_sorrel_journal_to_sorting(sorting, result_dir)
 ```
 
-To resume curation later:
+To resume phy curation later:
 
 ```python
 sorting_curated = se.read_phy("/path/to/the/exported/phy/dir")
@@ -196,11 +222,11 @@ pip install "sorrel-ephys[nwb]"        # sorrel.nwb.add_units_to_nwbfile
 pip install "sorrel-ephys[neuroconv]"  # sorrel.neuroconv.SorrelSortingInterface
 ```
 
-`add_units_to_nwbfile(path_or_session, nwbfile, starting_time=0.0)` writes
-the curated units as the NWB Units table: spike times in seconds, labels,
-origin, lineage, tags, QC metrics and curation provenance.
-`SorrelSortingInterface(folder_path=...)` is the same thing as a NeuroConv
-data interface. See the [NWB section of the integrations
+`sorrel.export_nwb_units(path_or_session, nwbfile, starting_time=0.0)` (or
+`sorrel.nwb.add_units_to_nwbfile(...)`) writes the curated units as the NWB
+Units table: spike times in seconds, labels, origin, lineage, tags, QC metrics,
+and curation provenance. `SorrelSortingInterface(folder_path=...)` is the same
+thing as a NeuroConv data interface. See the [NWB section of the integrations
 guide](https://github.com/caniko/sorrel/blob/trunk/docs/src/usage/integrations.md#writing-curated-units-to-nwb)
 for the columns and the timing contract.
 

@@ -622,6 +622,8 @@ pub enum ViewAction {
     Screenshot(Pane, egui::Rect, egui::ViewportId),
     /// A pop-out's pane screenshot, cropped, ready to save.
     SaveScreenshot(Pane, egui::ColorImage),
+    /// Inspect a pending split without arming a cut or deciding the proposal.
+    PreviewSplit(u64),
     /// Proposals card: accept or reject proposal `id`.
     Decide {
         id: u64,
@@ -639,7 +641,13 @@ pub enum ViewAction {
 /// One card per waiting proposal: who proposed what and how sure, the
 /// reasons, the clusters (click to select them and see the evidence in the
 /// other panes), and Accept / Reject.
-fn proposals_view(ui: &mut Ui, proposals: &[Proposal], actions: &mut Vec<ViewAction>) {
+fn proposals_view(
+    ui: &mut Ui,
+    proposals: &[Proposal],
+    actions: &mut Vec<ViewAction>,
+    selected: &[ClusterId],
+    brushes: &mut crate::brush::Brushes,
+) {
     if proposals.is_empty() {
         ui.weak(
             "No proposals. With Agent: Propose in the top bar, MCP agents' edits wait here \
@@ -649,7 +657,7 @@ fn proposals_view(ui: &mut Ui, proposals: &[Proposal], actions: &mut Vec<ViewAct
     }
     let theme = crate::theme::Theme::from_ui(ui);
     for p in proposals {
-        egui::Frame::group(ui.style())
+        let card = egui::Frame::group(ui.style())
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 theme.caption.gamma_multiply(0.5),
@@ -672,6 +680,22 @@ fn proposals_view(ui: &mut Ui, proposals: &[Proposal], actions: &mut Vec<ViewAct
                                 .push(ViewAction::Suggest(SuggestAction::Select(clusters.clone())));
                         }
                     }
+                    if matches!(p.action, sorrel_data::proposals::Action::Split { .. }) {
+                        let (label, tip) = if p.is_rerun_rehome() {
+                            (
+                                "Preview re-home",
+                                "Highlight the proposed core spikes to move in Features and Amplitudes. Esc clears the preview.",
+                            )
+                        } else {
+                            (
+                                "Preview split",
+                                "Highlight the proposed spikes in Features and Amplitudes. Esc clears the preview.",
+                            )
+                        };
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            actions.push(ViewAction::PreviewSplit(p.id));
+                        }
+                    }
                     ui.separator();
                     if ui.button("Accept").clicked() {
                         actions.push(ViewAction::Decide {
@@ -687,6 +711,15 @@ fn proposals_view(ui: &mut Ui, proposals: &[Proposal], actions: &mut Vec<ViewAct
                     }
                 });
             });
+        if card.response.contains_pointer() {
+            if let sorrel_data::proposals::Action::Merge { clusters } = &p.action {
+                if clusters.iter().any(|c| selected.contains(c)) {
+                    if let Some(&c) = clusters.iter().find(|c| !selected.contains(c)) {
+                        brushes.ghost_next = Some(crate::brush::Ghost::Merge(c));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -921,6 +954,10 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
         // phy `toggle_highlighted_spikes` (Alt+S): every other cluster with a
         // spike in the window too, neutral, on its template's peak channel.
         let mut markers = markers;
+        let ghost = match self.brushes.ghost {
+            Some(crate::brush::Ghost::Merge(c)) if !selected.contains(&c) => Some(c),
+            _ => None,
+        };
         if self.trace.display.all_spikes {
             let times = session.cluster_index().all_spike_times();
             let (lo, hi) = (
@@ -934,7 +971,10 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
             let mut in_window: Vec<ClusterId> = session.spike_clusters_global()[a..b].to_vec();
             in_window.sort_unstable();
             in_window.dedup();
-            for c in in_window.into_iter().filter(|c| !selected.contains(c)) {
+            for c in in_window
+                .into_iter()
+                .filter(|c| !selected.contains(c) && Some(*c) != ghost)
+            {
                 markers.push(TraceMarker {
                     cluster: c,
                     colour: ui.visuals().weak_text_color(),
@@ -945,6 +985,17 @@ impl<P: DataProvider> ViewBehavior<'_, P> {
                         .map(|ch| ch as usize),
                 });
             }
+        }
+        if let Some(c) = ghost {
+            markers.push(TraceMarker {
+                cluster: c,
+                colour: crate::theme::candidate(ui.visuals().dark_mode),
+                times: session.spike_times(c),
+                channel: session
+                    .primary_template(c)
+                    .and_then(|t| crate::amplitude_view::peak_channel(session, t))
+                    .map(|ch| ch as usize),
+            });
         }
 
         let nav = trace_view(
@@ -1306,7 +1357,9 @@ where
             Pane::Proposals => {
                 let proposals = self.proposals;
                 let actions = &mut self.actions;
-                scroll(ui, *pane, &mut |ui| proposals_view(ui, proposals, actions));
+                scroll(ui, *pane, &mut |ui| {
+                    proposals_view(ui, proposals, actions, self.selection, self.brushes)
+                });
             }
             Pane::History => {
                 let actions = &mut self.actions;

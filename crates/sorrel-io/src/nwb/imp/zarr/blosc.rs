@@ -1,83 +1,8 @@
 //! Decode c-Blosc 1 chunks (header format version 2):
 //! https://github.com/Blosc/c-blosc/blob/v1.21.6/README_CHUNK_FORMAT.rst
 
-use std::{borrow::Cow, io::Read, sync::Arc};
-
-use zarrs::array::{
-    codec::{
-        BytesToBytesCodecTraits, Codec, CodecError, CodecMetadataOptions, CodecOptions,
-        CodecPlugin, CodecTraits, PartialDecoderCapability, PartialEncoderCapability,
-    },
-    BytesRepresentation, RawBytes, RecommendedConcurrency,
-};
-use zarrs::metadata::{v3::MetadataV3, Configuration};
-use zarrs::plugin::PluginCreateError;
-
-inventory::submit! {
-    CodecPlugin::new("blosc", |name| name == "blosc", create)
-}
-
-fn create(metadata: &MetadataV3) -> Result<Codec, PluginCreateError> {
-    Ok(Codec::BytesToBytes(Arc::new(Blosc(
-        metadata.configuration().cloned(),
-    ))))
-}
-
-#[derive(Debug)]
-struct Blosc(Option<Configuration>);
-
-impl CodecTraits for Blosc {
-    fn identifier(&self) -> &str {
-        "blosc"
-    }
-
-    fn configuration_opt(&self, _: &str, _: &CodecMetadataOptions) -> Option<Configuration> {
-        self.0.clone()
-    }
-
-    fn partial_decoder_capability(&self) -> PartialDecoderCapability {
-        PartialDecoderCapability {
-            partial_read: false,
-            partial_decode: false,
-        }
-    }
-
-    fn partial_encoder_capability(&self) -> PartialEncoderCapability {
-        PartialEncoderCapability {
-            partial_encode: false,
-        }
-    }
-}
-
-impl BytesToBytesCodecTraits for Blosc {
-    fn into_dyn(self: Arc<Self>) -> Arc<dyn BytesToBytesCodecTraits> {
-        self
-    }
-
-    fn recommended_concurrency(
-        &self,
-        _: &BytesRepresentation,
-    ) -> Result<RecommendedConcurrency, CodecError> {
-        Ok(RecommendedConcurrency::new_maximum(1))
-    }
-
-    fn encode<'a>(&self, _: RawBytes<'a>, _: &CodecOptions) -> Result<RawBytes<'a>, CodecError> {
-        Err(CodecError::from("Sorrel's Blosc codec is decode-only"))
-    }
-
-    fn decode<'a>(
-        &self,
-        encoded: RawBytes<'a>,
-        decoded: &BytesRepresentation,
-        _: &CodecOptions,
-    ) -> Result<RawBytes<'a>, CodecError> {
-        decode_frame(&encoded, *decoded).map(Cow::Owned)
-    }
-
-    fn encoded_representation(&self, _: &BytesRepresentation) -> BytesRepresentation {
-        BytesRepresentation::UnboundedSize
-    }
-}
+use std::io::Read;
+use zarrs::array::{codec::CodecError, BytesRepresentation};
 
 const HEADER: usize = 16;
 const SHUFFLE: u8 = 1;
@@ -96,7 +21,10 @@ fn u32_le(bytes: &[u8]) -> Result<usize, CodecError> {
     usize::try_from(i32::from_le_bytes(*word)).map_err(|_| malformed())
 }
 
-fn decode_frame(src: &[u8], decoded: BytesRepresentation) -> Result<Vec<u8>, CodecError> {
+pub(super) fn decode_frame(
+    src: &[u8],
+    decoded: BytesRepresentation,
+) -> Result<Vec<u8>, CodecError> {
     let (header, body) = src.split_first_chunk::<HEADER>().ok_or_else(malformed)?;
     let [version, codec_version, flags, typesize, ..] = *header;
     // ponytail: only the c-Blosc 1 v2 wire format; add a separate parser if
@@ -248,7 +176,7 @@ fn decode_stream(compressor: u8, src: &[u8], dst: &mut [u8]) -> Result<(), Codec
     })
 }
 
-fn unshuffle(src: &[u8], dst: &mut [u8], width: usize, bits: bool) {
+pub(super) fn unshuffle(src: &[u8], dst: &mut [u8], width: usize, bits: bool) {
     let count = src.len() / width;
     let full = count * width;
     if bits {

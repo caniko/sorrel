@@ -338,7 +338,7 @@ pub(crate) fn axes(
         return;
     }
     let font = egui::FontId::proportional(TICK_PX);
-    let ink = theme.caption;
+    let ink = theme.text;
     let tick = Stroke::new(1.0_f32, ink);
     let axis = Stroke::new(1.0_f32, grid_colour(theme));
     let faint = Stroke::new(0.5_f32, grid_colour(theme));
@@ -371,7 +371,7 @@ pub(crate) fn axes(
         let g = painter.layout_no_wrap(fmt_tick(v, x_step, opts.x_decimals), font.clone(), ink);
         let w = g.size().x;
         let left = (sx - w / 2.0).clamp(rect.left(), (rect.right() - w).max(rect.left()));
-        if left < right_edge + 4.0 {
+        if w > rect.width() || left < right_edge + 4.0 {
             continue;
         }
         right_edge = left + w;
@@ -379,7 +379,8 @@ pub(crate) fn axes(
     }
     let unit = x_unit.trim();
     let title = (!unit.is_empty() && !opts.hide_x)
-        .then(|| painter.layout_no_wrap(unit.to_owned(), font.clone(), ink));
+        .then(|| painter.layout_no_wrap(unit.to_owned(), font.clone(), ink))
+        .filter(|g| g.size().x + 4.0 <= rect.width());
     let mut title_x = None;
     if let Some(g) = &title {
         let w = g.size().x;
@@ -414,12 +415,10 @@ pub(crate) fn axes(
         return;
     }
     let y_title = (!y_unit.trim().is_empty())
-        .then(|| painter.layout_no_wrap(y_unit.trim().to_owned(), font.clone(), ink));
-    let title_h = if y_title.is_some() {
-        TICK_PX + 4.0
-    } else {
-        0.0
-    };
+        .then(|| painter.layout_no_wrap(y_unit.trim().to_owned(), font.clone(), ink))
+        .filter(|g| g.size().y <= data.height() && g.size().x <= rect.width());
+    let first_label = rect.top() + y_title.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    let mut previous_top = data.bottom() + 2.0;
     let yt = match opts.y_ticks {
         Some(t) => t.to_vec(),
         None => nice_ticks(y.0, y.1, ((data.height() / 40.0) as usize).clamp(2, 6)),
@@ -442,10 +441,13 @@ pub(crate) fn axes(
         );
         let g = painter.layout_no_wrap(fmt_tick(v, y_step, None), font.clone(), ink);
         let h = g.size().y;
-        if title_h > 0.0 && sy - h / 2.0 < rect.top() + title_h {
+        let top = (sy - h / 2.0).clamp(rect.top(), (data.bottom() - h).max(rect.top()));
+        // Tick lists run bottom to top. Thin dense or very long labels
+        // rather than drawing over the preceding label or the plot.
+        if top < first_label || top + h + 2.0 > previous_top || g.size().x > Y_GUTTER - 5.0 {
             continue;
         }
-        let top = (sy - h / 2.0).clamp(rect.top(), (data.bottom() - h).max(rect.top()));
+        previous_top = top;
         let left = (data.left() - 6.0 - g.size().x).max(rect.left());
         painter.galley(egui::pos2(left, top), g, ink);
     }
@@ -741,6 +743,7 @@ pub fn raster_view<P: DataProvider>(
     scheme_delta: &mut i32,
     brushes: &mut crate::brush::Brushes,
 ) -> Option<RasterClick> {
+    let started = crate::profile::enabled().then(std::time::Instant::now);
     let theme = Theme::from_ui(ui);
     cache.ensure(session, theme.dark, colours.0, colours.1);
 
@@ -809,6 +812,9 @@ pub fn raster_view<P: DataProvider>(
         dp.rect_filled(band, 0.0, selection_colour(slot).gamma_multiply(0.2));
     }
 
+    if let Some(started) = started {
+        crate::profile::raster(started, cache.vertices.len());
+    }
     let callback = RasterCallback {
         vertices: std::sync::Arc::clone(&cache.vertices),
         generation: cache.generation,
@@ -817,10 +823,27 @@ pub fn raster_view<P: DataProvider>(
         t_span: v_span,
         rows: (r_top, r_span),
     };
-    ui.painter()
-        .add(eframe::egui_wgpu::Callback::new_paint_callback(
-            data, callback,
-        ));
+    if crate::profile::software() {
+        crate::profile::dots(
+            &dp,
+            data,
+            0.0,
+            callback.vertices.iter().map(|v| {
+                (
+                    egui::pos2(
+                        data.left() + (v.pos[0] - v0) / v_span * data.width(),
+                        row_y(v.pos[1] + 0.5),
+                    ),
+                    v.color,
+                )
+            }),
+        );
+    } else {
+        ui.painter()
+            .add(eframe::egui_wgpu::Callback::new_paint_callback(
+                data, callback,
+            ));
+    }
     // Time brush on the GPU dots: cover the time outside the range with the
     // plot background (opaque when `only`, 80 % when fading) instead of
     // re-colouring and re-uploading tens of millions of vertices on every
@@ -3392,6 +3415,39 @@ mod axis_tests {
                 }
             }
             assert!(n > 0, "no tick text drawn");
+        }
+    }
+
+    #[test]
+    fn hidpi_units_and_tick_labels_have_disjoint_bounds() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_visuals(&egui::Visuals::light());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(165.0, 100.0));
+        for scale in [2.0, 3.0] {
+            ctx.set_pixels_per_point(scale);
+            let out = ctx.run_ui(Default::default(), |ui| {
+                draw_axes_grid(
+                    ui.painter(),
+                    rect,
+                    (0.0, 0.1),
+                    (-50.0, 50.0),
+                    "time (s)",
+                    "µV",
+                    &theme,
+                );
+            });
+            let mut labels = Vec::new();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(rect.expand(0.5).contains_rect(r));
+                    assert!(labels.iter().all(|(_, prev)| !r.intersects(*prev)));
+                    labels.push((t.galley.text().to_owned(), r));
+                }
+            }
+            for unit in ["time (s)", "µV"] {
+                assert!(labels.iter().any(|(s, _)| s == unit));
+            }
         }
     }
 

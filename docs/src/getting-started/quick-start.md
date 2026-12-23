@@ -6,16 +6,21 @@ Point Sorrel at a sorting output and it will auto-detect the backend:
 sorrel open <DATA_DIR>
 ```
 
-The detector looks for, in order:
+The detector (`sorrel-io::detect_backend`, preceded by remote URL checks) looks
+for, in order:
 
-1. `spike_times.npy` + `spike_clusters.npy` → **phy / Kilosort**.
-2. `recording.json` (or `binary.json`) + `sorting/` → **SpikeInterface
-   `SortingAnalyzer`**.
-3. A `.nwb` file path → **NWB**.
+1. Remote `dandi://` or `https://` locator → **DANDI / remote NWB**.
+2. A `*.ntt` file path → **Neuralynx tetrode**.
+3. A `*.nwb` file path → **NWB (HDF5)**.
 4. A `rez.mat` / `rez2.mat` file path → **legacy MATLAB v7.3 (HDF5)**.
+5. `spike_times.npy` + `spike_clusters.npy` → **phy / Kilosort**.
+6. A `.nwb.zarr` directory or root `.zattrs` with `nwb_version` → **NWB (Zarr)**.
+7. `recording.json` (or `binary.json`) + `sorting/` → **SpikeInterface `SortingAnalyzer`**.
+8. `manifest.json` with `"schema": "janus-bundle/v1"` → **Janus bundle**.
 
-You can force the choice with `--backend kilosort | sorting-analyzer |
-nwb | rez`. The older `ks4-rez` name is still accepted as an alias for `rez`.
+You can force the choice with `--backend kilosort | sorting-analyzer | janus |
+neuralynx | nwb | rez`. Legacy aliases (`phy`, `spikeinterface`, `si`, `ntt`,
+`ks4-rez`) are also accepted.
 
 ## Phy / Kilosort
 

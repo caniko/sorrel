@@ -169,7 +169,7 @@ const UNTRUSTED_WRITE_MASK: u32 = 0x500D_0156;
 // and permission/ownership modification rights.
 const VOLUME_ROOT_REPLACE_MASK: u32 = UNTRUSTED_WRITE_MASK & !FILE_APPEND_DATA;
 
-pub(super) struct Job(OwnedHandle);
+pub struct Job(OwnedHandle);
 
 impl Job {
     fn new() -> io::Result<Self> {
@@ -202,7 +202,7 @@ impl Job {
         Ok(job)
     }
 
-    pub(super) fn spawn(command: &mut Command) -> Result<(Child, Self)> {
+    pub fn spawn(command: &mut Command) -> Result<(Child, Self)> {
         let job = Self::new().context("create rerun job object")?;
         let mut child = command
             .creation_flags(CREATE_SUSPENDED)
@@ -625,7 +625,7 @@ fn has_exe_suffix(path: &Path) -> bool {
             })
 }
 
-pub(super) enum BareExePin {
+pub enum BareExePin {
     /// Leave the bare program name intact: Rust's `child_paths`-first search
     /// with the rewritten `PATH` selects the exact same executable (preserving
     /// dotted non-`.exe` names such as `python3.12` even beside `python3.12.exe`).
@@ -639,7 +639,7 @@ pub(super) enum BareExePin {
 /// Rust's `dir.push(exe)` + `GetFullPathNameW` (preserving terminal spaces on
 /// the directory component rather than stripping them as bare `absolute(dir)`
 /// would).
-pub(super) fn resolve_relative_path_entry(dir: &Path) -> io::Result<PathBuf> {
+pub fn resolve_relative_path_entry(dir: &Path) -> io::Result<PathBuf> {
     const SENTINEL: &str = "sorrel_path_probe";
     let with_sentinel = std::path::absolute(dir.join(SENTINEL))?;
     if with_sentinel.file_name() != Some(OsStr::new(SENTINEL)) {
@@ -662,10 +662,7 @@ pub(super) fn resolve_relative_path_entry(dir: &Path) -> io::Result<PathBuf> {
 /// Decide how to preserve Rust's inherited-PATH bare-executable selection
 /// (application dir, System32, Windows, then parent `PATH`) when rewriting
 /// child `PATH` to `path_entries`.
-pub(super) fn plan_bare_executable_pin(
-    name: &Path,
-    path_entries: &[PathBuf],
-) -> Result<BareExePin> {
+pub fn plan_bare_executable_pin(name: &Path, path_entries: &[PathBuf]) -> Result<BareExePin> {
     if path_entries.is_empty()
         || name.as_os_str().is_empty()
         || name
@@ -890,13 +887,13 @@ fn verify_dir_security(
     Ok(())
 }
 
-pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let trusted = TrustedSids::current()?;
     create_private_dir_with_sddl(path, &trusted.private_sddl())
 }
 
-#[cfg(test)]
-pub(super) fn create_dir_with_sddl_for_test(path: &Path, sddl: &str) -> io::Result<()> {
+#[doc(hidden)]
+pub fn create_dir_with_sddl_for_test(path: &Path, sddl: &str) -> io::Result<()> {
     create_private_dir_with_sddl(path, sddl)
 }
 
@@ -1104,7 +1101,7 @@ fn expand_substituted_drive(root: &Path) -> io::Result<PathBuf> {
     Ok(expanded)
 }
 
-pub(super) fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
+pub fn prepare_trusted_root(root: &Path) -> io::Result<PathBuf> {
     let root = expand_substituted_drive(&std::path::absolute(root)?)?;
     let trusted = TrustedSids::current()?;
     let components: Vec<Component<'_>> = root.components().collect();

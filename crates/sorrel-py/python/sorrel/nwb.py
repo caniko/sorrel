@@ -5,15 +5,20 @@ NeuroConv interface for raw traces, electrodes and recording metadata.
 """
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
-import numpy as np
-from hdmf.common import VectorData, VectorIndex
-from pynwb.misc import Units
+try:
+    import numpy as np
+    from hdmf.common import VectorData, VectorIndex
+    from pynwb.misc import Units
+except ImportError as exc:
+    raise ImportError(
+        "sorrel.nwb requires PyNWB, HDMF, and NumPy; "
+        'install them with `pip install "sorrel-ephys[nwb]"`'
+    ) from exc
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from pynwb import NWBFile
 
     from . import Session
@@ -22,11 +27,12 @@ __all__ = ["add_units_to_nwbfile"]
 
 
 def add_units_to_nwbfile(
-    session: Session | str | Path,
+    session: Session | str | os.PathLike[str],
     nwbfile: NWBFile,
     *,
     starting_time: float = 0.0,
     description: str | None = None,
+    journal: str | os.PathLike[str] | None = None,
 ) -> Units:
     """Add the curated units of ``session`` to ``nwbfile`` as ``nwbfile.units``.
 
@@ -43,12 +49,26 @@ def add_units_to_nwbfile(
     """
     from . import Session
 
+    opened = False
     if not isinstance(session, Session):
-        session = Session.open(session)
-    if nwbfile.units is not None:
-        raise ValueError("nwbfile already has a units table; sorrel will not merge into it")
+        session = Session.open(session, journal=journal)
+        opened = True
+    elif journal is not None:
+        raise ValueError(
+            "cannot pass `journal` when `session` is already an open Session"
+        )
+    try:
+        if nwbfile.units is not None:
+            raise ValueError(
+                "nwbfile already has a units table; sorrel will not merge into it"
+            )
 
-    summary, resolution, ids, specs, generated_by = session._n._nwb_units(starting_time)
+        summary, resolution, ids, specs, generated_by = session._n._nwb_units(
+            starting_time
+        )
+    finally:
+        if opened:
+            del session
     columns = []
     for name, doc, dtype, values, index in specs:
         # Explicit types also cover ragged columns whose rows are all empty.

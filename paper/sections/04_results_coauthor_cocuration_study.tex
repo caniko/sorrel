@@ -1,0 +1,60 @@
+% !TEX root = ../main.tex
+\section{Results: Wet-Lab Co-Author Co-Curation Study}
+\label{sec:results_coauthor}
+
+Benchmarking automated classifiers on synthetic data does not establish whether a new curation workbench improves accuracy, speed, cognitive workload, or human oversight in routine wet-lab workflows. To evaluate \sorrel{} under realistic experimental conditions without conflating re-curation familiarity with naive first-pass speed, we designed a two-part offline empirical study toolkit (\code{bench/coauthor\_study/}, schema \code{coauthor\_summary.v1}, \code{docs/src/project/coauthor-study-protocol.md}) whose privacy-sanitized, SHA-256-verified outputs populate the co-author empirical study (\cref{fig:coauthor}, \cref{tab:coauthor}).
+
+\subsection{Retrospective \phytwo{} versus \sorrel{} equivalence and blinded discordance adjudication}
+\label{sec:coauthor_retro}
+
+In the retrospective arm, experienced electrophysiologists re-curate previously \phytwo{}-curated recordings from pristine \kilosort{} outputs in \sorrel{}. Every session is explicitly tagged \code{familiarity\_regime = "retrospective\_recurated"} so timing measurements are never pooled with prospective curation. Active curation duration is extracted identically from \code{phy.log} timestamps and \sorrel{}'s v3 journal timestamps under idle-gap caps of 60\,s, 180\,s (primary), and 300\,s, reporting both idle-excluded active time and winsorized time (\suppref{Table~S5}, \suppref{Figure~S2}). Across $n = \text{\TEightRetroNSessions}$ retrospective sessions at the primary 180\,s cap, mean active curation duration is \TEightRetroPhyCapMid{}\,s in \phytwo{} versus \TEightRetroSorrelCapMid{}\,s in \sorrel{} (winsorized: \TEightRetroPhyWinCapMid{}\,s vs.\ \TEightRetroSorrelWinCapMid{}\,s).
+
+Spike-train equivalence is scored via exact Hungarian assignment over the \spikeinterface{} agreement matrix $a_{ij} = n_{ij}/(n_i + n_j - n_{ij})$ at overlap thresholds $\ge 0.5$ and $\ge 0.8$, yielding mean spike-train F1 of \TEightRetroSpikeFOneHalf{} ($\ge 0.5$) and \TEightRetroSpikeFOneHigh{} ($\ge 0.8$), pooled structural Merge F1 of \TEightRetroMergeFOne{}, and pooled Split F1 of \TEightRetroSplitFOne{}. Across matched units labeled \code{good}, \code{mua}, or \code{noise}, unweighted Cohen's $\kappa$ \citep{cohen1960kappa} is \TEightRetroKappa{} and 3-class prevalence- and bias-adjusted kappa ($\PABAK = (3 p_o - 1)/2$; \citealp{byrt1993pabak}) is \TEightRetroPabak{}, with two-stage hierarchical session cluster-bootstrap 95\% CI \TEightRetroKappaClusterCI{} (\cref{fig:coauthor}A).
+
+Crucially, treating prior \phytwo{} labels as infallible ground truth penalizes \sorrel{} whenever its log-ISI refractory posteriors, duplicate-spike indicators, or amplitude-epoch views uncover errors missed during earlier \phytwo{} curation. Every discordant unit and merge/split pair is therefore exported into a self-contained, offline HTML blinded A/B adjudication packet (\code{adjudicate\_discordances.py}) secured by an HMAC-SHA256 sealed key. Each card randomizes \code{Option A} versus \code{Option B}, strips all tool names, filenames, and raw cluster identifiers, and displays objective biophysical evidence: log-ISI histogram with the $<1.5$\,ms refractory zone highlighted, IBL sliding-RP contamination, fixed-window Bayesian contamination posterior with 95\% HPD credible interval, Hill contamination and $<0.5$\,ms duplicate fraction, multi-channel mean $\pm$ SD waveforms, epoch firing-rate and amplitude trajectories, and neighbor CCGs. Across \TEightAdjNScored{} adjudicated discordances, post-adjudication true error rates (losses plus both-flawed) are \TEightAdjPhyErrRate{} (Wilson 95\% CI \TEightAdjPhyErrCI{}) for \phytwo{} versus \TEightAdjSorrelErrRate{} (Wilson 95\% CI \TEightAdjSorrelErrCI{}) for \sorrel{} (exact two-sided binomial sign test $p = \text{\TEightAdjSignTestP}$).
+
+\begin{venuefigure}[t!]
+  \centering
+  \includegraphics[width=\textwidth]{figures/generated/fig4_cocuration_study.pdf}
+  \caption{\textbf{Wet-lab co-author retrospective equivalence, blinded adjudication, prospective crossover, and cognitive workload study.}
+  \textbf{(A)}~Retrospective \phytwo{} versus \sorrel{} spike-train F1, 3-class label $\kappa$, structural Merge/Split F1, and post-adjudication true error rates with Wilson 95\% CIs from HMAC-sealed blinded A/B review.
+  \textbf{(B)}~Prospective counterbalanced Latin-square active curation time (180\,s idle cap; eligible naive first-pass and $\ge 28$-day washed-out recordings) across \phytwo{} manual, \sorrel{} manual, and \sorrel{} \mcp{} \proposeonly{}.
+  \textbf{(C)}~Automation-bias canary rejection rate (with Wilson 95\% CI) versus uncritical acceptance rate under \proposeonly{} human gating, alongside dual-curator inter-rater $\kappa$ ceiling on overlapping sessions.
+  \textbf{(D)}~Validated System Usability Scale (SUS, 0--100; higher is better) and raw NASA-TLX workload scores (0--100; lower is better) across all three arms.}
+  \label{fig:coauthor}
+\end{venuefigure}
+
+\subsection{Prospective crossover timing, workload, and automation-bias canary resistance}
+\label{sec:coauthor_prospective}
+
+To measure unbiased prospective curation speed, cognitive workload, and human oversight in AI-assisted mode without retrospective re-curation familiarity bias, the prospective arm (\code{prepare\_crossover.py}) assigns fresh recordings---or recordings subject to a mandatory $\ge 28$-day washout---into anonymized workspaces scrubbed of paths and prior labels across a counterbalanced Latin-square schedule spanning three arms: \code{phy2\_manual}, \code{sorrel\_manual}, and \code{sorrel\_mcp\_propose\_only}. Overlapping identical-arm blocks curated independently by two lab curators establish the human inter-rater Cohen's $\kappa$ ceiling (\TEightInterRaterKappa{}).
+
+To test directly whether \proposeonly{} staging guards against rubber-stamping (automation bias), the crossover generator injects 2--3 subtle, biophysically flawed ``canary'' proposals (e.g., an illegitimate merge between spatially incompatible or cross-refractory-violating units, or a mislabeled contaminated unit) into \code{.sorrel/proposals.jsonl} under a sealed key. Curators evaluate every staged proposal against its live biophysical evidence without knowing which entries are canaries. Across eligible prospective blocks (\code{eligible\_prospective\_only}, pooling naive first-pass and $\ge 28$-day washed-out crossover blocks while excluding insufficient-washout runs; \cref{fig:coauthor}B--D, \cref{tab:coauthor}):
+\begin{itemize}
+  \item \textbf{Prospective eligible-block timing (naive and $\ge 28$-day washed-out, 180\,s cap):} Mean active curation duration is \TEightXoverPhyCapMid{}\,s for \code{phy2\_manual}, \TEightXoverSorrelCapMid{}\,s for \code{sorrel\_manual}, and \TEightXoverMcpCapMid{}\,s for \code{sorrel\_mcp\_propose\_only} (with 60\,s and 300\,s idle-cap sensitivity tabulated in \suppref{Table~S5}).
+  \item \textbf{Canary resistance:} Out of \TEightCanaryTotal{} injected flawed proposals, curators rejected \TEightCanaryRejectionRate{} (Wilson 95\% CI \TEightCanaryRejectionCI{}), corresponding to an automation-bias acceptance rate of \TEightCanaryBiasRate{}.
+  \item \textbf{Usability and cognitive workload:} On the 10-item System Usability Scale (SUS, 0--100; \citealp{brooke1996sus}), mean ratings are \TEightUxPhySus{} (\phytwo{}), \TEightUxSorrelSus{} (\sorrel{} manual), and \TEightUxMcpSus{} (\sorrel{} \mcp{} \proposeonly{}). On the six-subscale raw NASA Task Load Index (NASA-TLX, 0--100; \citealp{hart1988nasatlx}), mean cognitive workload scores are \TEightUxPhyTlx{} (\phytwo{}), \TEightUxSorrelTlx{} (\sorrel{} manual), and \TEightUxMcpTlx{} (\sorrel{} \mcp{} \proposeonly{}).
+\end{itemize}
+
+\begin{venuetable}[t!]
+  \centering
+  \caption{\textbf{Summary of wet-lab co-author retrospective, blinded adjudication, prospective crossover, and UX outcomes.} Bound to \code{coauthor\_summary.json} (\code{coauthor\_summary.v1}); retrospective and prospective (naive + $\ge 28$-day washed-out) regimes are reported strictly separately.}
+  \label{tab:coauthor}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{l L L L}
+    \toprule
+    \textbf{Study Dimension} & \textbf{\phytwo{} Manual} & \textbf{\sorrel{} Manual} & \textbf{\sorrel{} \mcp{} (\proposeonly{})} \\
+    \midrule
+    Retrospective active time, 180\,s cap (s) & \TEightRetroPhyCapMid{} & \TEightRetroSorrelCapMid{} & --- \\
+    Retrospective spike F1 ($\ge 0.8$) vs.\ \phytwo{} & 1.000 (ref.) & \TEightRetroSpikeFOneHigh{} & --- \\
+    Retrospective label $\kappa$ / PABAK vs.\ \phytwo{} & 1.000 (ref.) & \TEightRetroKappa{} / \TEightRetroPabak{} & --- \\
+    Blinded adjudication true error rate & \TEightAdjPhyErrRate{} & \TEightAdjSorrelErrRate{} & --- \\
+    \midrule
+    Prospective eligible active time, 180\,s cap (s) & \TEightXoverPhyCapMid{} & \TEightXoverSorrelCapMid{} & \TEightXoverMcpCapMid{} \\
+    Automation-bias canary rejection rate & --- & --- & \TEightCanaryRejectionRate{} \\
+    System Usability Scale (SUS, 0--100 $\uparrow$) & \TEightUxPhySus{} & \TEightUxSorrelSus{} & \TEightUxMcpSus{} \\
+    Raw NASA-TLX workload (0--100 $\downarrow$) & \TEightUxPhyTlx{} & \TEightUxSorrelTlx{} & \TEightUxMcpTlx{} \\
+    \bottomrule
+  \end{tabularx}
+\end{venuetable}

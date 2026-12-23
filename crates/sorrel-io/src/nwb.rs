@@ -4,6 +4,8 @@
 //! `/processing` or a second file. Uses a regular time base and reads trace
 //! windows on demand as float32 µV. Enable with `--features hdf5` or `--features zarr`.
 
+mod zarr_json;
+
 /// Recognize an NWB-Zarr directory by its name or root NWB version attribute.
 pub fn is_zarr_path(path: &std::path::Path) -> bool {
     path.is_dir()
@@ -13,7 +15,9 @@ pub fn is_zarr_path(path: &std::path::Path) -> bool {
                 .ends_with(".nwb.zarr")
         }) || std::fs::read(path.join(".zattrs"))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|bytes| {
+                serde_json::from_slice::<serde_json::Value>(&zarr_json::normalize(&bytes)).ok()
+            })
             .is_some_and(|attrs| attrs.get("nwb_version").is_some()))
 }
 
@@ -45,6 +49,8 @@ pub const UNITS_ONLY_SERIES: &str = "none";
 
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod imp {
+    #[cfg(all(feature = "dandi", feature = "hdf5"))]
+    mod remote_trace;
     mod specs;
     pub(super) mod storage;
     use crate::extras::{HasGeometry, HasQualityMetrics, QualityMetrics};
@@ -68,6 +74,8 @@ mod imp {
 
     #[derive(Clone, Copy, Debug, Default)]
     pub struct NwbOpenParams<'a> {
+        /// Explicit selection also opts into high-cost remote HDF5 traces.
+        /// Automatic selection reports deferred layouts in `trace_provenance`.
         /// Acquisition name or absolute NWB path, also applied to a paired file;
         /// `none` skips the trace and uses the Units clock or a supplied rate.
         pub series: Option<&'a str>,
@@ -181,11 +189,28 @@ mod imp {
                 raw.is_some() == params.raw_path.is_some_and(crate::dandi::is_remote),
                 "remote NWB recording must be resolved before opening"
             );
+            #[cfg(feature = "hdf5")]
+            let blob = if params.raw_path.is_some() {
+                raw.as_ref()
+            } else {
+                root.as_ref()
+            }
+            .and_then(|resolved| match &resolved.store {
+                crate::dandi::Store::Blob(object) => Some(object.clone()),
+                crate::dandi::Store::Zarr(_) => None,
+            });
             let (f, identity) = match root {
                 Some(root) => (Group::open_remote(root.store)?, Some(root.identity)),
                 None => (Group::open(path)?, None),
             };
-            Self::from_group(f, path, params, identity, raw)
+            let provider = Self::from_group(f, path, params, identity, raw)?;
+            #[cfg(feature = "hdf5")]
+            if let Some(object) = blob {
+                let mut provider = provider;
+                provider.configure_remote_trace(object, params.series.is_some())?;
+                return Ok(provider);
+            }
+            Ok(provider)
         }
 
         fn from_group(
@@ -1727,6 +1752,8 @@ mod imp {
         offset_uv: f64,
         n_samples: usize,
         block_frames: usize,
+        #[cfg(all(feature = "dandi", feature = "hdf5"))]
+        remote: Option<remote_trace::RemoteTrace>,
         // ponytail: one lock through the read to avoid duplicate decompression;
         // split it only if parallel readers become a bottleneck.
         cache: Mutex<VecDeque<(usize, Vec<f32>)>>,
@@ -1778,6 +1805,8 @@ mod imp {
                 offset_uv,
                 n_samples,
                 block_frames,
+                #[cfg(all(feature = "dandi", feature = "hdf5"))]
+                remote: None,
                 cache: Mutex::new(VecDeque::new()),
             })
         }
@@ -1788,7 +1817,14 @@ mod imp {
                 .min(self.n_samples);
             let end = start.saturating_add(len as usize).min(self.n_samples);
             let nc = self.gain.len();
-            let mut out = Vec::with_capacity((end - start) * nc);
+            let mut out = Vec::new();
+            out.try_reserve_exact(
+                (end - start)
+                    .checked_mul(nc)
+                    .context("trace window size overflow")?,
+            )?;
+            #[cfg(all(feature = "dandi", feature = "hdf5"))]
+            let mut planned = start;
             let mut t = start;
             while t < end {
                 let base = t / self.block_frames * self.block_frames;
@@ -1801,6 +1837,12 @@ mod imp {
                         cache.pop_back();
                     }
                     let stop = base.saturating_add(self.block_frames).min(self.n_samples);
+                    #[cfg(all(feature = "dandi", feature = "hdf5"))]
+                    if self.remote.is_some() && t >= planned {
+                        let batch = (8 * TRACE_BLOCK_BYTES / 4 / nc).max(1);
+                        planned = base.saturating_add(batch).min(end).max(stop);
+                        self.prefetch(base..planned)?;
+                    }
                     cache.push_front((base, self.read_block(base, stop)?));
                 }
                 let (_, block) = &cache[0];

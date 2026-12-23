@@ -1,0 +1,97 @@
+% !TEX root = ../main.tex
+% =============================================================================
+% Figure 3 — Human-AI Co-Curation Protocol (brief / probe / ProposeOnly Gate)
+% =============================================================================
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >=Stealth,
+  node distance=5mm and 8mm,
+  stage/.style={
+    draw=SorrelInk!75,
+    rounded corners=3.5pt,
+    line width=0.8pt,
+    align=center,
+    inner sep=5pt,
+    fill=white
+  },
+  briefBox/.style={stage, fill=SorrelBlueLight, draw=SorrelBlue, minimum width=43mm},
+  agentBox/.style={stage, fill=SorrelPurpleLight, draw=SorrelPurple, minimum width=42mm},
+  gateBox/.style={stage, fill=SorrelOrangeLight, draw=SorrelOrange, line width=1.0pt, minimum width=45mm},
+  commitBox/.style={stage, fill=SorrelLeafLight, draw=SorrelLeaf, line width=0.95pt, minimum width=43mm},
+  arr/.style={->, line width=0.9pt, draw=SorrelInk!85},
+  badge/.style={font=\sffamily\scriptsize\bfseries, fill=white, inner sep=1.5pt, rounded corners=2pt}
+]
+
+% --- Left Column: Session State & Progressive Brief ---
+\node[commitBox, minimum height=14mm] (sess) {%
+  \textbf{Live \code{SessionHost<P>}}\\[1.5pt]
+  {\scriptsize Metrics, ISIs, CCGs, Templates, Raw Traces}\\
+  {\scriptsize Journal HEAD + per-cluster BLAKE3 \code{spike\_basis}}
+};
+
+\node[briefBox, below=8mm of sess, minimum height=26mm] (brief) {%
+  \textbf{1. Progressive \cmdbrief{} (L0--L3)}\\[2pt]
+  {\scriptsize \textbf{L0:} Rec.\ metadata, p10/p50/p90, flag legend, mode $\Mode$}\\
+  {\scriptsize \textbf{L1:} Flagged ledger + RLE \code{clean(N)} summary}\\
+  {\scriptsize \textbf{L2:} 1-row unit cards: $Q_{\Rules}(x)$, $\Delta(f,\Mode)$, SAX}\\
+  {\scriptsize \textbf{L3:} Merge (\code{m<k>}) \& Split (\code{s<C>.<k>}) handles}\\[2pt]
+  {\scriptsize\textit{Verified receipt: 1.5 MB $\to$ 34 KB ($\approx 44\times$, 110 units)}}
+};
+
+\node[briefBox, below=7mm of brief, fill=white, minimum height=20mm] (probe) {%
+  \textbf{2. Closed-Grammar \cmdprobe{} (Read-Only)}\\[2pt]
+  {\scriptsize \code{acg}, \code{ccg}, \code{compare}, \code{waveform} ($\le 128$ raw snippets)}\\
+  {\scriptsize \code{window}, \code{epochs}, \code{split by=amp|time|pc|kmeans|core|axis}}\\
+  {\scriptsize \code{eval merge/handle} $\cdot$ deterministic 640$\times$480 \code{plot}}
+};
+
+% --- Middle Column: AI Agent Reasoning Loop ---
+\node[agentBox, right=14mm of brief, yshift=-6mm, minimum height=26mm] (agent) {%
+  \textbf{3. AI Reviewer via \code{sorrel mcp}}\\[2pt]
+  {\scriptsize JSON-RPC 2.0 over stdio (token-auth local IPC)}\\
+  {\scriptsize No arbitrary code execution; no raw spike indices}\\[2pt]
+  {\scriptsize Evaluates flags, counterfactuals, \& optional \code{plot}}\\
+  {\scriptsize Emits structured \cmddecide{} / \code{propose}:}\\
+  {\scriptsize \code{[target, action, confidence, reasons($\le$3)]}}
+};
+
+% --- Right Column: Staleness & ProposeOnly Human Gate ---
+\node[gateBox, right=14mm of agent, yshift=14mm, minimum height=21mm] (stale) {%
+  \textbf{4. Up-Front Validation \& Staleness Check}\\[2pt]
+  {\scriptsize Pre-flight check of all items in \cmddecide{} call}\\
+  {\scriptsize Disjoint cluster targets $\cdot$ handle \code{spike\_basis} check}\\
+  {\scriptsize Rejects stale handle if cluster membership changed}
+};
+
+\node[gateBox, below=7mm of stale, minimum height=23mm] (queue) {%
+  \textbf{5. \proposeonly{} Human Review Gate}\\[2pt]
+  {\scriptsize Validated items queued sequentially in \code{proposals.jsonl}}\\
+  {\scriptsize Outcomes: \code{pending | accepted | rejected | superseded}}\\
+  {\scriptsize Human inspects live biophysical evidence in GUI}\\
+  {\scriptsize Reject $\to$ logs \code{notmerge:<id>} / \code{notsplit} tags}
+};
+
+\node[commitBox, below=7mm of queue, minimum height=17mm] (commit) {%
+  \textbf{6. Durable Journal Commit (v3 DAG)}\\[2pt]
+  {\scriptsize GUI accept $\to$ \code{Actor::Human} (fsynced edit)}\\
+  {\scriptsize Stamped \code{src:agent} + \code{LLM:<client>} split method}\\
+  {\scriptsize (\directpolicy{} policy commits atomic \code{Batch})}
+};
+
+% --- Connecting Arrows ---
+\draw[arr, draw=SorrelBlue] (sess.south) -- node[right, font=\sffamily\scriptsize, text=SorrelBlue]{Prop.~1: $r(\Quant{x})=r(x)$} (brief.north);
+\draw[arr, draw=SorrelBlue] (brief.east) -- ++(5mm,0) |- node[pos=0.25, right, font=\sffamily\scriptsize]{L0--L3 text} ($(agent.west)+(0,4mm)$);
+\draw[arr, draw=SorrelPurple] ($(agent.west)+(0,-5mm)$) -| ++(-5mm,-10mm) |- node[pos=0.78, above, font=\sffamily\scriptsize, text=SorrelPurple]{hypothesis query} ($(probe.east)+(0,2.5mm)$);
+\draw[arr, draw=SorrelBlue] ($(probe.east)+(0,-3.5mm)$) -- ++(7mm,0) |- node[pos=0.25, right, font=\sffamily\scriptsize, text=SorrelBlue]{compact answer + handle} ($(agent.west)+(0,-9mm)$);
+
+\draw[arr, draw=SorrelOrange] (agent.east) -- ++(5mm,0) |- node[pos=0.72, above, font=\sffamily\scriptsize, text=SorrelOrange]{proposal / batch} (stale.west);
+\draw[arr, draw=SorrelOrange] (stale.south) -- node[right, font=\sffamily\scriptsize, text=SorrelOrange]{valid \& fresh} (queue.north);
+\draw[arr, draw=SorrelLeaf] (queue.south) -- node[right, font=\sffamily\scriptsize\bfseries, text=SorrelLeaf]{human accept} (commit.north);
+
+% Feedback loop from commit back to SessionHost
+\draw[arr, draw=SorrelLeaf, dashed, line width=0.95pt] (commit.east) -- ++(4mm,0) |- ($(sess.north)+(0,4mm)$) -| node[pos=0.22, above, font=\sffamily\scriptsize, text=SorrelLeaf]{HEAD advances; stale handles invalidated} (sess.north);
+
+% Reject feedback arrow
+\draw[arr, draw=SorrelOrange!80, dotted, line width=0.95pt] (queue.west) -- ++(-5mm,0) |- node[pos=0.75, below, font=\sffamily\scriptsize, text=SorrelOrange]{reject (audit logged)} ($(agent.south)+(0,-1mm)$) -- (agent.south);
+
+\end{tikzpicture}

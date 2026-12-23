@@ -14,15 +14,22 @@ the recording's interface in a ``-to-nwb`` converter::
 """
 from __future__ import annotations
 
-from neuroconv import BaseDataInterface
-from pydantic import DirectoryPath
-from pynwb import NWBFile
+from typing import Any
+
+try:
+    from neuroconv import BaseDataInterface
+    from pydantic import DirectoryPath
+    from pynwb import NWBFile
+except ImportError as exc:
+    raise ImportError(
+        "sorrel.neuroconv requires NeuroConv and PyNWB; "
+        'install them with `pip install "sorrel-ephys[neuroconv]"`'
+    ) from exc
 
 from . import Session
 from .nwb import add_units_to_nwbfile
 
 __all__ = ["SorrelSortingInterface"]
-
 
 class SorrelSortingInterface(BaseDataInterface):
     """Curated units, with Sorrel's labels, lineage and provenance.
@@ -53,14 +60,18 @@ class SorrelSortingInterface(BaseDataInterface):
     def add_to_nwbfile(
         self,
         nwbfile: NWBFile,
-        metadata: dict | None = None,
+        metadata: dict[str, Any] | None = None,
         units_description: str | None = None,
     ) -> None:
         """Write ``nwbfile.units`` with ``sorrel.nwb.add_units_to_nwbfile``;
         ``units_description`` prefixes Sorrel's provenance summary."""
-        add_units_to_nwbfile(
-            Session.open(self.source_data["folder_path"]),
-            nwbfile,
-            starting_time=self._starting_time,
-            description=units_description,
-        )
+        session = Session.open(self.source_data["folder_path"])
+        try:
+            add_units_to_nwbfile(
+                session,
+                nwbfile,
+                starting_time=self._starting_time,
+                description=units_description,
+            )
+        finally:
+            del session

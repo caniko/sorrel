@@ -175,6 +175,35 @@ impl ZarrStore {
         Ok((Self(objects), hash.finalize().as_bytes().to_vec()))
     }
 
+    // Python writes individual node files with four-space indentation. When
+    // we can reconstruct the exact bytes from .zmetadata, the verified DANDI
+    // manifest lets us avoid a redirect + GET per node. Other serializations
+    // still take the normal pinned GET and semantic comparison path.
+    pub(crate) fn prime_metadata(
+        &self,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let mut bytes = Vec::new();
+        for (key, object) in &self.0 {
+            let Some(value) = metadata.get(key.as_str()) else {
+                continue;
+            };
+            if !matches!(
+                key.as_str().rsplit('/').next(),
+                Some(".zgroup" | ".zarray" | ".zattrs")
+            ) {
+                continue;
+            }
+            bytes.clear();
+            let pretty = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+            value.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut bytes, pretty,
+            ))?;
+            object.prime_if_md5_matches(&bytes);
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_dir(&self, path: &str) -> bool {
         let Ok(prefix) = StorePrefix::new(format!("{path}/")) else {
             return false;
@@ -203,7 +232,7 @@ impl ReadableStorageTraits for ZarrStore {
         let Some(object) = self.0.get(key) else {
             return Ok(None);
         };
-        Ok(Some(Box::new(ranges.map(move |range| {
+        let mut ranges = ranges.map(move |range| {
             let err = || {
                 StorageError::Other(format!("{}: invalid Zarr byte range {range}", object.label))
             };
@@ -222,7 +251,35 @@ impl ReadableStorageTraits for ZarrStore {
             if start > end || end > object.size {
                 return Err(err());
             }
-            let len = usize::try_from(end - start).map_err(|_| err())?;
+            Ok(start..end)
+        });
+        // Bound lookahead even for a lazy iterator over a very large array.
+        // Only sort the fetch plan; deliver slices in the caller's order.
+        let mut pending = std::collections::VecDeque::new();
+        let batches = std::iter::from_fn(move || {
+            if pending.is_empty() {
+                let first = ranges.next()?;
+                let Some(second) = ranges.next() else {
+                    return Some(first);
+                };
+                pending.extend([first, second]);
+                pending.extend(ranges.by_ref().take(30));
+                let mut plan: Vec<_> = pending
+                    .iter()
+                    .filter_map(|r| r.as_ref().ok().cloned())
+                    .collect();
+                if let Err(err) = object.prefetch(&mut plan) {
+                    pending.pop_front();
+                    return Some(Err(StorageError::Other(format!("{err:#}"))));
+                }
+            }
+            pending.pop_front()
+        });
+        Ok(Some(Box::new(batches.map(move |range| {
+            let std::ops::Range { start, end } = range?;
+            let len = usize::try_from(end - start).map_err(|_| {
+                StorageError::Other(format!("{}: oversized Zarr range", object.label))
+            })?;
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(len).map_err(|_| {
                 StorageError::Other(format!(

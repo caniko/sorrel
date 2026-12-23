@@ -936,9 +936,8 @@ fn public_zarr() -> Result<()> {
     if std::env::var("SORREL_DANDI_NETWORK").as_deref() != Ok("1") {
         return Ok(());
     }
-    // This small intracellular electrophysiology benchmark lacks Units and
-    // also has non-JSON consolidated metadata. Verify that we can resolve and
-    // range-read the real archive before the shared NWB reader refuses it.
+    // The intracellular benchmark uses Python NaN attributes and lacks Units.
+    // It must reach the NWB schema check, not fail parsing consolidated metadata.
     let resolved = resolve(concat!(
         "dandi://dandi/000719@draft/icephys_DS_11_21_24/",
         "sub-1214579789_ses-1214621812_icephys_DirectoryStore.nwb.zarr"
@@ -960,9 +959,10 @@ fn public_zarr() -> Result<()> {
     .err()
     .context("unexpectedly opened the unsupported benchmark")?;
     let message = format!("{error:#}");
-    assert!(
-        message.contains("parse .zmetadata") || message.contains("/units"),
-        "{message}"
-    );
+    assert!(message.contains("/units"), "{message}");
     Ok(())
 }
+
+// Keep loopback HTTP confined to cfg(test); production still requires HTTPS.
+#[path = "../../tests/support/dandi_stream.rs"]
+mod streaming;

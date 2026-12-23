@@ -49,6 +49,26 @@ pub fn selection_colour(slot: usize) -> Color32 {
     PALETTE[slot % PALETTE.len()]
 }
 
+/// Blue and vermilion stay separable without red/green discrimination.
+/// Darken orange on paper and lift blue on charcoal for small marks.
+pub(crate) fn plot_colour(slot: usize, dark: bool) -> Color32 {
+    match (slot, dark) {
+        (0, true) => Color32::from_rgb(86, 180, 233),
+        (0, false) => Color32::from_rgb(0, 100, 160),
+        (1, false) => Color32::from_rgb(187, 76, 0),
+        _ => selection_colour(slot),
+    }
+}
+
+/// Proposal only, not a selected cluster or a black/white spike brush.
+pub(crate) fn candidate(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(255, 170, 223)
+    } else {
+        Color32::from_rgb(143, 28, 111)
+    }
+}
+
 /// Colour for a cluster by id — only for views that draw *every* cluster
 /// (the raster), where selection slots don't apply.
 #[inline]
@@ -458,6 +478,9 @@ mod tests {
                     ("warn", t.warn, 4.5),
                     ("danger", t.danger, 4.5),
                     ("caption", t.caption, 3.0),
+                    ("primary", plot_colour(0, t.dark), 3.0),
+                    ("comparison", plot_colour(1, t.dark), 3.0),
+                    ("candidate", candidate(t.dark), 4.5),
                 ] {
                     let r = contrast(fg, bg);
                     if r < min {

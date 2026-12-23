@@ -1541,3 +1541,189 @@ fn rerun_refresh_blocks_new_sorter_launch_until_refresh_finishes() {
     h.get_by_label("Preflight: rerun requires verified shank metadata or explicit raw columns");
     assert_eq!(executor_calls.load(Ordering::Relaxed), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn gui_can_preview_and_accept_fresh_propose_rerun_proposal() {
+    use serde_json::{json, Value};
+    use sorrel_data::{
+        proposals::{self, Outcome},
+        serve::{handle_line, Env},
+        AgentPolicy,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw_path = dir.path().join("raw.bin");
+    let mut samples = vec![0f32; 80_000];
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..80u64 {
+        let t = 6000 + i * 100;
+        times[0].push(SampleIndex(t));
+        let dest_t = 6025 + i * 100;
+        times[1].push(SampleIndex(dest_t));
+        for dt in -2i64..=2 {
+            let w = if dt == 0 { -5.0 } else { 1.0 };
+            let f0 = (t as i64 + dt) as usize * 4;
+            let f1 = (dest_t as i64 + dt) as usize * 4;
+            samples[f0] += w;
+            samples[f1] += w;
+        }
+    }
+    std::fs::write(&raw_path, bytemuck::cast_slice::<_, u8>(&samples)).unwrap();
+
+    struct MiniRec {
+        path: PathBuf,
+        times: [Vec<SampleIndex>; 2],
+        samples: Vec<f32>,
+    }
+    impl DataProvider for MiniRec {
+        type Label = u8;
+        fn sample_rate(&self) -> f32 {
+            1000.0
+        }
+        fn n_samples(&self) -> SampleIndex {
+            SampleIndex(20_000)
+        }
+        fn n_channels(&self) -> u32 {
+            4
+        }
+        fn n_clusters(&self) -> u32 {
+            2
+        }
+        fn spike_times(&self, c: ClusterId) -> &[SampleIndex] {
+            &self.times[c.idx()]
+        }
+        fn initial_labels(&self) -> Vec<u8> {
+            vec![0, 0]
+        }
+        fn has_trace(&self) -> bool {
+            true
+        }
+        fn trace(&self, start: SampleIndex, len: u32) -> TraceSlice<'_> {
+            let at = start.0 as usize * 4;
+            TraceSlice {
+                start,
+                n_channels: 4,
+                samples: TraceSamples::F32(&self.samples[at..at + len as usize * 4]),
+            }
+        }
+        fn raw_file(&self) -> Option<RawFile> {
+            Some(RawFile {
+                path: self.path.clone(),
+                dtype: TraceDtype::F32,
+                offset: 0,
+                hp_filtered: true,
+            })
+        }
+        fn phy_dir(&self) -> Option<&Path> {
+            self.path.parent()
+        }
+        fn session_span(&self) -> sorrel_io::SessionSpan {
+            20_000u64.into()
+        }
+    }
+    impl HasGeometry for MiniRec {
+        fn channel_positions(&self) -> &[[f32; 2]] {
+            &[[0., 0.], [0., 20.], [0., 40.], [0., 60.]]
+        }
+        fn channel_shanks(&self) -> &[u32] {
+            &[1, 1, 1, 1]
+        }
+        fn channel_map(&self) -> &[sorrel_io::ChannelId] {
+            &[
+                sorrel_io::ChannelId(0),
+                sorrel_io::ChannelId(1),
+                sorrel_io::ChannelId(2),
+                sorrel_io::ChannelId(3),
+            ]
+        }
+    }
+    impl ApplyPhyLabel for MiniRec {
+        fn label_from_op(op: PhyLabelOp) -> u8 {
+            op as u8
+        }
+    }
+
+    let script = r#"#!/bin/sh
+exec python3 - "$@" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[sys.argv.index('--plan') + 1]))
+p = plan['provenance']
+q = {k:p[k] for k in ('dataset_identity','raw_path','sample_rate_hz','pad_start','pad_end','segment_index','sorter','requested_device','preprocessing_owner')}
+q.update(plan_id=plan['plan_id'],channel_raw_cols=[c['raw_col'] for c in p['channels']],sorter_version='fixture',resolved_device='cpu',effective_params_json=p['effective_sorter_params_json'])
+def unit(k, frames):
+    return dict(unit_id=k, crop_frames=sorted(t-p['pad_start'] for t in frames), peak_raw_col=0)
+units = [unit(7, list(range(6000,14000,200))+list(range(6025,14000,100))),unit(8,range(6100,14000,200))]
+json.dump(dict(provenance=q,units=units),open(sys.argv[sys.argv.index('--out')+1],'w'))
+PY
+"#;
+    let interp = dir.path().join("interpreter");
+    std::fs::write(&interp, script).unwrap();
+    std::fs::set_permissions(&interp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let session = Session::in_memory(MiniRec {
+        path: raw_path,
+        times,
+        samples,
+    });
+    let mut app = SorrelApp::new(session, |_| "unsorted");
+    app.set_save_dir(dir.path().to_path_buf(), false);
+    app.host.set_policy(AgentPolicy::ProposeOnly);
+
+    fn label_fn(_: &u8) -> &'static str {
+        "unsorted"
+    }
+    let mut env =
+        Env::new(dir.path(), false, label_fn as fn(&u8) -> &'static str).with_sorter_python(interp);
+    let call = |env: &mut Env<fn(&u8) -> &'static str>,
+                id: u64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let resp = handle_line(&app.host, env, &req.to_string()).unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(txt).unwrap()
+    };
+    let crop = json!({
+        "donor": 0, "sorter": "simple", "start_s": 5, "duration_s": 10,
+        "max_channels": 4, "radius_um": 65
+    });
+    let report = call(&mut env, 1, "rerun_crop", crop);
+    let cand = report["candidates"][0]["candidate"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued = call(&mut env, 2, "propose_rerun", json!({"candidate": cand}));
+    let prop_id = queued["id"].as_u64().unwrap();
+
+    let prop = app
+        .host
+        .proposals()
+        .into_iter()
+        .find(|p| p.id == prop_id)
+        .unwrap();
+    assert!(prop.is_rerun_rehome());
+    assert!(describe_proposal(&prop).contains("rehome 40 core spikes from 0 into 1"));
+
+    // Fresh rerun proposal must preview cleanly in GUI without reporting stale.
+    app.apply_view_action(ViewAction::PreviewSplit(prop_id));
+    assert!(
+        app.preview_split.is_some(),
+        "fresh rerun proposal must preview"
+    );
+
+    // Accepting through the GUI must run accept_rerun atomically, NOT mark Superseded!
+    app.apply_view_action(ViewAction::Decide {
+        id: prop_id,
+        accept: true,
+    });
+    assert!(app.error.is_none(), "GUI accept failed: {:?}", app.error);
+    assert_eq!(app.host.read().spike_times(ClusterId(1)).len(), 120);
+    assert_eq!(app.host.read().spike_times(ClusterId(0)).len(), 40);
+    assert_eq!(app.selected_clusters(), &[ClusterId(1)]);
+    let log = proposals::read_log(dir.path());
+    assert_eq!(log[0].outcome, Outcome::Accepted);
+}

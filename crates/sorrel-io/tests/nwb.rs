@@ -1740,6 +1740,10 @@ fn replace_member_with_link(
 }
 
 #[cfg(feature = "zarr")]
+#[path = "support/zarr_v2.rs"]
+mod zarr_v2;
+
+#[cfg(feature = "zarr")]
 mod zarr_tests {
     use super::*;
     use std::{fs, path::Path, time::Duration};

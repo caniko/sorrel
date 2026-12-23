@@ -448,3 +448,120 @@ fn noise_windows_only_need_to_be_clean_on_the_units_channels() {
     assert!(window_hits(&[], &[0], &[0]));
     assert!(window_hits(&[vec![]], &[0], &[0]));
 }
+
+#[test]
+fn direct_pc_projection_activates_with_wpca_and_falls_back_to_ridge_without() {
+    // Without wPCA.npy / pc_basis.npy, rescue falls back cleanly to ridge regression.
+    let dir_ridge = tempfile::tempdir().unwrap();
+    write_fixture(dir_ridge.path());
+    let s_ridge = open(dir_ridge.path());
+    let out_ridge = run(&s_ridge, &args(&["--cpu"]), &[]).unwrap();
+    let u0_ridge = out_ridge.units.iter().find(|u| u.id == 0).unwrap();
+    assert_eq!(u0_ridge.pc_calibration, "ridge_fallback");
+    assert!(u0_ridge.mean_pc_residual_fraction.is_none());
+
+    // With wPCA.npy + whitening_mat.npy matching the preprocessed snippets,
+    // direct PC-subspace projection activates and writes exact projected PCs.
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path());
+    // Construct 2 orthonormal temporal PCs of length NT = 61: normalized shape and derivative.
+    let mut pc0: Vec<f32> = (0..NT).map(shape).collect();
+    let m0 = pc0.iter().sum::<f32>() / NT as f32;
+    pc0.iter_mut().for_each(|v| *v -= m0);
+    let n0 = dot(&pc0, &pc0).sqrt();
+    pc0.iter_mut().for_each(|v| *v /= n0);
+    let mut pc1: Vec<f32> = (0..NT)
+        .map(|k| {
+            if k + 1 < NT {
+                shape(k + 1) - shape(k)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let m1 = pc1.iter().sum::<f32>() / NT as f32;
+    pc1.iter_mut().for_each(|v| *v -= m1);
+    let proj01 = dot(&pc0, &pc1);
+    for (a, b) in pc1.iter_mut().zip(&pc0) {
+        *a -= proj01 * *b;
+    }
+    let n1 = dot(&pc1, &pc1).sqrt();
+    pc1.iter_mut().for_each(|v| *v /= n1);
+
+    let mut wpca = Vec::with_capacity(2 * NT);
+    wpca.extend_from_slice(&pc0);
+    wpca.extend_from_slice(&pc1);
+    npy::write_f32_atomic(&dir.path().join("wPCA.npy"), &[2, NT], &wpca).unwrap();
+    let mut eye = vec![0.0f32; NC * NC];
+    for i in 0..NC {
+        eye[i * NC + i] = 1.0;
+    }
+    npy::write_f32_atomic(&dir.path().join("whitening_mat.npy"), &[NC, NC], &eye).unwrap();
+
+    // Overwrite pc_features.npy with exact projected scores of the preprocessed spikes
+    // in this orthonormal basis so the sorter's stored PC frame matches wPCA.npy.
+    let s_pre = open(dir.path());
+    let cfg = TracePreproc::HpAndCmr(TracePreproc::HP_DEFAULT_HZ);
+    let times: Vec<u64> = s_pre
+        .cluster_index()
+        .all_spike_times()
+        .iter()
+        .map(|t| t.0)
+        .collect();
+    let mut pcs_exact = Vec::with_capacity(times.len() * 2 * NC);
+    for &t in &times {
+        let snip = extract_snippet(
+            &s_pre.provider,
+            SampleIndex(t),
+            PRE as u32,
+            (NT - PRE - 1) as u32,
+            cfg,
+            &[],
+        )
+        .unwrap();
+        let mut by_ch_pc = [[0.0f32; 2]; NC];
+        for (ch, slot) in by_ch_pc.iter_mut().enumerate() {
+            let mut chan_w: Vec<f32> = (0..NT).map(|k| snip[k * NC + ch]).collect();
+            let mean = chan_w.iter().sum::<f32>() / NT as f32;
+            chan_w.iter_mut().for_each(|v| *v -= mean);
+            slot[0] = dot(&chan_w, &pc0);
+            slot[1] = dot(&chan_w, &pc1);
+        }
+        for k in 0..2 {
+            for slot in &by_ch_pc {
+                pcs_exact.push(slot[k]);
+            }
+        }
+    }
+    npy::write_f32_atomic(
+        &dir.path().join("pc_features.npy"),
+        &[times.len(), 2, NC],
+        &pcs_exact,
+    )
+    .unwrap();
+    drop(s_pre);
+
+    let mut s = open(dir.path());
+    let out = run(&s, &args(&["--cpu", "--apply"]), &[]).unwrap();
+    let u0 = out.units.iter().find(|u| u.id == 0).unwrap();
+    assert_eq!(u0.pc_calibration, "direct_pc_projection");
+    assert!(
+        u0.pc_r2.is_some_and(|r| r > 0.999),
+        "expected near-1 direct PC R2, got {:?}",
+        u0.pc_r2
+    );
+    assert!(
+        u0.min_r2 > 0.5,
+        "expected unit 0 min R2 > 0.5, got {}",
+        u0.min_r2
+    );
+    assert!(
+        u0.mean_pc_residual_fraction
+            .is_some_and(|r| (0.0..=1.0).contains(&r)),
+        "expected finite residual fraction, got {:?}",
+        u0.mean_pc_residual_fraction
+    );
+    assert!(out.added > 0);
+    s.dispatch(out.cmd.unwrap()).unwrap();
+    assert_eq!(s.history_len(), 1);
+}

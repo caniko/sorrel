@@ -1,0 +1,92 @@
+{
+  "schema": "ux_survey_response.v1",
+  "respondent_role": "wet_lab_curator",
+  "respondent_pseudonym": "RATER-01",
+  "years_ephys_curation_experience": null,
+  "primary_probe_types": [
+    "Neuropixels 1.0",
+    "Neuropixels 2.0"
+  ],
+  "arms": {
+    "phy2": {
+      "completed": true,
+      "sus_items_1_to_5": [null, null, null, null, null, null, null, null, null, null],
+      "nasa_tlx_0_to_100": {
+        "mental_demand": null,
+        "physical_demand": null,
+        "temporal_demand": null,
+        "performance": null,
+        "effort": null,
+        "frustration": null
+      },
+      "nasa_tlx_weights_optional_sum_15": null,
+      "task_friction": {
+        "startup_and_crashes_count": 0,
+        "trace_scrubbing_384ch": null,
+        "multi_projection_lasso": null,
+        "merge_verification": null,
+        "propose_only_evidence_trust": null
+      }
+    },
+    "sorrel_manual": {
+      "completed": true,
+      "sus_items_1_to_5": [null, null, null, null, null, null, null, null, null, null],
+      "nasa_tlx_0_to_100": {
+        "mental_demand": null,
+        "physical_demand": null,
+        "temporal_demand": null,
+        "performance": null,
+        "effort": null,
+        "frustration": null
+      },
+      "nasa_tlx_weights_optional_sum_15": null,
+      "task_friction": {
+        "startup_and_crashes_count": 0,
+        "trace_scrubbing_384ch": null,
+        "multi_projection_lasso": null,
+        "merge_verification": null,
+        "propose_only_evidence_trust": null
+      }
+    },
+    "sorrel_mcp_propose_only": {
+      "completed": true,
+      "sus_items_1_to_5": [null, null, null, null, null, null, null, null, null, null],
+      "nasa_tlx_0_to_100": {
+        "mental_demand": null,
+        "physical_demand": null,
+        "temporal_demand": null,
+        "performance": null,
+        "effort": null,
+        "frustration": null
+      },
+      "nasa_tlx_weights_optional_sum_15": null,
+      "task_friction": {
+        "startup_and_crashes_count": 0,
+        "trace_scrubbing_384ch": null,
+        "multi_projection_lasso": null,
+        "merge_verification": null,
+        "propose_only_evidence_trust": null
+      }
+    }
+  },
+  "qualitative_quotes": [
+    {
+      "theme": "workflow_speed",
+      "arm": "sorrel_manual",
+      "quote": "",
+      "approved_for_manuscript": false
+    },
+    {
+      "theme": "trust_and_oversight",
+      "arm": "sorrel_mcp_propose_only",
+      "quote": "",
+      "approved_for_manuscript": false
+    },
+    {
+      "theme": "friction_and_crashes",
+      "arm": "phy2",
+      "quote": "",
+      "approved_for_manuscript": false
+    }
+  ]
+}

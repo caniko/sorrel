@@ -40,7 +40,7 @@ use crate::feature_view::{
 use crate::jobs::{JobCtx, Memo};
 use crate::lasso::{AxisId, LimitOp};
 use crate::prefs::FeatureBasis;
-use crate::theme::{selection_colour, viridis, Theme};
+use crate::theme::{candidate, plot_colour, viridis, Theme};
 use crate::wgpu_raster::pack_rgba;
 use crate::wgpu_scene3d::{Orbit, Point3, Scene3d, Scene3dCallback, Vert3};
 use crate::widgets::time_key;
@@ -77,6 +77,8 @@ pub(crate) enum PointColour {
 pub(crate) struct Overlay<'a> {
     /// Indices into `set.points` of the k-means part shown (exact members), if any.
     pub km_part: Option<&'a [usize]>,
+    /// Generation and local spike ids of the single selected proposal target.
+    pub proposal: Option<(u64, &'a std::collections::HashSet<u32>)>,
     /// All closed 2-D limits (committed + settled active): `(x, y, op, polygon)`.
     pub limits: Vec<(AxisId, AxisId, LimitOp, &'a [[f32; 2]])>,
     /// All k-means parts, for the separation score when < 2 clusters are selected.
@@ -125,7 +127,7 @@ enum Swatch {
 
 #[derive(Default)]
 pub(crate) struct View3dState {
-    orbit: Orbit,
+    pub(crate) orbit: Orbit,
     /// Aspect ratio the camera distance was last fitted for (0: never).
     fitted: f32,
     /// The triple the user picked (its dims, so it survives re-ranking); it
@@ -669,7 +671,12 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d) {
         let Some(fade) = fade else {
             continue;
         };
-        let color = if members[i] {
+        let color = if overlay
+            .proposal
+            .is_some_and(|(_, ids)| ids.contains(&p.local))
+        {
+            rgba(candidate(palette.dark), fade)
+        } else if members[i] {
             part_pts.push(pos);
             rgba(palette.part, fade)
         } else if let Some(t) = ramp(i).filter(|t| t.is_finite()) {
@@ -712,7 +719,7 @@ fn build_scene(inp: &SceneInput) -> (Scene3d, Scene3d) {
             None,
         );
     }
-    // The history node's clusters as they were: grey dashed hulls over the
+    // The history node's clusters as they were: dashed hulls over the
     // shown spikes.
     for idx in brush.before {
         let pts: Vec<[f32; 3]> = idx
@@ -902,6 +909,7 @@ fn before_points(
 
 fn hash_overlay(h: &mut impl Hasher, overlay: &Overlay, set: &FeatureSet) {
     overlay.km_part.hash(h);
+    overlay.proposal.map(|(generation, _)| generation).hash(h);
     overlay.limits.len().hash(h);
     for &(ax, ay, op, poly) in &overlay.limits {
         (
@@ -1131,7 +1139,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
         .iter()
         .enumerate()
         .map(|(i, &c)| Style {
-            colour: selection_colour(i),
+            colour: plot_colour(i, dark),
             filled: matches!(session.origin(c), UnitOrigin::Auto),
         })
         .collect();
@@ -1155,7 +1163,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
             } else {
                 Color32::from_gray(0x8C)
             },
-            ghost: visuals.text_color(),
+            ghost: candidate(dark),
             strong: visuals.strong_text_color(),
             accent: visuals.hyperlink_color,
             danger: theme.danger,
@@ -1266,18 +1274,15 @@ pub(crate) fn feature_3d<P: DataProvider>(
         .collect();
     if let Some((_, parent, _)) = ghosts.first() {
         legend.push((
-            Swatch::Dashed(visuals.text_color()),
+            Swatch::Dashed(candidate(dark)),
             format!("parent before split (c{})", parent.0),
         ));
     }
     if let Some((c, _)) = &merge_ghost {
-        legend.push((
-            Swatch::Dashed(visuals.text_color()),
-            format!("ghost c{}", c.0),
-        ));
+        legend.push((Swatch::Dashed(candidate(dark)), format!("ghost c{}", c.0)));
     }
     if let Some(text) = state.scene.as_ref().and_then(|b| b.before.clone()) {
-        legend.push((Swatch::Dashed(visuals.text_color()), text));
+        legend.push((Swatch::Dashed(candidate(dark)), text));
     }
     if let Some(b) = &brushes.spikes {
         legend.push((
@@ -1400,6 +1405,7 @@ pub(crate) fn feature_3d<P: DataProvider>(
     let painter = ui.painter_at(canvas);
     painter.rect_filled(canvas, 0.0, theme.plot_bg);
     if let Some(built) = &state.scene {
+        crate::profile::scene(built.fg.points.len() + built.bg.points.len());
         let ppp = ui.ctx().pixels_per_point();
         let view_proj = state.orbit.view_proj(canvas.width() / canvas.height());
         let size_px = [canvas.width(), canvas.height()].map(|s| (s * ppp).round().max(1.0) as u32);
@@ -1415,6 +1421,10 @@ pub(crate) fn feature_3d<P: DataProvider>(
         .into_iter()
         .chain(ink)
         {
+            if crate::profile::software() {
+                crate::profile::orbit_image(&painter, canvas, scene, view_proj, radius);
+                continue;
+            }
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 canvas,
                 Scene3dCallback {
@@ -2052,6 +2062,7 @@ mod tests {
         let lines = |triple, limits| {
             let overlay = Overlay {
                 km_part: None,
+                proposal: None,
                 limits,
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
@@ -2110,6 +2121,7 @@ mod tests {
         let build = |limits| {
             let overlay = Overlay {
                 km_part: None,
+                proposal: None,
                 limits,
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
@@ -2248,6 +2260,7 @@ mod tests {
         };
         let overlay = Overlay {
             km_part: None,
+            proposal: None,
             limits: Vec::new(),
             km_parts: None,
             focus: (Dim::Time, Dim::Time),
@@ -2297,6 +2310,7 @@ mod tests {
         };
         let overlay = Overlay {
             km_part: None,
+            proposal: None,
             limits: Vec::new(),
             km_parts: None,
             focus: (Dim::Time, Dim::Time),
@@ -2423,6 +2437,7 @@ mod tests {
         let lines = |km_part: Option<&[usize]>| {
             let overlay = Overlay {
                 km_part,
+                proposal: None,
                 limits: Vec::new(),
                 km_parts: None,
                 focus: (Dim::Time, Dim::Time),
@@ -2765,6 +2780,7 @@ mod tests {
         let build = |limits| {
             let overlay = Overlay {
                 km_part: None,
+                proposal: None,
                 limits,
                 km_parts: None,
                 focus: (set.dim(1), set.dim(2)),

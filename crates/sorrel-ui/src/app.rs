@@ -74,16 +74,32 @@ fn stale_reason<P: DataProvider>(
     s: &Session<P>,
 ) -> Option<String> {
     use sorrel_data::proposals::Action;
-    let named: Vec<ClusterId> = match &p.action {
-        Action::Merge { clusters } => clusters.clone(),
-        Action::Relabel { cluster, .. }
-        | Action::Split { cluster, .. }
-        | Action::Accept { cluster } => vec![*cluster],
-    };
+    let named: Vec<ClusterId> = p.clusters();
     if let Some(c) = named.iter().find(|&&c| s.spike_times(c).is_empty()) {
         return Some(format!("cluster {} is empty now", c.0));
     }
     match &p.action {
+        Action::Split { cluster, spike_idx } if p.is_rerun_rehome() => {
+            let Some(dest) = p.rerun_destination() else {
+                return Some("rerun proposal is missing its destination cluster".into());
+            };
+            let expected_basis = format!(
+                "rehome:{}:{}",
+                sorrel_data::proposals::spike_basis(s, *cluster),
+                sorrel_data::proposals::spike_basis(s, dest),
+            );
+            if p.basis.as_ref().is_some_and(|b| *b != expected_basis) {
+                return Some(format!(
+                    "cluster {} or {} changed since the rerun proposal was queued",
+                    cluster.0, dest.0
+                ));
+            }
+            let n = s.spike_times(*cluster).len();
+            spike_idx
+                .iter()
+                .any(|&i| i as usize >= n)
+                .then(|| format!("cluster {} has only {n} spikes now", cluster.0))
+        }
         Action::Split { cluster, spike_idx } => {
             // The indices are positions in the membership it was proposed on.
             if p.basis
@@ -178,6 +194,17 @@ pub(crate) fn describe_proposal(p: &sorrel_data::proposals::Proposal) -> String 
             Some((t, rest)) => format!("merge {} into {}", ids(rest), t.0),
             None => "merge".into(),
         },
+        Action::Split { cluster, spike_idx } if p.is_rerun_rehome() => {
+            match p.rerun_destination() {
+                Some(dest) => format!(
+                    "rehome {} core spikes from {} into {}",
+                    spike_idx.len(),
+                    cluster.0,
+                    dest.0
+                ),
+                None => format!("rehome {} core spikes from {}", spike_idx.len(), cluster.0),
+            }
+        }
         Action::Split { cluster, spike_idx } => {
             format!("split {} spikes off {}", spike_idx.len(), cluster.0)
         }
@@ -201,6 +228,8 @@ const HIGHLIGHT: std::time::Duration = std::time::Duration::from_secs(3);
 /// and background jobs (Suggest ranking, quality metrics, initial seeding)
 /// hold a read or write lock on worker threads — see [`crate::jobs`].
 pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
+    profile: Option<Box<crate::profile::Profile>>,
+    script: Option<Box<crate::profile::Script>>,
     host: Arc<SessionHost<P>>,
     /// `host.session()`, kept for the per-frame reads.
     session: Arc<RwLock<Session<P>>>,
@@ -258,6 +287,7 @@ pub struct SorrelApp<P: DataProvider + ApplyPhyLabel> {
     similarity: SimilarityState,
     feature_state: FeatureViewState,
     amplitude_state: AmplitudeViewState,
+    preview_split: Option<(u64, ClusterId, u64)>,
     cluster_scatter: crate::cluster_scatter::ClusterScatterState,
     template_features: crate::template_feature_view::TemplateFeatureState,
     /// Panes frozen on a selection (phy `toggle_auto_update`).
@@ -414,6 +444,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         let repaint = Arc::new(std::sync::OnceLock::<egui::Context>::new());
         let host_events = host.subscribe(waker(&repaint));
         Self {
+            profile: crate::profile::Profile::from_env(),
+            script: crate::profile::Script::from_env(),
             session: Arc::clone(host.session()),
             host,
             loading: None,
@@ -449,6 +481,7 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             similarity: SimilarityState::default(),
             feature_state: FeatureViewState::default(),
             amplitude_state: AmplitudeViewState::default(),
+            preview_split: None,
             cluster_scatter: Default::default(),
             template_features: Default::default(),
             frozen: Default::default(),
@@ -761,6 +794,40 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
             return;
         };
         let what = describe_proposal(&p);
+        if p.is_rerun_rehome() && accept {
+            self.cancel_jobs();
+            let applied = match sorrel_data::rerun::apply_rerun_proposal(&self.host, &p) {
+                Ok(_ev) => {
+                    self.rehome.refresh();
+                    self.rehome.follow_selection();
+                    clear_review_brush(&mut self.brushes);
+                    if let Some(dest) = p.rerun_destination() {
+                        self.selection.replace(dest);
+                    }
+                    self.drop_missing_clusters();
+                    true
+                }
+                Err(e) => {
+                    log::warn!("rerun proposal accept failed: {what}: {e}");
+                    self.error = Some(format!("{what} failed: {e}"));
+                    false
+                }
+            };
+            let outcome = if applied {
+                sorrel_data::proposals::Outcome::Accepted
+            } else {
+                sorrel_data::proposals::Outcome::Superseded
+            };
+            if let Some(dir) = &self.save_dir {
+                if let Err(e) = sorrel_data::proposals::record_outcome(dir, id, outcome) {
+                    log::warn!("proposal audit log: {e}");
+                }
+            }
+            if applied {
+                self.status = toast(format!("accepted: {what}"));
+            }
+            return;
+        }
         // Select the result the way the same edit made by hand would.
         let follow: Follow = match &p.action {
             _ if !accept => Box::new(|_| Vec::new()),
@@ -2175,6 +2242,8 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                     } else {
                         "lasso cancelled"
                     });
+                } else if self.preview_split.is_some() {
+                    self.clear_split_preview();
                 } else if self.brushes.cancel() {
                     self.status = toast("brush cleared");
                 } else if self.detached.maximized.take().is_some() {
@@ -2200,6 +2269,11 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 }
             }
             Intent::Split => {
+                if self.preview_split.is_some() {
+                    self.status =
+                        toast("Read-only preview: decide in Proposals or press Esc to dismiss");
+                    return;
+                }
                 if self.apply_ccg_bin_split() {
                     return;
                 }
@@ -2599,6 +2673,12 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         cut
     }
 
+    fn clear_split_preview(&mut self) {
+        self.preview_split = None;
+        self.feature_state.clear_proposal();
+        self.amplitude_state.set_split_preview(None);
+    }
+
     fn apply_view_action(&mut self, action: ViewAction) {
         match action {
             // A pop-out's keys, with the same modal rule as the main window.
@@ -2693,7 +2773,37 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
                 self.pending_screenshots.push((pane, rect, viewport))
             }
             ViewAction::SaveScreenshot(pane, image) => self.finish_screenshot(pane, &image),
-            ViewAction::Decide { id, accept } => self.decide_proposal(id, accept),
+            ViewAction::PreviewSplit(id) => {
+                let Some(p) = self.host.proposals().into_iter().find(|p| p.id == id) else {
+                    return;
+                };
+                let session = read(&self.session);
+                if let Some(reason) = stale_reason(&p, &session) {
+                    self.status = toast(reason);
+                    return;
+                }
+                if let sorrel_data::proposals::Action::Split { cluster, spike_idx } = p.action {
+                    self.selection.replace(cluster);
+                    self.feature_state.sync_membership(
+                        &[cluster],
+                        session.version(),
+                        &mut self.brushes,
+                    );
+                    self.feature_state.clear_all_limits();
+                    self.amplitude_state.cancel_split();
+                    self.feature_state
+                        .set_split_preview(Some((cluster, spike_idx.clone())));
+                    self.amplitude_state
+                        .set_split_preview(Some((cluster, spike_idx)));
+                    self.preview_split = Some((id, cluster, session.version()));
+                }
+            }
+            ViewAction::Decide { id, accept } => {
+                if self.preview_split.is_some_and(|(active, ..)| active == id) {
+                    self.clear_split_preview();
+                }
+                self.decide_proposal(id, accept);
+            }
             ViewAction::Checkout(node) => {
                 self.cancel_jobs();
                 match self.host.checkout(Actor::Human, node) {
@@ -3050,6 +3160,16 @@ impl<P: DataProvider + ApplyPhyLabel> SorrelApp<P> {
         };
         let actions = {
             let session = read(&jobs.session);
+            if ui.is_some() && crate::profile::enabled() {
+                crate::profile::selection(&session, &selected);
+            }
+            if self.preview_split.is_some_and(|(id, cluster, version)| {
+                session.version() != version
+                    || selected != [cluster]
+                    || !proposals.iter().any(|p| p.id == id)
+            }) {
+                self.clear_split_preview();
+            }
             let rehome_focus = self.rehome_focus(&session);
             self.rehome.sync_rerun_basis(&session, rehome_focus);
             self.table_state
@@ -3299,7 +3419,10 @@ where
     P: DataProvider + HasGeometry + ApplyPhyLabel,
     P::Label: PartialEq,
 {
-    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(p) = &mut self.profile {
+            p.begin(frame.wgpu_render_state());
+        }
         let ctx = root_ui.ctx().clone();
         crate::settings::recover_packet_keys(&ctx);
         crate::settings::capture_input(&ctx);
@@ -3313,7 +3436,19 @@ where
             self.visuals_installed = true;
         }
         if self.show_loading(&ctx, root_ui) {
+            if let Some(p) = &mut self.profile {
+                p.end(root_ui);
+            }
             return;
+        }
+        if let Some(script) = &mut self.script {
+            if script.run(root_ui, &self.session, self.gpu_preproc.as_ref()) {
+                if let Some(p) = &mut self.profile {
+                    p.end(root_ui);
+                }
+                return;
+            }
+            self.script = None;
         }
         let _ = self.repaint.set(ctx.clone());
         self.poll_host();
@@ -3541,9 +3676,18 @@ where
                 }
             }
         }
+        if crate::profile::enabled() {
+            crate::profile::after_actions(&read(&self.session), self.selection.as_slice());
+        }
+        if let Some(p) = &mut self.profile {
+            p.end(root_ui);
+        }
     }
 
     fn on_exit(&mut self) {
+        if let Some(p) = &mut self.profile {
+            p.finish();
+        }
         self.cancel_jobs();
         if let Some(state) = &mut self.trace_cache.janus {
             state.refit = Default::default();
@@ -3572,6 +3716,8 @@ where
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // The shell owns the ring across all its tabs.
+        self.profile = None;
         eframe::App::ui(self, ui, frame);
     }
     fn label(&self) -> String {
@@ -3599,6 +3745,8 @@ where
         self.close_state
     }
     fn on_exit(&mut self) {
+        // An unopened tab must not overwrite the shell's report.
+        self.profile = None;
         eframe::App::on_exit(self);
     }
     fn popouts(&mut self, ctx: &egui::Context) {
@@ -3867,10 +4015,20 @@ mod tests {
             },
             &app,
         );
+        app.apply_view_action(ViewAction::PreviewSplit(split));
+        assert_eq!(app.selected_clusters(), &[ClusterId(0)]);
+        assert_eq!(read(&app.session).history_len(), 0);
+        assert!(!app.feature_state.can_split());
+        app.feature_state.set_test_lasso();
+        app.dispatch_intent(Intent::Split);
+        assert!(!app.feature_state.interaction_summary().split_pending);
+        assert_eq!(read(&app.session).history_len(), 0);
+        assert_eq!(app.host.proposals().len(), 2);
         app.apply_view_action(ViewAction::Decide {
             id: split,
             accept: true,
         });
+        assert!(app.preview_split.is_none());
         app.apply_view_action(ViewAction::Decide {
             id: merge,
             accept: false,
@@ -3965,6 +4123,8 @@ mod tests {
         }));
         let n = read(&app.session).n_clusters();
         let version = read(&app.session).version();
+        app.apply_view_action(ViewAction::PreviewSplit(id));
+        assert!(app.preview_split.is_none());
         app.apply_view_action(ViewAction::Decide { id, accept: true });
         assert!(app.error.is_some(), "the refusal is shown");
         assert_eq!(read(&app.session).version(), version, "nothing applied");

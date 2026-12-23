@@ -274,9 +274,10 @@ pub fn quantise(v: f32, thresholds: &[f32]) -> String {
     for sig in 2..=7 {
         let s = plain(format!("{:.*e}", sig - 1, v).parse().unwrap_or(v));
         if let Ok(p) = s.parse::<f32>() {
-            if thresholds
-                .iter()
-                .all(|t| p.partial_cmp(t) == v.partial_cmp(t))
+            if p.is_finite()
+                && thresholds
+                    .iter()
+                    .all(|t| p.partial_cmp(t) == v.partial_cmp(t))
             {
                 return s;
             }
@@ -562,6 +563,102 @@ fn merge_flag(candidate: &MergeCandidate) -> &'static str {
     }
 }
 
+/// Unbounded UTF-8 payload sizes in L0..L3 order. The reference is the
+/// compact JSON array of live QC rows, without a transport envelope.
+#[derive(Debug, serde::Serialize)]
+pub struct BriefCompressionStats {
+    pub raw_json_bytes: usize,
+    pub raw_tokens: usize,
+    pub brief_bytes: [usize; 4],
+    pub brief_tokens: [usize; 4],
+    /// Raw bytes divided by brief bytes. Small sessions can expand.
+    pub compression_ratio: [f64; 4],
+    pub predicates_checked: usize,
+    pub threshold_flips: usize,
+}
+
+/// Estimate at 3.5 UTF-8 bytes per token, rounding up. Not a model tokenizer.
+pub fn estimated_tokens(bytes: usize) -> usize {
+    bytes / 7 * 2 + (bytes % 7 * 2).div_ceil(7)
+}
+
+impl BriefCompressionStats {
+    /// Check individual predicates, including conditions hidden by first-match
+    /// rules or short-circuiting. Non-metric flags are never quantised.
+    pub fn measure<P: DataProvider>(
+        session: &Session<P>,
+        rows: &[QcRow],
+        suggestions: (&[MergeCandidate], &[SplitCandidate]),
+        relations: &[Relation],
+        label_str: impl Fn(&P::Label) -> &'static str,
+        save_dir: &Path,
+        rules: &crate::rules::RuleSet,
+    ) -> Self {
+        let mut opts = BriefOpts {
+            extra: rules.thresholds(),
+            ..Default::default()
+        };
+        let mut predicates = BTreeMap::<_, Vec<_>>::new();
+        for (m, op, t) in FLAGS
+            .iter()
+            .map(|f| (f.metric, f.op, f.value))
+            .chain([("composite_quality", "<", Q_CLEAN)])
+            .chain(rules.rules.iter().flat_map(|r| r.conds()))
+        {
+            predicates.entry(m).or_default().push((op, t));
+        }
+        let checks: Vec<_> = predicates
+            .into_iter()
+            .map(|(m, ops)| (m, ops, thresholds_with(m, &opts.extra)))
+            .collect();
+        let (mut raw_json_bytes, mut predicates_checked, mut threshold_flips) = (2, 0, 0);
+        for (i, row) in rows.iter().filter(|r| r.n_spikes > 0).enumerate() {
+            raw_json_bytes += usize::from(i > 0) + row.to_json().to_string().len();
+            for (metric, ops, limits) in &checks {
+                let raw = row.get(metric).unwrap_or(f32::NAN);
+                let string = quantise(raw, limits);
+                let decoded = if string == "-" {
+                    f32::NAN
+                } else {
+                    string.parse().expect("quantise emits a number or '-'")
+                };
+                for &(op, t) in ops {
+                    predicates_checked += 1;
+                    threshold_flips +=
+                        usize::from(cond_holds(op, raw, t) != cond_holds(op, decoded, t));
+                }
+            }
+        }
+        assert_eq!(
+            threshold_flips, 0,
+            "brief quantisation changed a QC decision"
+        );
+        let brief_bytes = [0, 1, 2, 3].map(|level| {
+            opts.level = level;
+            render_brief(
+                session,
+                rows,
+                suggestions.0,
+                suggestions.1,
+                relations,
+                &label_str,
+                save_dir,
+                &opts,
+            )
+            .len()
+        });
+        Self {
+            raw_json_bytes,
+            raw_tokens: estimated_tokens(raw_json_bytes),
+            brief_bytes,
+            brief_tokens: brief_bytes.map(estimated_tokens),
+            compression_ratio: brief_bytes.map(|n| raw_json_bytes as f64 / n as f64),
+            predicates_checked,
+            threshold_flips,
+        }
+    }
+}
+
 /// Render the brief from `collect_qc_rows_with` and the suggestion rankers.
 #[allow(clippy::too_many_arguments)] // ponytail: one render entry point; bundle into a struct if it grows again
 pub fn render_brief<P: DataProvider>(
@@ -619,21 +716,27 @@ pub fn render_brief<P: DataProvider>(
     if opts.level >= 3 {
         out.push_str(RELATIONS_LEGEND);
     }
+    let cap = opts
+        .budget_tokens
+        .map_or(usize::MAX, |t| t.saturating_mul(3).saturating_add(t / 2));
+    const OMIT: &str = "omitted: raise budget\n";
+    if out.len() > cap {
+        return [OMIT, "omitted:", ""]
+            .into_iter()
+            .find(|msg| msg.len() <= cap)
+            .unwrap_or_default()
+            .into();
+    }
     if opts.level == 0 && opts.clusters.is_none() {
         return out;
     }
-    // ponytail: bytes/3.5 is a calibration-free token estimate; tune against count_tokens.
-    let mut left = opts.budget_tokens.map(|t| (t as f32 * 3.5) as usize);
-    if let Some(l) = left.as_mut() {
-        *l = l.saturating_sub(out.len()); // the header is never cut
-    }
-    let mut fit = |s: &str| match left.as_mut() {
-        None => true,
-        Some(l) if s.len() <= *l => {
-            *l -= s.len();
-            true
+    let mut left = cap - out.len();
+    let mut fit = |s: &str| {
+        if s.len() > left {
+            return false;
         }
-        Some(_) => false,
+        left -= s.len();
+        true
     };
 
     // Priority order: most flags first, then id.
@@ -649,12 +752,18 @@ pub fn render_brief<P: DataProvider>(
     let mut ledger_cut = Vec::new();
     let mut ledger_ids = BTreeSet::new();
     if opts.level >= 1 {
-        fit(ledger_head);
+        if !fit(ledger_head) {
+            return OMIT.into();
+        }
         let mut full = false;
         for u in order.iter().filter(listed) {
             ledger_ids.insert(u.id);
+            if full {
+                ledger_cut.push(u.id);
+                continue;
+            }
             let line = ledger_line(u, &mode, &opts.extra);
-            if !full && fit(&line) {
+            if fit(&line) {
                 kept.push((u.id, line));
             } else {
                 full = true;
@@ -703,8 +812,12 @@ pub fn render_brief<P: DataProvider>(
                 dead.push(*id);
                 continue;
             };
+            if full {
+                card_cut.push(*id);
+                continue;
+            }
             let text = card(session, u, &mode, &cols, evidence.as_ref(), &opts.extra);
-            if !full && fit(&text) {
+            if fit(&text) {
                 cards.push_str(&text);
             } else {
                 full = true;
@@ -736,7 +849,11 @@ pub fn render_brief<P: DataProvider>(
     }
     out.push_str(&cards);
     if opts.level >= 3 && !relations.is_empty() {
-        out.push_str("relations:\n");
+        let heading = "relations:\n";
+        let show = fit(heading);
+        if show {
+            out.push_str(heading);
+        }
         let mut cut = 0;
         for r in relations {
             let screening = r.handle.starts_with('m')
@@ -751,7 +868,7 @@ pub fn render_brief<P: DataProvider>(
                 ""
             };
             let line = format!("{}{suffix}\n", r.line);
-            if fit(&line) {
+            if show && fit(&line) {
                 out.push_str(&line);
             } else {
                 cut += 1;
@@ -773,11 +890,21 @@ pub fn render_brief<P: DataProvider>(
         omitted.push(format!("clean list ({} units)", clean.len()));
     }
     if !omitted.is_empty() {
-        let _ = writeln!(
-            out,
-            "omitted: {}; raise budget, or brief{{clusters:[..]}} / metrics{{cluster}}",
+        let footer = format!(
+            "omitted: {}; raise budget, or brief{{clusters:[..]}} / metrics{{cluster}}\n",
             omitted.join("; ")
         );
+        if fit(&footer) {
+            out.push_str(&footer);
+        } else {
+            // Never truncate UTF-8, numeric fields or a handle mid-line.
+            let end = out.as_bytes()[..out.len().min(cap - OMIT.len())]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            out.truncate(end);
+            out.push_str(OMIT);
+        }
     }
     out
 }
