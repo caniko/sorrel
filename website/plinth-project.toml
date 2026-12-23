@@ -364,22 +364,22 @@ description = "Download Sorrel for Linux, Apple silicon or Windows. Verify the r
 
 [[pages.sections]]
 type = "hero"
-eyebrow = "Stable release · 0.6.0"
+eyebrow = "Stable release · 0.7.0"
 title = "Download Sorrel"
 tagline = "Native spike-sorting curation for Linux, macOS, and Windows."
 subtitle = ""
 
 [[pages.sections.ctas]]
 label = "Release notes"
-href = "https://github.com/caniko/sorrel/releases/tag/0.6.0"
+href = "https://github.com/caniko/sorrel/releases/tag/0.7.0"
 
 [[pages.sections.ctas]]
 label = "Checksums"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/SHA256SUMS.txt"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/SHA256SUMS.txt"
 
 [[pages.sections.ctas]]
 label = "Signature"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/SHA256SUMS.txt.minisig"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/SHA256SUMS.txt.minisig"
 
 [[pages.sections]]
 type = "content"
@@ -402,7 +402,7 @@ platforms = ["linux", "macos", "windows"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64.AppImage"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-x86_64.AppImage"
 link_label = "Download AppImage"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -410,7 +410,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "Linux"
 audience = "ARM64"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-aarch64-linux.tar.gz"
 link_label = "Download Linux ARM64 .tar.gz"
 note = "Requires glibc 2.31 or newer."
 platforms = ["linux"]
@@ -418,7 +418,7 @@ platforms = ["linux"]
 [[pages.sections.primary_routes]]
 label = "macOS"
 audience = "Apple silicon"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-darwin.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-aarch64-darwin.tar.gz"
 link_label = "Download macOS .tar.gz"
 note = "For Apple silicon only, not Intel Macs."
 platforms = ["macos"]
@@ -426,7 +426,7 @@ platforms = ["macos"]
 [[pages.sections.primary_routes]]
 label = "Windows"
 audience = "x64"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows.zip"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-x86_64-windows.zip"
 link_label = "Download Windows x64 .zip"
 note = "Includes both the CLI and GUI launcher. Unsigned binaries trigger a Windows SmartScreen prompt — verify SHA256SUMS.txt.minisig (see Code signing policy)."
 platforms = ["windows"]
@@ -434,7 +434,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows"
 audience = "ARM64"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows.zip"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-aarch64-windows.zip"
 link_label = "Download Windows ARM64 .zip"
 note = "Includes both the CLI and GUI launcher. Unsigned binaries trigger a Windows SmartScreen prompt — verify SHA256SUMS.txt.minisig (see Code signing policy)."
 platforms = ["windows"]
@@ -442,7 +442,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Linux tarball"
 audience = "x86_64"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-linux.tar.gz"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-x86_64-linux.tar.gz"
 link_label = "Download Linux x86_64 .tar.gz"
 note = "An alternative to the AppImage."
 platforms = ["linux"]
@@ -452,13 +452,13 @@ label = "Windows package managers"
 audience = "Availability"
 href = "/docs/getting-started/installation.html#windows-package-managers"
 link_label = "Package manager notes"
-note = "For 0.6.0, use the ZIP instead of Winget or Chocolatey."
+note = "For 0.7.0, use the ZIP instead of Winget or Chocolatey."
 platforms = ["windows"]
 
 [[pages.sections.secondary_routes]]
 label = "Windows CLI executable"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-x86_64-windows.exe"
 link_label = "Download x64 CLI .exe"
 note = "Rename to sorrel.exe to use with the GUI launcher."
 platforms = ["windows"]
@@ -466,7 +466,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows GUI launcher"
 audience = "x64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-x86_64-windows-gui.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-x86_64-windows-gui.exe"
 link_label = "Download x64 GUI .exe"
 note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
 platforms = ["windows"]
@@ -474,7 +474,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows CLI executable"
 audience = "ARM64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-aarch64-windows.exe"
 link_label = "Download ARM64 CLI .exe"
 note = "Rename to sorrel.exe to use with the GUI launcher."
 platforms = ["windows"]
@@ -482,7 +482,7 @@ platforms = ["windows"]
 [[pages.sections.secondary_routes]]
 label = "Windows GUI launcher"
 audience = "ARM64 · Standalone"
-href = "https://github.com/caniko/sorrel/releases/download/0.6.0/sorrel-0.6.0-aarch64-windows-gui.exe"
+href = "https://github.com/caniko/sorrel/releases/download/0.7.0/sorrel-0.7.0-aarch64-windows-gui.exe"
 link_label = "Download ARM64 GUI .exe"
 note = "Rename to sorrelw.exe and keep it beside sorrel.exe."
 platforms = ["windows"]
