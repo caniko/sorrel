@@ -154,6 +154,12 @@ fn drive(path: &Path, channels: usize, spikes: usize, backend: &str, cycles: usi
     let mut frame = eframe::Frame::_new_kittest();
     let mut renderer = None;
     if backend == "wgpu" {
+        if let Some(icd) = std::env::var_os("SORREL_LAVAPIPE_ICD") {
+            std::env::set_var("VK_DRIVER_FILES", &icd);
+            std::env::set_var("VK_ICD_FILENAMES", &icd);
+            std::env::remove_var("VK_LOADER_DRIVERS_SELECT");
+            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+        }
         let (gpu, adapter) = match sorrel_gpu::GpuContext::headless_with_adapter() {
             Ok(pair) => pair,
             Err(e) if std::env::var_os("SORREL_REQUIRE_GPU").is_none() => {
@@ -370,13 +376,20 @@ fn frame_profile_bench() {
             let dir = tmp.path().join(&name);
             std::fs::create_dir(&dir).unwrap();
             let path = dir.join("frame_profile.json");
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "frame_profile_bench", "--nocapture"])
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "frame_profile_bench", "--nocapture"])
                 .env("SORREL_TEST_PROFILE_CHILD", format!("{channels}:{backend}"))
                 .env("SORREL_PROFILE_BENCH_SCRIPT", format!("scaling:{cycles}"))
-                .env("SORREL_PROFILE_FRAMES_JSON", &path)
-                .status()
-                .unwrap();
+                .env("SORREL_PROFILE_FRAMES_JSON", &path);
+            if backend == "wgpu" {
+                if let Some(icd) = std::env::var_os("SORREL_LAVAPIPE_ICD") {
+                    cmd.env("VK_DRIVER_FILES", &icd)
+                        .env("VK_ICD_FILENAMES", &icd)
+                        .env_remove("VK_LOADER_DRIVERS_SELECT")
+                        .env_remove("VK_LOADER_DRIVERS_DISABLE");
+                }
+            }
+            let status = cmd.status().unwrap();
             assert!(status.success(), "{name} failed: {status}");
             if let Some(target) =
                 std::env::var_os("SORREL_PROFILE_FRAMES_JSON").filter(|_| path.exists())
