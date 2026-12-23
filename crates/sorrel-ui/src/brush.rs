@@ -35,6 +35,7 @@ pub enum BrushSource {
     Duplicates,
     CcgBin,
     RehomePreview,
+    ReclusterCandidate,
 }
 
 impl BrushSource {
@@ -50,13 +51,18 @@ impl BrushSource {
             Self::Duplicates => "duplicates",
             Self::CcgBin => "CCG bin",
             Self::RehomePreview => "proposed re-home",
+            Self::ReclusterCandidate => "re-cluster candidate",
         }
     }
 
     pub fn is_diagnostic(self) -> bool {
         matches!(
             self,
-            Self::IsiViolators | Self::Duplicates | Self::CcgBin | Self::RehomePreview
+            Self::IsiViolators
+                | Self::Duplicates
+                | Self::CcgBin
+                | Self::RehomePreview
+                | Self::ReclusterCandidate
         )
     }
 }

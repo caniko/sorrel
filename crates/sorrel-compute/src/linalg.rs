@@ -1,4 +1,4 @@
-//! Tiny linear-algebra helpers — only what the isolation metrics need.
+//! Tiny linear-algebra helpers for feature analysis and clustering.
 //!
 //! We deliberately avoid pulling in `nalgebra` or `ndarray` here: the
 //! feature subspaces we operate on are small (typically d=3–6 PCs on the
@@ -130,19 +130,32 @@ pub fn row_mean(data: &[f64], n: usize, d: usize) -> Vec<f64> {
 /// Sample covariance (Bessel-corrected) of `n` rows of length `d`. `data`
 /// is row-major. Returns a symmetric `d × d` matrix.
 pub fn covariance(data: &[f64], n: usize, d: usize) -> Sym {
+    if n < 2 || d == 0 {
+        return Sym::zeros(d);
+    }
+    let mean = row_mean(data, n, d);
+    covariance_with_mean(data, n, &mean)
+}
+
+pub(crate) fn covariance_with_mean(data: &[f64], n: usize, mean: &[f64]) -> Sym {
+    let d = mean.len();
     let mut s = Sym::zeros(d);
     if n < 2 || d == 0 {
         return s;
     }
-    let mean = row_mean(data, n, d);
+    let mut centered = vec![0.0; d];
     let inv = 1.0 / (n - 1) as f64;
-    for i in 0..n {
+    for row in data[..n * d].chunks_exact(d) {
+        for ((delta, x), mu) in centered.iter_mut().zip(row).zip(mean) {
+            *delta = x - mu;
+        }
         for r in 0..d {
-            let dr = data[i * d + r] - mean[r];
-            for c in r..d {
-                let dc = data[i * d + c] - mean[c];
-                let v = s.get(r, c) + dr * dc;
-                s.set(r, c, v);
+            let dr = centered[r];
+            for (sum, &dc) in s.data[r * d + r..(r + 1) * d]
+                .iter_mut()
+                .zip(&centered[r..])
+            {
+                *sum += dr * dc;
             }
         }
     }
@@ -160,8 +173,30 @@ pub fn covariance(data: &[f64], n: usize, d: usize) -> Sym {
 /// Natural log of the determinant from the diagonal of a Cholesky factor.
 /// Returns `None` for non-finite entries or non-positive Cholesky pivots.
 pub fn log_det(m: &Sym) -> Option<f64> {
-    let l = cholesky(m, 0.0)?;
-    Some(2.0 * (0..m.d).map(|i| l.get(i, i).ln()).sum::<f64>())
+    Cholesky::factor(m).map(|factor| factor.log_det)
+}
+
+pub(crate) struct Cholesky {
+    lower: Sym,
+    pub(crate) log_det: f64,
+}
+
+impl Cholesky {
+    pub(crate) fn factor(m: &Sym) -> Option<Self> {
+        let lower = cholesky(m, 0.0)?;
+        let log_det = 2.0 * (0..m.d).map(|i| lower.get(i, i).ln()).sum::<f64>();
+        Some(Self { lower, log_det })
+    }
+
+    /// Solve `L x = b` in place. The squared norm of `x` is `bᵀ Σ⁻¹ b`.
+    pub(crate) fn whiten(&self, b: &mut [f64]) {
+        self.lower.forward(b);
+    }
+
+    pub(crate) fn solve(&self, b: &mut [f64]) {
+        self.whiten(b);
+        self.lower.solve_transpose(b);
+    }
 }
 
 /// Lower triangular factor. `floor` is a minimum acceptable squared pivot.
@@ -192,7 +227,11 @@ impl Sym {
     /// Solve L y = x in place on a lower Cholesky factor.
     pub(crate) fn forward(&self, x: &mut [f64]) {
         for i in 0..self.d {
-            let dot = (0..i).map(|j| self.get(i, j) * x[j]).sum::<f64>();
+            let dot = self.data[i * self.d..i * self.d + i]
+                .iter()
+                .zip(&x[..i])
+                .map(|(l, x)| l * x)
+                .sum::<f64>();
             x[i] = (x[i] - dot) / self.get(i, i);
         }
     }
