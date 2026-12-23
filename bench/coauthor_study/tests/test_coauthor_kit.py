@@ -1549,3 +1549,61 @@ def test_codex_round3_removed_units_and_aligned_adjudication_evidence(tmp_path: 
     )
     assert max(r2c[0].items(), key=lambda kv: len(kv[1]))[0] == 0
     assert max(r2c[1].items(), key=lambda kv: len(kv[1]))[0] == 0
+
+
+def test_codex_round4_unrepresentable_curation_and_bio_events_reset(tmp_path: Path) -> None:
+    """Verify sorrel_unrepresentable is rejected and bio_impact resets trial events per session."""
+    from bench.coauthor_study._io import load_curation_json_overlay
+
+    base = {
+        "spike_times": [100, 200],
+        "spike_clusters": [0, 0],
+        "labels": {0: "good"},
+        "cluster_ids": [0],
+    }
+    bad_doc = tmp_path / "unrep.json"
+    bad_doc.write_text(
+        json.dumps(
+            {
+                "format_version": "2",
+                "unit_ids": [0],
+                "label_definitions": {},
+                "manual_labels": [],
+                "merges": [],
+                "splits": [],
+                "removed": [],
+                "sorrel_unrepresentable": ["AddSpikes: SpikeInterface curation documents cannot add spikes"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="sorrel_unrepresentable"):
+        load_curation_json_overlay(bad_doc, base)
+
+    # Two sessions: first has events.tsv, second omits events_path -> second must report unavailable.
+    s1 = tmp_path / "s1"
+    s2 = tmp_path / "s2"
+    for sd in (s1, s2):
+        sd.mkdir()
+        (sd / "params.py").write_text(
+            "dat_path = 'x.dat'\nn_channels_dat = 2\ndtype = 'int16'\noffset = 0\nsample_rate = 30000.0\nhp_filtered = True\n",
+            encoding="utf-8",
+        )
+        write_npy(sd / "spike_times.npy", [3000 * k for k in range(1, 31)], dtype="<u8")
+        write_npy(sd / "spike_clusters.npy", [0] * 30, dtype="<i4")
+        write_npy(sd / "spike_templates.npy", [0] * 30, dtype="<i4")
+        write_npy(sd / "amplitudes.npy", [1.0] * 30, dtype="<f4")
+        write_cluster_group_tsv(sd / "cluster_group.tsv", {0: "good"})
+    ev_tsv = tmp_path / "events.tsv"
+    ev_tsv.write_text("onset\n0.1\n0.5\n1.0\n1.5\n2.0\n", encoding="utf-8")
+
+    res = run_bio_impact_analysis(
+        {
+            "sessions": [
+                {"session_id": "with_events", "pristine_dir": str(s1), "events_path": str(ev_tsv)},
+                {"session_id": "without_events", "pristine_dir": str(s2)},
+            ]
+        }
+    )
+    assert res["sessions"][0]["arm_metrics"]["uncurated"]["event_psth_and_mi"]["available"] is True
+    assert res["sessions"][1]["arm_metrics"]["uncurated"]["event_psth_and_mi"]["available"] is False

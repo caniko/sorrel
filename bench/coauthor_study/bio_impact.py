@@ -569,6 +569,7 @@ def run_bio_impact_analysis(
                 arms["sorrel_mcp"] = apply_proposals_to_pristine(
                     pristine, props, accepted_only=True
                 )
+        events: List[float] = []
         ev_path_raw = entry.get("events_path") or entry.get("trials_path")
         if ev_path_raw and Path(ev_path_raw).is_file():
             events = load_events_or_trials(Path(ev_path_raw))

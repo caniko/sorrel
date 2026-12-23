@@ -349,7 +349,10 @@
         # NWB export's embedded metric definitions and cached schemas.
         || pkgs.lib.hasSuffix "crates/sorrel-data/src/nwb_metrics.tsv" path
         || pkgs.lib.hasSuffix "crates/sorrel-wasm-demo/web/index.js" path
-        || pkgs.lib.hasInfix "/crates/sorrel-io/src/nwb_schema/" path;
+        || pkgs.lib.hasInfix "/crates/sorrel-io/src/nwb_schema/" path
+        # Integration test fixtures embedded with include_str!.
+        || pkgs.lib.hasInfix "/crates/sorrel-compute/tests/fixtures/si_golden/" path
+        || pkgs.lib.hasSuffix "crates/sorrel-io/tests/fixtures/000719.zmetadata" path;
       src = pkgs.lib.cleanSourceWith {
         src = ./.;
         filter = srcFilter;

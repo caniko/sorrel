@@ -373,7 +373,8 @@ mod subprocess {
 
     // Independent wire-format fixture, launched through the actual process
     // supervisor. Only sorter detections are prescribed, not correspondence.
-    const OUTPUT: &str = r#"#!/usr/bin/env python3
+    const OUTPUT: &str = r#"#!/bin/sh
+exec python3 - "$@" <<'PY'
 import json, sys
 plan = json.load(open(sys.argv[sys.argv.index('--plan') + 1]))
 p = plan['provenance']
@@ -383,6 +384,7 @@ def unit(k, frames):
     return dict(unit_id=k, crop_frames=sorted(t-p['pad_start'] for t in frames), peak_raw_col=0)
 units = [unit(7, list(range(6000,14000,200))+list(range(6025,14000,100))),unit(8,range(6100,14000,200))]
 json.dump(dict(provenance=q,units=units),open(sys.argv[sys.argv.index('--out')+1],'w'))
+PY
 "#;
 
     #[test]

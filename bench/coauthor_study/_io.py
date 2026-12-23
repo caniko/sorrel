@@ -1753,6 +1753,11 @@ def load_curation_json_overlay(
     labels = dict(base_pristine["labels"])
 
     for step in steps:
+        unrep = step.get("sorrel_unrepresentable")
+        if isinstance(unrep, list) and unrep:
+            raise ValueError(
+                f"Cannot replay curation.json with sorrel_unrepresentable edits ({curation_json_path}): {unrep}"
+            )
         spike_clusters = _apply_curation_step(step, spike_clusters, aligned_arrays, labels)
 
     cluster_ids = sorted(set(spike_clusters))
