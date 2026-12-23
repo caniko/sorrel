@@ -28,5 +28,5 @@ keywords:
   - Rust
 identifiers:
   - type: doi
-    value: 10.5281/zenodo.25547319
-    description: All versions of Sorrel on Zenodo
+    value: 10.5281/zenodo.25579399
+    description: Sorrel GitHub releases on Zenodo starting with 0.7.0

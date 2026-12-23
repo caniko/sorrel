@@ -5,13 +5,13 @@ metadata is [`CITATION.cff`](https://github.com/caniko/sorrel/blob/trunk/CITATIO
 at the repository root; GitHub's "Cite this repository" button reads the same
 file.
 
-BibTeX, as `cffconvert -f bibtex` emits it from `CITATION.cff` (rename the
-key):
+BibLaTeX example adapted from `cffconvert -f bibtex` with the release version
+and license:
 
 ```bibtex
 @software{Tartanoglu_Sorrel_2026,
   author = {Tartanoglu, Can H.},
-  doi = {10.5281/zenodo.25547319},
+  doi = {10.5281/zenodo.25579399},
   license = {MIT OR Apache-2.0},
   month = {12},
   title = {{Sorrel}},
@@ -23,11 +23,11 @@ key):
 
 ## Citation metadata and Zenodo archive
 
-`CITATION.cff` carries the maintainer ORCID, the Zenodo concept DOI
-(`10.5281/zenodo.25547319`, resolving to the latest archived release), and the
-current release version. Add co-author entries under `authors` or a
-`preferred-citation` block only once real values are finalized so CFF 1.2.0
-schema validation stays green.
+For an exact version, use the DOI for [Sorrel 0.7.0](https://doi.org/10.5281/zenodo.25579400)
+or [Sorrel 0.6.0](https://doi.org/10.5281/zenodo.25547320) in the BibTeX entry
+and match the `version` field. The example uses the [concept DOI](https://doi.org/10.5281/zenodo.25579399)
+from `CITATION.cff` for the GitHub release series that starts with 0.7.0.
+Zenodo archived 0.6.0 separately.
 
 Validate and regenerate BibTeX after editing `CITATION.cff`:
 

@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the citation DOI for the GitHub release series. Zenodo archived [0.7.0](https://doi.org/10.5281/zenodo.25579400) separately from 0.6.0.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
