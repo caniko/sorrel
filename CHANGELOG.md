@@ -7,14 +7,29 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
 ### Added
 
-- `sorrel report` plots cluster and background PC scores and their squared Mahalanobis distances when the recording has usable PC features.
-- `sorrel rescue --json` checks each unit's channel-shifted threshold against time-reversed templates and inverted polarity. The diagnostic does not change spike selection.
+- **Native re-clustering for `.ntt` waveforms and pooled Unsorted/Noise spikes ([#103](https://github.com/caniko/sorrel/pull/103)).** Adds native PCA, k-means, full-covariance GMM, IsoSplit, and HDBSCAN clustering in `sorrel-compute`, backed by `sorrel-data::recluster` and the GUI **Sort** pane for interactive tetrode cutting and pooled re-clustering.
+- **Multimodal MCP visual probes and schema hardening ([#110](https://github.com/caniko/sorrel/pull/110)).** Opt-in `SORREL_MCP_PLOTS=1` PNG probes (`probe` `plot`, `plot-split`, `plot-merge`), strict schema/parameter validation, and proposal-only enforcement for automated curation loops.
+- **Journal telemetry and FAIR curation audit cards ([#110](https://github.com/caniko/sorrel/pull/110)).** `sorrel journal stats` (JSON summary of edits, active-time caps, actors, and undo rates) plus `sorrel.curation_audit/v1` audit cards linking curation overlays to immutable source digests.
+- **Direct PC-subspace rescue calibration and three-null CLI diagnostics ([#110](https://github.com/caniko/sorrel/pull/110), [#112](https://github.com/caniko/sorrel/pull/112)).** `sorrel rescue` projects rescued waveforms directly onto validated sorter PC bases (`pc_basis.npy` / `wPCA.npy`, with automatic ridge fallback), and `sorrel rescue --json` checks each unit's channel-shifted threshold against time-reversed templates and inverted score polarity without altering spike selection.
+- **PC scatter and Mahalanobis histograms in HTML reports ([#112](https://github.com/caniko/sorrel/pull/112)).** `sorrel report` plots cluster and background PC scores and squared Mahalanobis distance distributions when usable PC features are available.
+- **NWB-Zarr and DANDI streaming upgrades ([#110](https://github.com/caniko/sorrel/pull/110)).** Consolidated Zarr metadata handling, deterministic streaming audit showcase, and safer identity-pinned HTTP range caching.
+- **UI frame profiler (`SORREL_PROFILE_FRAMES_JSON`, [#110](https://github.com/caniko/sorrel/pull/110)).** Structured per-stage frame-latency profiling (`schema_version = 1`) separating `wgpu` and `cpu_fallback` trace renderers across scaling scenarios.
+- **PyPI package metadata and full release-wheel `METADATA` ([#112](https://github.com/caniko/sorrel/pull/112)).** Populates `README.md` long description, license, authors, keywords, Trove classifiers, and project URLs in `crates/sorrel-py/pyproject.toml` and Nix-assembled release wheels, plus mdBook `/docs/` sitemap indexing and Windows SmartScreen/minisign download notes.
+- **JOSS paper, Zenodo archive metadata, and user support guidelines ([#111](https://github.com/caniko/sorrel/pull/111), [#113](https://github.com/caniko/sorrel/pull/113)).** Adds the Sorrel `0.6.0` JOSS manuscript (`paper/paper.md`), author ORCID and Zenodo concept DOI (`10.5281/zenodo.25547319`) in `CITATION.cff`, release-ready `.zenodo.json`, and support guidelines in `CONTRIBUTING.md`.
+
+### Changed
+
+- **Security advisory and dependency updates ([#112](https://github.com/caniko/sorrel/pull/112), [#113](https://github.com/caniko/sorrel/pull/113), [#116](https://github.com/caniko/sorrel/pull/116)).** Upgraded `hdf5-metno` to `0.15.5` and `hdf5-metno-sys` to `0.12.8` (`hdf5-metno-src 0.10.6` / bundled HDF5 2.3.0, closing `RUSTSEC-2026-0719`), upgraded `crates/sorrel-py` to `pyo3 0.29.3` (closing `RUSTSEC-2025-0020` and `RUSTSEC-2026-0177` while preserving `abi3-py38` compatibility), replaced direct `lru 0.16` usage in `sorrel-io` with a safe std-only `BlockLru` (clearing direct `RUSTSEC-2026-0253`), updated `hdf5-metno-derive` to `0.10.2` (dropping `proc-macro-error2` / `RUSTSEC-2026-0173`), and synchronized both lockfiles.
+- Bumped isolation metrics cache `ALGO_VERSION` to `3` after fixing LDA d-prime and silhouette calculations ([#110](https://github.com/caniko/sorrel/pull/110)).
 
 ### Fixed
 
-- Opening a legacy MATLAB `rez.mat` now reports a missing explicit recording path instead of silently disabling traces.
+- Opening a legacy MATLAB `rez.mat` now reports a missing explicit recording path instead of silently disabling traces ([#112](https://github.com/caniko/sorrel/pull/112)).
+- Fixed multi-unit SpikeInterface `curation.json` replay, rerun re-home ID allocation, chronological split-index resolution, recording-duration exposure derivation, and head-to-head cluster-switch parity in benchmark harnesses ([#110](https://github.com/caniko/sorrel/pull/110), [#112](https://github.com/caniko/sorrel/pull/112)).
 
 ## [0.6.0] - 2026-12-17
 
@@ -796,7 +811,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Downstream dry-runs can fail until their local path dependencies have been
   published in order. See `RELEASE.md` for the publish sequence.
 
-[Unreleased]: https://github.com/caniko/sorrel/compare/0.6.0...HEAD
+[Unreleased]: https://github.com/caniko/sorrel/compare/0.7.0...HEAD
+[0.7.0]: https://github.com/caniko/sorrel/compare/0.6.0...0.7.0
 [0.6.0]: https://github.com/caniko/sorrel/compare/0.5.1...0.6.0
 [0.5.1]: https://github.com/caniko/sorrel/compare/0.5.0...0.5.1
 [0.5.0]: https://github.com/caniko/sorrel/compare/0.4.0...0.5.0

@@ -10,30 +10,13 @@ authors:
     affiliation: Independent Researcher
     orcid: https://orcid.org/0000-0001-5167-0678
     given-names: Can H.
-    # orcid: "https://orcid.org/0000-0000-0000-0000"
-    # affiliation: "Independent Researcher"
-  # Manuscript co-author template (uncomment and fill before submission):
-  # - family-names: LastName
-  #   given-names: FirstName
-  #   orcid: "https://orcid.org/0000-0000-0000-0000"
-  #   affiliation: "Institution, Department, City, Country"
-version: 0.6.0
-date-released: "2026-12-17"
+version: 0.7.0
+date-released: "2026-12-23"
 license:
   - MIT
   - Apache-2.0
 repository-code: "https://github.com/caniko/sorrel"
 url: "https://sorrel.beloda.co/"
-# preferred-citation:
-#   type: article
-#   title: "Sorrel: Native High-Performance Curation for Spike-Sorted Electrophysiology"
-#   authors:
-#     - family-names: Tartanoglu
-#       given-names: Can H.
-#       orcid: "https://orcid.org/0000-0000-0000-0000"
-#       affiliation: "Independent Researcher"
-#   year: 2026
-#   doi: "10.0000/placeholder"
 keywords:
   - electrophysiology
   - spike sorting
@@ -45,4 +28,5 @@ keywords:
   - Rust
 identifiers:
   - type: doi
-    value: 10.5281/zenodo.25547320
+    value: 10.5281/zenodo.25547319
+    description: All versions of Sorrel on Zenodo
