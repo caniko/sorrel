@@ -1,5 +1,11 @@
 [advisories]
 version = 2
+ignore = [
+  "RUSTSEC-2024-0436", # hdf5-metno 0.12.4 and netlink-packet-core 0.8.2 require paste.
+  "RUSTSEC-2026-0370", # accesskit_atspi_common 0.18 and zbus 5 require zvariant.
+  "RUSTSEC-2026-0371", # atspi-common 0.13 and zbus 5 require zbus_names.
+  "RUSTSEC-2026-0372", # zvariant 5 requires zvariant_derive for the zbus 5 stack.
+]
 
 [licenses]
 version = 2
@@ -26,6 +32,11 @@ wildcards = "allow"
 [[licenses.exceptions]]
 name = "hdf5-metno-src"
 allow = ["HDF5"]
+
+[[licenses.exceptions]]
+name = "target-lexicon"
+version = "=0.12.16"
+allow = ["Apache-2.0 WITH LLVM-exception"]
 
 [sources]
 unknown-registry = "deny"
