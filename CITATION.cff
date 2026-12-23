@@ -3,13 +3,12 @@ message: "If you use Sorrel in your work, please cite it using these metadata."
 type: software
 title: Sorrel
 abstract: >-
-  Sorrel is a native, high-performance GUI for manual curation of spike-sorted
-  electrophysiology data, with a headless CLI for the same operations. It
-  targets the phy workflow (cluster-by-cluster inspection, relabelling,
-  merging, and splitting) on a Rust core that is generic over a data provider,
-  with a wgpu-backed renderer.
+  Sorrel provides a graphical interface, command-line tools and Python bindings
+  for inspecting spike-sorted electrophysiology data and replaying curation edits.
 authors:
   - family-names: Tartanoglu
+    affiliation: Independent Researcher
+    orcid: https://orcid.org/0000-0001-5167-0678
     given-names: Can H.
     # orcid: "https://orcid.org/0000-0000-0000-0000"
     # affiliation: "Independent Researcher"
@@ -44,3 +43,6 @@ keywords:
   - SpikeInterface
   - neuroscience
   - Rust
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25547320
