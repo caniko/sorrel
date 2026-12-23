@@ -167,6 +167,71 @@
     cp -r ${website}/. $out/
     mkdir -p $out/docs
     cp -r ${docs}/* $out/docs/
+    ${pkgs.python3}/bin/python3 - "$out" "${domain}" <<'PY'
+    import os
+    import sys
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+    from urllib.parse import quote
+
+    out_dir = Path(sys.argv[1])
+    domain = sys.argv[2]
+    sitemap_path = out_dir / "sitemap.xml"
+    docs_dir = out_dir / "docs"
+
+    if not sitemap_path.is_file():
+        raise SystemExit(f"Missing sitemap.xml at {sitemap_path}")
+
+    tree = ET.parse(sitemap_path)
+    root = tree.getroot()
+
+    if root.tag.startswith("{") and "}" in root.tag:
+        ns = root.tag[1:].split("}", 1)[0]
+        ET.register_namespace("", ns)
+        qname = lambda local: f"{{{ns}}}{local}"
+    else:
+        qname = lambda local: local
+
+    if root.tag != qname("urlset"):
+        raise SystemExit(f"Unexpected sitemap root element: {root.tag}")
+
+    existing = {
+        loc.text.strip()
+        for loc in root.findall(f".//{qname('loc')}")
+        if loc.text and loc.text.strip()
+    }
+
+    rel_paths = sorted(
+        (
+            p.relative_to(docs_dir).as_posix()
+            for p in docs_dir.rglob("*.html")
+            if p.is_file() and p.name not in {"print.html", "404.html", "toc.html"}
+        ),
+        key=lambda r: "" if r == "index.html" else r,
+    )
+
+    base = f"https://{domain}/docs/"
+    for rel in rel_paths:
+        loc_url = base if rel == "index.html" else base + quote(rel, safe="/")
+        if loc_url in existing:
+            continue
+        existing.add(loc_url)
+        url_el = ET.SubElement(root, qname("url"))
+        loc_el = ET.SubElement(url_el, qname("loc"))
+        loc_el.text = loc_url
+
+    ET.indent(tree, space="  ")
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+    tmp_path = out_dir / ".sitemap.xml.tmp"
+    tmp_path.write_bytes(xml_bytes)
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, sitemap_path)
+
+    reparsed = ET.parse(sitemap_path)
+    if reparsed.getroot().tag != root.tag:
+        raise SystemExit("Re-parsed sitemap root element mismatch")
+    PY
   '';
 in {
   inherit website docs site;

@@ -1,10 +1,14 @@
 # Contributing to Sorrel
 
-Use [GitHub issues](https://github.com/caniko/sorrel/issues) for bugs, feature requests, data compatibility reports, and hardware verification results. Include the Sorrel version or commit, OS, backend, and the smallest public or synthetic example that shows the problem. Do not upload private recordings or credentials. See [SECURITY.md](SECURITY.md) for vulnerabilities.
+## Getting help
+
+Use [GitHub Discussions](https://github.com/caniko/sorrel/discussions) for usage and workflow questions, curation advice, and general help.
+
+Use [GitHub Issues](https://github.com/caniko/sorrel/issues) for bug reports, feature requests, data compatibility reports, and hardware verification results. Include the Sorrel version or commit, OS, backend, and the smallest public or synthetic example that reproduces the problem. Do not upload private recordings or credentials. See [SECURITY.md](SECURITY.md) for security vulnerabilities.
 
 ## Pull requests
 
-Pull request creation on `caniko/sorrel` is restricted to repository collaborators (`collaborators_only`). If you want to propose a code change or help test on hardware we do not have, open an issue first to coordinate before asking for contributor access.
+Pull request creation on `caniko/sorrel` is restricted to repository collaborators (`collaborators_only`). Non-collaborators can propose a patch by opening an issue with a link to a fork branch or attaching a unified diff (`git format-patch` or `git diff`), or ask on an issue for collaborator access if you plan to contribute ongoing changes or help test on hardware we do not have.
 
 Collaborators should open pull requests against `trunk`, describe the problem, what changed, and which checks ran, and include a regression test for behavior changes where possible. Keep statements about the published release separate from changes on `trunk`.
 
