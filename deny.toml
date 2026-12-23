@@ -35,7 +35,7 @@ allow = ["HDF5"]
 
 [[licenses.exceptions]]
 name = "target-lexicon"
-version = "=0.12.16"
+version = "=0.13.6"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 
 [sources]

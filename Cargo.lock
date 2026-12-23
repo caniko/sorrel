@@ -6291,7 +6291,6 @@ dependencies = [
  "inventory",
  "jiff",
  "log",
- "lru",
  "lz4_flex",
  "md5",
  "memmap2",
