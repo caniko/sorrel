@@ -1498,3 +1498,54 @@ def test_copy_pristine_to_temp_preserves_relative_recording_access(tmp_path: Pat
     assert linked.is_file()
     assert linked.is_symlink() or linked.stat().st_ino == raw_file.stat().st_ino
     assert linked.read_bytes() == raw_file.read_bytes()
+
+
+def test_codex_round3_removed_units_and_aligned_adjudication_evidence(tmp_path: Path) -> None:
+    """Verify removed units filter spike-aligned arrays and adjudication evidence uses aligned correspondence."""
+    from bench.coauthor_study._io import load_curation_json_overlay
+
+    # 1. Removed units drop spikes across all spike-aligned arrays and labels
+    base = {
+        "spike_times": [100, 200, 300, 400],
+        "spike_clusters": [0, 1, 0, 1],
+        "amplitudes": [1.0, 2.0, 3.0, 4.0],
+        "spike_templates": [0, 1, 0, 1],
+        "labels": {0: "good", 1: "good"},
+        "cluster_ids": [0, 1],
+    }
+    rem_doc = tmp_path / "removed.json"
+    rem_doc.write_text(
+        json.dumps(
+            {
+                "format_version": "2",
+                "unit_ids": [0, 1],
+                "label_definitions": {},
+                "manual_labels": [],
+                "merges": [],
+                "splits": [],
+                "removed": [1],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = load_curation_json_overlay(rem_doc, base)
+    assert res["cluster_ids"] == [0]
+    assert res["spike_clusters"] == [0, 0]
+    assert res["spike_times"] == [100, 300]
+    assert res["amplitudes"] == [1.0, 3.0]
+    assert res["spike_templates"] == [0, 0]
+    assert res["labels"] == {0: "good"}
+
+    # 2. Adjudication evidence selects aligned merged unit (0), not prepended rescued unit (2)
+    from bench.coauthor_study._metrics import align_root_to_curated_spikes
+
+    root_times = [100 * (k + 1) for k in range(20)]
+    root_clusters = [0] * 10 + [1] * 10
+    # Arm X merges roots 0 & 1 into cluster 0, and prepends 10 rescued spikes in cluster 2
+    cur_times = [10 + k for k in range(10)] + root_times
+    cur_clusters = [2] * 10 + [0] * 20
+    r2c, _ = align_root_to_curated_spikes(
+        root_clusters, cur_clusters, root_times=root_times, curated_times=cur_times, sample_rate=30_000.0
+    )
+    assert max(r2c[0].items(), key=lambda kv: len(kv[1]))[0] == 0
+    assert max(r2c[1].items(), key=lambda kv: len(kv[1]))[0] == 0

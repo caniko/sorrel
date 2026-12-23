@@ -1116,20 +1116,19 @@ def classify_root_units(
     return root_types
 
 
-def _extract_merge_pairs_and_splits(
+def align_root_to_curated_spikes(
     root_clusters: Sequence[int],
     curated_clusters: Sequence[int],
     root_times: Optional[Sequence[int]] = None,
     curated_times: Optional[Sequence[int]] = None,
     sample_rate: float = 30000.0,
     delta_time_ms: float = 0.4,
-) -> Tuple[set[Tuple[int, int]], Dict[int, List[set[int]]]]:
-    """Extract merged root pairs and split root partitions from root -> curated mapping.
+) -> Tuple[Dict[int, Dict[int, set[int]]], Counter[int]]:
+    """Map pristine root units to curated cluster assignments via exact-first timestamp alignment.
 
-    Uses exact spike-index correspondence when root and curated spike arrays
-    match; otherwise aligns pristine spikes to curated spikes via one-to-one
-    sorted timestamp matching (±`delta_time_ms`) so spike rescue (`AddSpikes`)
-    or duplicate removal preserves inferred merges and splits.
+    Uses positional correspondence when spike arrays match; otherwise preserves
+    exact timestamp matches (preferring identical cluster IDs on ties) before
+    tolerance-based matching (±`delta_time_ms`) for remaining unmatched events.
     """
     root_to_cur: Dict[int, Dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
     root_totals: Counter[int] = Counter()
@@ -1162,7 +1161,6 @@ def _extract_merge_pairs_and_splits(
             c_list = cur_by_time.get(t)
             if not c_list:
                 continue
-            # Prefer identical cluster-id pairs when multiple spikes share sample `t`.
             c_by_cluster: Dict[int, List[int]] = defaultdict(list)
             for c_idx in c_list:
                 c_by_cluster[int(curated_clusters[c_idx])].append(c_idx)
@@ -1208,7 +1206,27 @@ def _extract_merge_pairs_and_splits(
                 ri += 1
             else:
                 ci += 1
-    else:
+    return root_to_cur, root_totals
+
+
+def _extract_merge_pairs_and_splits(
+    root_clusters: Sequence[int],
+    curated_clusters: Sequence[int],
+    root_times: Optional[Sequence[int]] = None,
+    curated_times: Optional[Sequence[int]] = None,
+    sample_rate: float = 30000.0,
+    delta_time_ms: float = 0.4,
+) -> Tuple[set[Tuple[int, int]], Dict[int, List[set[int]]]]:
+    """Extract merged root pairs and split root partitions from root -> curated mapping."""
+    root_to_cur, root_totals = align_root_to_curated_spikes(
+        root_clusters,
+        curated_clusters,
+        root_times=root_times,
+        curated_times=curated_times,
+        sample_rate=sample_rate,
+        delta_time_ms=delta_time_ms,
+    )
+    if not root_to_cur:
         return set(), {}
 
     # Majority curated cluster per root

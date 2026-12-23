@@ -40,6 +40,7 @@ from ._io import (
 )
 from ._metrics import (
     _extract_merge_pairs_and_splits,
+    align_root_to_curated_spikes,
     _split_partition_matches,
     compute_ccg,
     compute_spike_agreement,
@@ -614,24 +615,36 @@ def _summarize_discordances_for_pair(
         curated_times=cur_y["spike_times"],
         sample_rate=sr,
     )
-    def _majority_cur_unit(cur: Dict[str, Any], root_id: int) -> Optional[int]:
-        counts: Dict[int, int] = {}
-        for r, c in zip(root_sc, cur["spike_clusters"]):
-            if r == root_id:
-                counts[c] = counts.get(c, 0) + 1
-        if not counts:
+    r2c_x, rtot_x = align_root_to_curated_spikes(
+        root_sc,
+        cur_x["spike_clusters"],
+        root_times=root_st,
+        curated_times=cur_x["spike_times"],
+        sample_rate=sr,
+    )
+    r2c_y, rtot_y = align_root_to_curated_spikes(
+        root_sc,
+        cur_y["spike_clusters"],
+        root_times=root_st,
+        curated_times=cur_y["spike_times"],
+        sample_rate=sr,
+    )
+
+    def _majority_cur_unit(r2c: Dict[int, Dict[int, set[int]]], root_id: int) -> Optional[int]:
+        cur_map = r2c.get(root_id)
+        if not cur_map:
             return None
-        return max(counts.items(), key=lambda kv: kv[1])[0]
+        return max(cur_map.items(), key=lambda kv: (len(kv[1]), -kv[0]))[0]
 
     def _unit_times(cur: Dict[str, Any], uid: int) -> List[int]:
         return sorted(t for t, c in zip(cur["spike_times"], cur["spike_clusters"]) if c == uid)
 
     for r1, r2 in sorted(merges_x ^ merges_y):
         x_merged = (r1, r2) in merges_x
-        ux1 = _majority_cur_unit(cur_x, r1)
-        ux2 = _majority_cur_unit(cur_x, r2)
-        uy1 = _majority_cur_unit(cur_y, r1)
-        uy2 = _majority_cur_unit(cur_y, r2)
+        ux1 = _majority_cur_unit(r2c_x, r1)
+        ux2 = _majority_cur_unit(r2c_x, r2)
+        uy1 = _majority_cur_unit(r2c_y, r1)
+        uy2 = _majority_cur_unit(r2c_y, r2)
         if ux1 is None or ux2 is None or uy1 is None or uy2 is None:
             continue
 
@@ -688,17 +701,19 @@ def _summarize_discordances_for_pair(
         )
 
     # 3. Split discordances on pre-curation roots
-    def _split_child_units(cur: Dict[str, Any], root_id: int) -> List[int]:
-        counts: Dict[int, int] = {}
-        tot = 0
-        for r, c in zip(root_sc, cur["spike_clusters"]):
-            if r == root_id:
-                counts[c] = counts.get(c, 0) + 1
-                tot += 1
+    def _split_child_units(
+        r2c: Dict[int, Dict[int, set[int]]],
+        rtot: Dict[int, int],
+        root_id: int,
+    ) -> List[int]:
+        cur_map = r2c.get(root_id)
+        tot = int(rtot.get(root_id, 0))
+        if not cur_map or tot == 0:
+            return []
         return [
             cid
-            for cid, cnt in sorted(counts.items(), key=lambda kv: -kv[1])
-            if cnt >= max(5, int(math.ceil(0.10 * tot)))
+            for cid, idxs in sorted(cur_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            if len(idxs) >= max(5, int(math.ceil(0.10 * tot)))
         ]
 
     for r in sorted(set(splits_x) | set(splits_y)):
@@ -706,8 +721,8 @@ def _summarize_discordances_for_pair(
         in_y = r in splits_y
         if in_x and in_y and _split_partition_matches(splits_x[r], splits_y[r]):
             continue
-        x_units = _split_child_units(cur_x, r) if in_x else [u for u in [_majority_cur_unit(cur_x, r)] if u is not None]
-        y_units = _split_child_units(cur_y, r) if in_y else [u for u in [_majority_cur_unit(cur_y, r)] if u is not None]
+        x_units = _split_child_units(r2c_x, rtot_x, r) if in_x else [u for u in [_majority_cur_unit(r2c_x, r)] if u is not None]
+        y_units = _split_child_units(r2c_y, rtot_y, r) if in_y else [u for u in [_majority_cur_unit(r2c_y, r)] if u is not None]
         if not x_units or not y_units:
             continue
 

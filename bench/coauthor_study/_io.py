@@ -1573,11 +1573,24 @@ def load_phy_curation(
 def _apply_curation_step(
     step: Dict[str, Any],
     spike_clusters: List[int],
-    spike_times: Optional[Sequence[int]],
+    aligned_arrays: Dict[str, List[Any]],
     labels: Dict[int, str],
 ) -> List[int]:
     """Apply one SpikeInterface / Sorrel curation step onto mutable state."""
     next_id = (max(spike_clusters) + 1) if spike_clusters else 1
+
+    # Apply unit removals consistently across spike_clusters and all spike-aligned arrays.
+    removed_raw = step.get("removed", [])
+    if isinstance(removed_raw, list) and removed_raw:
+        removed_set = {int(x) for x in removed_raw}
+        keep_mask = [c not in removed_set for c in spike_clusters]
+        spike_clusters = [c for c, keep in zip(spike_clusters, keep_mask) if keep]
+        for key, arr in list(aligned_arrays.items()):
+            aligned_arrays[key] = [val for val, keep in zip(arr, keep_mask) if keep]
+        for rid in removed_set:
+            labels.pop(rid, None)
+
+    spike_times = aligned_arrays.get("spike_times")
 
     # Apply merges: each merge group folds members into new_unit_id / target_id / first id.
     for group in step.get("merges", []):
@@ -1731,17 +1744,24 @@ def load_curation_json_overlay(
         )
 
     spike_clusters = list(base_pristine["spike_clusters"])
-    spike_times = base_pristine.get("spike_times")
+    n_orig_spikes = len(spike_clusters)
+    aligned_arrays: Dict[str, List[Any]] = {}
+    for arr_key in ("spike_times", "amplitudes", "spike_templates"):
+        arr_val = base_pristine.get(arr_key)
+        if isinstance(arr_val, (list, tuple)) and len(arr_val) == n_orig_spikes:
+            aligned_arrays[arr_key] = list(arr_val)
     labels = dict(base_pristine["labels"])
 
     for step in steps:
-        spike_clusters = _apply_curation_step(step, spike_clusters, spike_times, labels)
+        spike_clusters = _apply_curation_step(step, spike_clusters, aligned_arrays, labels)
 
     cluster_ids = sorted(set(spike_clusters))
     labels = {cid: labels.get(cid, "unsorted") for cid in cluster_ids}
 
     out = dict(base_pristine)
     out["spike_clusters"] = spike_clusters
+    for arr_key, arr_val in aligned_arrays.items():
+        out[arr_key] = arr_val
     out["labels"] = labels
     out["cluster_ids"] = cluster_ids
     return out

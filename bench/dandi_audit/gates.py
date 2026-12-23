@@ -68,6 +68,8 @@ def verify_sample_clock_scaling(
     units_resolution_hz: Optional[float],
     declared_duration_s: float,
     unit_spike_times_s: Mapping[int, Sequence[float]],
+    epochs_s: Optional[Sequence[tuple[float, float]]] = None,
+    recording_origin_s: Optional[float] = None,
     min_ap_hz: float = 10000.0,
     max_ap_hz: float = 100000.0,
 ) -> ClockVerificationResult:
@@ -154,17 +156,39 @@ def verify_sample_clock_scaling(
                 f"(min_isi={min_nonzero_isi * 1000.0:.4f} ms < 0.25/{inferred_rate_hz:.1f} Hz)"
             )
 
-    # Check 4: Seconds-vs-samples unit scaling sanity against declared session duration
-    # (catches raw sample indices passed as seconds even on short recordings!).
+    # Check 4: Seconds-vs-samples unit scaling sanity against verified recording/epoch bounds
+    # (respects nonzero session-relative origins while catching raw sample indices passed as seconds!).
     if declared_duration_s > 0.0 and math.isfinite(max_ts):
-        max_allowed_s = max(declared_duration_s * 1.5, declared_duration_s + 60.0)
+        valid_epochs = [
+            (float(lo), float(hi))
+            for lo, hi in (epochs_s or ())
+            if math.isfinite(float(lo)) and math.isfinite(float(hi)) and float(hi) > float(lo)
+        ]
+        if valid_epochs:
+            origin_s = min(lo for lo, _ in valid_epochs)
+            end_s = max(max(hi for _, hi in valid_epochs), origin_s + declared_duration_s)
+            span_s = max(end_s - origin_s, declared_duration_s)
+        elif recording_origin_s is not None and math.isfinite(float(recording_origin_s)):
+            origin_s = float(recording_origin_s)
+            end_s = origin_s + declared_duration_s
+            span_s = declared_duration_s
+        else:
+            origin_s = 0.0
+            end_s = declared_duration_s
+            span_s = declared_duration_s
+
+        max_allowed_s = end_s + max(span_s * 0.5, 60.0)
+        min_allowed_s = origin_s - 1.0
         if max_ts > max_allowed_s:
             reasons.append(
                 f"spike_times_exceed_declared_duration_scale "
-                f"(max_ts={max_ts:.1f} s > allowed={max_allowed_s:.1f} s for declared_duration_s={declared_duration_s:.1f})"
+                f"(max_ts={max_ts:.1f} s > allowed={max_allowed_s:.1f} s for bounds=[{origin_s:.1f}, {end_s:.1f}] s)"
             )
-        if min_ts < -1.0:
-            reasons.append(f"negative_spike_timestamps_detected (min_ts={min_ts:.4f} s)")
+        if min_ts < min_allowed_s:
+            reasons.append(
+                f"spike_timestamps_precede_recording_origin "
+                f"(min_ts={min_ts:.4f} s < origin_s={origin_s:.4f} s - 1.0 s)"
+            )
     passed = len(reasons) == 0
     return ClockVerificationResult(
         passed=passed,

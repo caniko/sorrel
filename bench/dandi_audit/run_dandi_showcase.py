@@ -518,6 +518,7 @@ def audit_dandi_asset(
         units_resolution_hz=payload.units_resolution_hz,
         declared_duration_s=payload.declared_duration_s,
         unit_spike_times_s=payload.unit_spike_times_s,
+        epochs_s=payload.epochs_s,
     )
 
     label_counts = {"good": 0, "mua": 0, "noise": 0, "unsorted": 0}

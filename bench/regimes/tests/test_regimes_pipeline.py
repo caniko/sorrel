@@ -1936,3 +1936,29 @@ class TestAdversarialReviewRegressions:
         )
         assert gate1_row["count"] == 0
         assert gate1_row["rate"] == 0.0
+
+
+def test_gate1_respects_nonzero_recording_origin_and_still_blocks_sample_indices() -> None:
+    """Verify Gate 1 accepts nonzero session-relative origins while still rejecting sample-index timestamps."""
+    g_offset_ok = verify_sample_clock_scaling(
+        inferred_rate_hz=30000.0,
+        declared_ap_rate_hz=30000.0,
+        declared_lfp_rate_hz=None,
+        units_resolution_hz=30000.0,
+        declared_duration_s=10.0,
+        epochs_s=[(100.0, 110.0)],
+        unit_spike_times_s={1: [100.0, 102.5, 105.0, 109.9]},
+    )
+    assert g_offset_ok.passed is True, g_offset_ok.reasons
+
+    g_offset_bad = verify_sample_clock_scaling(
+        inferred_rate_hz=30000.0,
+        declared_ap_rate_hz=30000.0,
+        declared_lfp_rate_hz=None,
+        units_resolution_hz=30000.0,
+        declared_duration_s=10.0,
+        epochs_s=[(100.0, 110.0)],
+        unit_spike_times_s={1: [3000000.0, 3297000.0]},
+    )
+    assert g_offset_bad.passed is False
+    assert any("exceed_declared_duration_scale" in r for r in g_offset_bad.reasons)

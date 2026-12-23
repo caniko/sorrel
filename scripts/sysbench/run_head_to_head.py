@@ -848,12 +848,23 @@ def benchmark_sorrel_scale(
             cli.capture_memory_sync()
             interactive_mem = cli.close_and_profile()
 
-    # 3. Full QC table computation (`sorrel qc`, honoring requested `trials >= 7`, pure `sorrel qc` memory only)
+    # 3. Full QC table computation (`sorrel qc`, honoring requested `trials >= 7`, pure `sorrel qc` memory only).
+    # Each trial runs against a fresh symlink-isolated workspace without `.sorrel/cache` so Sorrel
+    # recomputes all QC metrics (including isolation/PC caches) from scratch, matching SpikeInterface.
     qc_trials: list[float] = []
     qc_mems: list[dict[str, Any]] = []
     for _ in range(trials):
         with tempfile.TemporaryDirectory(prefix="sysbench_qc_") as qd:
-            res = run_monitored_command([sorrel_bin, "qc", "--out", qd, str(phy_dir)])
+            qd_path = Path(qd)
+            qc_in = qd_path / "phy_in"
+            qc_out = qd_path / "out"
+            qc_in.mkdir(parents=True, exist_ok=True)
+            qc_out.mkdir(parents=True, exist_ok=True)
+            for item in phy_dir.iterdir():
+                if item.name in (".sorrel", "sorrel.journal", "sorrel.journal.lock"):
+                    continue
+                os.symlink(item.resolve(), qc_in / item.name)
+            res = run_monitored_command([sorrel_bin, "qc", "--out", str(qc_out), str(qc_in)])
             if res["exit_code"] != 0:
                 return {"status": "error", "error": f"sorrel qc failed: {res['stderr'].strip()}"}
             qc_trials.append(res["wall_ms"])
