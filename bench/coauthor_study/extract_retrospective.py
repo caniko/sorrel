@@ -50,6 +50,7 @@ from ._io import (
     sanitize_obj,
     sha256_json,
     summarize_sorrel_journal,
+    write_npy,
 )
 from ._metrics import (
     classify_root_units,
@@ -97,6 +98,7 @@ def _load_arm_from_path(
             arm_path,
             fallback_dir=pristine_dir,
             sample_rate_override=sample_rate,
+            total_samples_override=pristine.get("total_samples"),
         )
     raise FileNotFoundError(f"Arm path does not exist: {arm_path}")
 
@@ -115,9 +117,15 @@ def apply_proposals_to_pristine(
     are applied while `rejected` and `superseded` remain excluded.
     """
     spike_clusters = list(pristine["spike_clusters"])
+    spike_times = pristine.get("spike_times")
     labels = dict(pristine["labels"])
     next_id = (max(spike_clusters) + 1) if spike_clusters else 1
 
+    def _sorted_cluster_positions(cid: int) -> List[int]:
+        positions = [i for i, c in enumerate(spike_clusters) if c == cid]
+        if isinstance(spike_times, (list, tuple)) and len(spike_times) == len(spike_clusters):
+            positions.sort(key=lambda pos: (spike_times[pos], pos))
+        return positions
     ordered_props: List[Tuple[Tuple[int, float, int], Dict[str, Any]]] = []
     for orig_idx, prop in enumerate(proposals):
         outcome = str(prop.get("outcome", "pending")).lower()
@@ -160,25 +168,35 @@ def apply_proposals_to_pristine(
                 dest = basis.get("destination")
                 if dest is not None:
                     dest_cid = int(dest)
+                    donor_before = sum(1 for c in spike_clusters if c == donor)
+                    moved_count = 0
                     selected_rows = plan.get("selected_global_rows")
                     if isinstance(selected_rows, list) and selected_rows:
                         for row in selected_rows:
                             r_idx = int(row)
                             if 0 <= r_idx < len(spike_clusters) and spike_clusters[r_idx] == donor:
                                 spike_clusters[r_idx] = dest_cid
+                                moved_count += 1
                     else:
                         sidx = [int(i) for i in prop.get("spike_idx", [])]
-                        local_pos = [i for i, c in enumerate(spike_clusters) if c == donor]
+                        local_pos = _sorted_cluster_positions(donor)
                         for loc in sidx:
-                            if 0 <= loc < len(local_pos):
+                            if 0 <= loc < len(local_pos) and spike_clusters[local_pos[loc]] == donor:
                                 spike_clusters[local_pos[loc]] = dest_cid
+                                moved_count += 1
+                    # Mirror `apply_rerun_proposal`: partial donor moves allocate a temporary split
+                    # child before merging it into `dest_cid`, advancing `next_id`, while whole-donor
+                    # moves merge `donor` directly without consuming an ID.
+                    if 0 < moved_count < donor_before:
+                        next_id += 1
+                    next_id = max(next_id, dest_cid + 1)
                     if not any(c == donor for c in spike_clusters):
                         labels.pop(donor, None)
                     labels.setdefault(dest_cid, labels.get(donor, "unsorted"))
                 continue
             cid = int(prop["cluster"])
             sidx = [int(i) for i in prop.get("spike_idx", [])]
-            local_pos = [i for i, c in enumerate(spike_clusters) if c == cid]
+            local_pos = _sorted_cluster_positions(cid)
             if sidx and local_pos:
                 new_cid = next_id
                 next_id += 1
@@ -198,12 +216,25 @@ def apply_proposals_to_pristine(
     return out
 
 
-def _copy_pristine_to_temp(pristine_dir: Path, tmp_dir: Path) -> Path:
-    """Copy phy metadata into an isolated scratch workspace while symlinking raw recordings."""
+def _copy_pristine_to_temp(
+    pristine_dir: Path,
+    tmp_dir: Path,
+    pristine: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """Copy phy metadata into an isolated scratch workspace while symlinking raw recordings.
+
+    When `pristine` is supplied, its reconstructed `spike_clusters` memberships are materialized
+    to `spike_clusters.npy` and any stale curated `cluster_group.tsv` / `cluster_info.tsv` files
+    from a fallback `phy2_dir` are omitted so live automated runs always start from the same
+    pristine root used for replay and scoring.
+    """
     work = tmp_dir / "sort"
     work.mkdir(parents=True, exist_ok=True)
+    skip_curated = {"cluster_group.tsv", "cluster_info.tsv"} if pristine is not None else set()
     for item in pristine_dir.iterdir():
         if not item.is_file():
+            continue
+        if item.name in skip_curated:
             continue
         if item.suffix.lower() in (".dat", ".bin", ".nwb", ".raw"):
             dst = work / item.name
@@ -245,6 +276,9 @@ def _copy_pristine_to_temp(pristine_dir: Path, tmp_dir: Path) -> Path:
                             f"hp_filtered = {bool(params.get('hp_filtered', True))}",
                         ]
                         params_path.write_text("\n".join(sanitized_lines) + "\n", encoding="utf-8")
+    if pristine is not None and "spike_clusters" in pristine:
+        sc_vals = [int(c) for c in pristine["spike_clusters"]]
+        write_npy(work / "spike_clusters.npy", sc_vals, dtype="<u4")
     return work
 
 
@@ -265,7 +299,7 @@ def _run_sorrel_cli_arm(
         }
 
     with tempfile.TemporaryDirectory(prefix=f"sorrel_{arm_name}_") as td:
-        work = _copy_pristine_to_temp(pristine_dir, Path(td))
+        work = _copy_pristine_to_temp(pristine_dir, Path(td), pristine=pristine)
         if arm_name == "sorrel_auto":
             if rules_path is not None and rules_path.is_file():
                 cmd = [exe, "apply", "--rules", str(rules_path), "--save", str(work)]
@@ -386,8 +420,11 @@ def extract_session(
         pristine_dir,
         use_templates_as_clusters=use_templates_root,
         sample_rate_override=sample_rate_override,
+        total_samples_override=entry.get("total_samples"),
+        duration_s_override=entry.get("duration_s"),
     )
     sr = pristine["sample_rate"]
+    total_samples = pristine["total_samples"]
     n_root_units = len(pristine["cluster_ids"])
     root_types = classify_root_units(pristine, overrides=entry.get("root_type_overrides"))
 
@@ -397,7 +434,10 @@ def extract_session(
     # Manual arms
     if phy2_dir is not None and phy2_dir.is_dir():
         arms["phy2_manual"] = load_phy_curation(
-            phy2_dir, fallback_dir=pristine_dir, sample_rate_override=sr
+            phy2_dir,
+            fallback_dir=pristine_dir,
+            sample_rate_override=sr,
+            total_samples_override=total_samples,
         )
         arm_status["phy2_manual"] = {"status": "ok", "source": "phy2_dir"}
     else:
@@ -405,7 +445,10 @@ def extract_session(
 
     if sorrel_dir is not None and sorrel_dir.is_dir():
         arms["sorrel_manual"] = load_phy_curation(
-            sorrel_dir, fallback_dir=pristine_dir, sample_rate_override=sr
+            sorrel_dir,
+            fallback_dir=pristine_dir,
+            sample_rate_override=sr,
+            total_samples_override=total_samples,
         )
         arm_status["sorrel_manual"] = {"status": "ok", "source": "sorrel_dir"}
     else:

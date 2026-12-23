@@ -1607,3 +1607,131 @@ def test_codex_round4_unrepresentable_curation_and_bio_events_reset(tmp_path: Pa
     )
     assert res["sessions"][0]["arm_metrics"]["uncurated"]["event_psth_and_mi"]["available"] is True
     assert res["sessions"][1]["arm_metrics"]["uncurated"]["event_psth_and_mi"]["available"] is False
+
+
+def test_step4_queued_codex_fixes_replay_allocation_time_order_root_and_duration(tmp_path: Path) -> None:
+    """Regression tests for all 4 coauthor_study PR #110 queued P2 fixes."""
+    from bench.coauthor_study._io import load_phy_curation, read_npy_1d
+    from bench.coauthor_study.bio_impact import analyze_stationarity_and_presence
+    from bench.coauthor_study.extract_retrospective import (
+        _copy_pristine_to_temp,
+        apply_proposals_to_pristine,
+    )
+
+    # 1. Partial rerun_rehome advances next_id (mirroring native temporary split child),
+    #    whereas whole-donor rerun_rehome stays allocation-free.
+    pristine_partial = {
+        "spike_times": [100, 200, 300, 400, 500, 600],
+        "spike_clusters": [0, 0, 0, 1, 1, 1],
+        "labels": {0: "mua", 1: "good"},
+        "cluster_ids": [0, 1],
+    }
+    props_partial = [
+        {
+            "action": "split",
+            "cluster": 0,
+            "outcome": "accepted",
+            "decision_seq": 1,
+            "args": {
+                "action": "rerun_rehome",
+                "plan": {"basis": {"donor": 0, "destination": 1}, "selected_global_rows": [0]},
+            },
+        },
+        {
+            "action": "split",
+            "cluster": 1,
+            "spike_idx": [0],
+            "outcome": "accepted",
+            "decision_seq": 2,
+        },
+        {
+            "action": "relabel",
+            "cluster": 3,
+            "label": "noise",
+            "outcome": "accepted",
+            "decision_seq": 3,
+        },
+    ]
+    out_partial = apply_proposals_to_pristine(pristine_partial, props_partial, accepted_only=True)
+    assert 3 in out_partial["cluster_ids"]
+    assert 2 not in out_partial["cluster_ids"]
+    assert out_partial["labels"][3] == "noise"
+
+    props_whole = [
+        {
+            "action": "split",
+            "cluster": 0,
+            "outcome": "accepted",
+            "decision_seq": 1,
+            "args": {
+                "action": "rerun_rehome",
+                "plan": {"basis": {"donor": 0, "destination": 1}, "selected_global_rows": [0, 1, 2]},
+            },
+        },
+        {
+            "action": "split",
+            "cluster": 1,
+            "spike_idx": [0],
+            "outcome": "accepted",
+            "decision_seq": 2,
+        },
+    ]
+    out_whole = apply_proposals_to_pristine(pristine_partial, props_whole, accepted_only=True)
+    assert 2 in out_whole["cluster_ids"]
+    assert 3 not in out_whole["cluster_ids"]
+
+    # 2. Split indices resolve in chronological spike_times order even when file rows are unsorted.
+    unsorted_pristine = {
+        "spike_times": [300, 100, 200],
+        "spike_clusters": [0, 0, 0],
+        "labels": {0: "good"},
+        "cluster_ids": [0],
+    }
+    out_sorted_split = apply_proposals_to_pristine(
+        unsorted_pristine,
+        [{"action": "split", "cluster": 0, "spike_idx": [0], "outcome": "accepted"}],
+        accepted_only=True,
+    )
+    # Index 0 in time-sorted order is sample 100 (row 1), NOT sample 300 (row 0).
+    assert out_sorted_split["spike_clusters"] == [0, 1, 0]
+
+    # 3. _copy_pristine_to_temp materializes reconstructed pristine spike_clusters and strips
+    #    curated cluster_group.tsv / cluster_info.tsv.
+    phy_fallback = tmp_path / "phy2_curated"
+    phy_fallback.mkdir()
+    (phy_fallback / "params.py").write_text(
+        "dat_path = 'rec.dat'\nn_channels_dat = 2\ndtype = 'int16'\noffset = 0\nsample_rate = 1000.0\nhp_filtered = True\n",
+        encoding="utf-8",
+    )
+    # 10 s at 1 kHz, 2 channels, int16 = 40,000 bytes; spikes only in the first second (0..960).
+    (phy_fallback / "rec.dat").write_bytes(b"\x00" * (10_000 * 2 * 2))
+    write_npy(phy_fallback / "spike_times.npy", [100, 300, 600, 960], dtype="<u8")
+    write_npy(phy_fallback / "spike_templates.npy", [0, 0, 1, 1], dtype="<i4")
+    write_npy(phy_fallback / "spike_clusters.npy", [0, 0, 0, 0], dtype="<i4")
+    write_cluster_group_tsv(phy_fallback / "cluster_group.tsv", {0: "good"})
+    (phy_fallback / "cluster_info.tsv").write_text("cluster_id\tgroup\n0\tgood\n", encoding="utf-8")
+
+    reconstructed = load_phy_curation(phy_fallback, use_templates_as_clusters=True)
+    assert reconstructed["spike_clusters"] == [0, 0, 1, 1]
+    work = _copy_pristine_to_temp(phy_fallback, tmp_path / "scratch", pristine=reconstructed)
+    assert [int(x) for x in read_npy_1d(work / "spike_clusters.npy")] == [0, 0, 1, 1]
+    assert not (work / "cluster_group.tsv").exists()
+    assert not (work / "cluster_info.tsv").exists()
+
+    # 4. Recording duration derived from raw .dat byte size (10,000 samples, NOT 961) + overrides.
+    assert reconstructed["total_samples"] == 10_000
+    assert reconstructed["total_samples_source"] == "raw_recording"
+    stat = analyze_stationarity_and_presence(
+        reconstructed, unit_ids=[0, 1], n_epochs=10
+    )
+    assert stat["presence_ratio_distribution"]["median"] == pytest.approx(0.1)
+
+    overridden = load_phy_curation(phy_fallback, duration_s_override=20.0)
+    assert overridden["total_samples"] == 20_000
+    assert overridden["total_samples_source"] == "duration_override"
+
+    # Removing raw file falls back to spike_times max + 1.
+    (phy_fallback / "rec.dat").unlink()
+    fallback_dur = load_phy_curation(phy_fallback)
+    assert fallback_dur["total_samples"] == 961
+    assert fallback_dur["total_samples_source"] == "spike_times_fallback"

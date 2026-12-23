@@ -538,18 +538,29 @@ def run_bio_impact_analysis(
         )
 
         pristine = load_phy_curation(
-            pristine_dir, use_templates_as_clusters=use_tpl, sample_rate_override=sr_override
+            pristine_dir,
+            use_templates_as_clusters=use_tpl,
+            sample_rate_override=sr_override,
+            total_samples_override=entry.get("total_samples"),
+            duration_s_override=entry.get("duration_s"),
         )
         sr = pristine["sample_rate"]
+        total_samples = pristine["total_samples"]
 
         arms: Dict[str, Dict[str, Any]] = {"uncurated": pristine}
         if phy2_dir and phy2_dir.is_dir():
             arms["phy2_manual"] = load_phy_curation(
-                phy2_dir, fallback_dir=pristine_dir, sample_rate_override=sr
+                phy2_dir,
+                fallback_dir=pristine_dir,
+                sample_rate_override=sr,
+                total_samples_override=total_samples,
             )
         if sorrel_dir and sorrel_dir.is_dir():
             arms["sorrel_manual"] = load_phy_curation(
-                sorrel_dir, fallback_dir=pristine_dir, sample_rate_override=sr
+                sorrel_dir,
+                fallback_dir=pristine_dir,
+                sample_rate_override=sr,
+                total_samples_override=total_samples,
             )
         cached = entry.get("cached_arms") or {}
         if cached.get("sorrel_mcp"):
@@ -557,7 +568,12 @@ def run_bio_impact_analysis(
             arms["sorrel_mcp"] = (
                 load_curation_json_overlay(p, pristine)
                 if p.is_file() and p.suffix == ".json"
-                else load_phy_curation(p, fallback_dir=pristine_dir, sample_rate_override=sr)
+                else load_phy_curation(
+                    p,
+                    fallback_dir=pristine_dir,
+                    sample_rate_override=sr,
+                    total_samples_override=total_samples,
+                )
             )
         elif sorrel_dir is not None:
             props = read_proposals_jsonl(sorrel_dir)

@@ -526,14 +526,29 @@ def _load_session_arms_for_adjudication(entry: Dict[str, Any]) -> Tuple[Dict[str
         and pristine_dir == phy2_dir
     )
     pristine = load_phy_curation(
-        pristine_dir, use_templates_as_clusters=use_tpl, sample_rate_override=sr_override
+        pristine_dir,
+        use_templates_as_clusters=use_tpl,
+        sample_rate_override=sr_override,
+        total_samples_override=entry.get("total_samples"),
+        duration_s_override=entry.get("duration_s"),
     )
     sr = pristine["sample_rate"]
+    total_samples = pristine["total_samples"]
     arms: Dict[str, Dict[str, Any]] = {}
     if phy2_dir and phy2_dir.is_dir():
-        arms["phy2_manual"] = load_phy_curation(phy2_dir, fallback_dir=pristine_dir, sample_rate_override=sr)
+        arms["phy2_manual"] = load_phy_curation(
+            phy2_dir,
+            fallback_dir=pristine_dir,
+            sample_rate_override=sr,
+            total_samples_override=total_samples,
+        )
     if sorrel_dir and sorrel_dir.is_dir():
-        arms["sorrel_manual"] = load_phy_curation(sorrel_dir, fallback_dir=pristine_dir, sample_rate_override=sr)
+        arms["sorrel_manual"] = load_phy_curation(
+            sorrel_dir,
+            fallback_dir=pristine_dir,
+            sample_rate_override=sr,
+            total_samples_override=total_samples,
+        )
 
     cached = entry.get("cached_arms") or {}
     for arm_name in ("sorrel_auto", "sorrel_auto_llm", "sorrel_mcp", "bombcell", "unitrefine"):
@@ -542,8 +557,12 @@ def _load_session_arms_for_adjudication(entry: Dict[str, Any]) -> Tuple[Dict[str
             if p.is_file() and p.suffix == ".json":
                 arms[arm_name] = load_curation_json_overlay(p, pristine)
             elif p.is_dir():
-                arms[arm_name] = load_phy_curation(p, fallback_dir=pristine_dir, sample_rate_override=sr)
-        elif arm_name == "sorrel_mcp" and sorrel_dir is not None:
+                arms[arm_name] = load_phy_curation(
+                    p,
+                    fallback_dir=pristine_dir,
+                    sample_rate_override=sr,
+                    total_samples_override=total_samples,
+                )
             props = read_proposals_jsonl(sorrel_dir)
             accepted_props = [
                 pr for pr in props if str(pr.get("outcome", "pending")).lower() == "accepted"
