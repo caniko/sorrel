@@ -81,6 +81,11 @@ def _find_sorrel_binary(explicit: str | None) -> str:
         if not p.exists():
             raise FileNotFoundError(f"--sorrel-bin not found: {p}")
         return str(p)
+    env_bin = os.environ.get("SORREL_BIN")
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
     release_candidate = _REPO_ROOT / "target" / "release" / "sorrel"
     if release_candidate.exists() and os.access(release_candidate, os.X_OK):
         return str(release_candidate)
@@ -781,11 +786,24 @@ def benchmark_sorrel_scale(
             if len(live_ids) < 3:
                 live_ids = sorted(cid for cid, _ in clusters)
 
-            # Warmup one metrics + probe inspection call and verify raw waveform support.
+            def _probe_has_error_line(res: dict[str, Any]) -> bool:
+                txt = "\n".join(
+                    c.get("text", "") for c in res.get("content", []) if isinstance(c, dict)
+                )
+                return any(line.lstrip().startswith("error:") for line in txt.splitlines())
+
+            # Warmup one metrics + probe inspection call and verify raw waveform support using
+            # a single-query probe (multi-query probes report per-query failures as `error:` text
+            # rather than `isError: true`).
             cli.call_tool("metrics", {"cluster": live_ids[0]})
             use_raw_waveform = True
             try:
-                cli.call_tool("probe", {"q": [f"waveform {live_ids[0]}", f"acg {live_ids[0]}"]})
+                _, wf_res = cli.call_tool("probe", {"q": f"waveform {live_ids[0]}"})
+                if _probe_has_error_line(wf_res):
+                    raise RuntimeError("waveform probe returned error line")
+                _, acg_res = cli.call_tool("probe", {"q": f"acg {live_ids[0]}"})
+                if _probe_has_error_line(acg_res):
+                    raise RuntimeError("acg probe returned error line")
             except RuntimeError:
                 use_raw_waveform = False
                 switch_operation = "probe(acg,epochs)+metrics"
@@ -800,7 +818,9 @@ def benchmark_sorrel_scale(
             # inspection plus QC row fetch (equivalent to phy2 select + get_waveforms + get_features).
             for i in range(n_switches):
                 cid = live_ids[i % len(live_ids)]
-                ms_probe, _ = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                ms_probe, p_res = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                if _probe_has_error_line(p_res):
+                    raise RuntimeError(f"cluster_switch probe failed for cluster {cid}: {p_res}")
                 ms_qc, _ = cli.call_tool("metrics", {"cluster": cid})
                 seq_ms.append(ms_probe + ms_qc)
                 seq_qc_ms.append(ms_qc)
@@ -808,7 +828,9 @@ def benchmark_sorrel_scale(
             rng = random.Random(DEFAULT_SEED)
             for _ in range(n_switches):
                 cid = live_ids[rng.randrange(len(live_ids))]
-                ms_probe, _ = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                ms_probe, p_res = cli.call_tool("probe", {"q": _switch_queries(cid)})
+                if _probe_has_error_line(p_res):
+                    raise RuntimeError(f"cluster_switch probe failed for cluster {cid}: {p_res}")
                 ms_qc, _ = cli.call_tool("metrics", {"cluster": cid})
                 rand_ms.append(ms_probe + ms_qc)
                 rand_qc_ms.append(ms_qc)

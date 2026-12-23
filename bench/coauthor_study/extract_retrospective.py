@@ -220,17 +220,24 @@ def _copy_pristine_to_temp(
     pristine_dir: Path,
     tmp_dir: Path,
     pristine: Optional[Dict[str, Any]] = None,
+    strip_curated_labels: Optional[bool] = None,
 ) -> Path:
     """Copy phy metadata into an isolated scratch workspace while symlinking raw recordings.
 
-    When `pristine` is supplied, its reconstructed `spike_clusters` memberships are materialized
-    to `spike_clusters.npy` and any stale curated `cluster_group.tsv` / `cluster_info.tsv` files
-    from a fallback `phy2_dir` are omitted so live automated runs always start from the same
-    pristine root used for replay and scoring.
+    When `pristine` is supplied, its `spike_clusters` memberships are materialized to
+    `spike_clusters.npy`. Stale curated `cluster_group.tsv` / `cluster_info.tsv` files are
+    omitted only for reconstructed fallback roots (`strip_curated_labels=True` or
+    `pristine["reconstructed_from_templates"]`), preserving genuine pristine labels when an
+    explicit pristine directory is supplied.
     """
     work = tmp_dir / "sort"
     work.mkdir(parents=True, exist_ok=True)
-    skip_curated = {"cluster_group.tsv", "cluster_info.tsv"} if pristine is not None else set()
+    should_strip = (
+        bool(strip_curated_labels)
+        if strip_curated_labels is not None
+        else bool(pristine is not None and pristine.get("reconstructed_from_templates"))
+    )
+    skip_curated = {"cluster_group.tsv", "cluster_info.tsv"} if should_strip else set()
     for item in pristine_dir.iterdir():
         if not item.is_file():
             continue
@@ -289,6 +296,7 @@ def _run_sorrel_cli_arm(
     sorrel_bin: str,
     rules_path: Optional[Path] = None,
     llm_backend: str = "claude",
+    strip_curated_labels: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     exe = shutil.which(sorrel_bin)
     if exe is None:
@@ -299,7 +307,12 @@ def _run_sorrel_cli_arm(
         }
 
     with tempfile.TemporaryDirectory(prefix=f"sorrel_{arm_name}_") as td:
-        work = _copy_pristine_to_temp(pristine_dir, Path(td), pristine=pristine)
+        work = _copy_pristine_to_temp(
+            pristine_dir,
+            Path(td),
+            pristine=pristine,
+            strip_curated_labels=strip_curated_labels,
+        )
         if arm_name == "sorrel_auto":
             if rules_path is not None and rules_path.is_file():
                 cmd = [exe, "apply", "--rules", str(rules_path), "--save", str(work)]
@@ -500,7 +513,13 @@ def extract_session(
         if arm_name in ("sorrel_auto", "sorrel_auto_llm"):
             if run_automated:
                 cur, st = _run_sorrel_cli_arm(
-                    arm_name, pristine_dir, pristine, sorrel_bin, rules_path, llm_backend
+                    arm_name,
+                    pristine_dir,
+                    pristine,
+                    sorrel_bin,
+                    rules_path,
+                    llm_backend,
+                    strip_curated_labels=use_templates_root,
                 )
                 if cur is not None:
                     arms[arm_name] = cur

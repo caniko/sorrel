@@ -1654,6 +1654,7 @@ def load_phy_curation(
         "sample_rate": sample_rate,
         "total_samples": total_samples,
         "total_samples_source": total_samples_source,
+        "reconstructed_from_templates": bool(use_templates_as_clusters),
         "spike_times": spike_times,
         "spike_clusters": spike_clusters,
         "amplitudes": amplitudes,

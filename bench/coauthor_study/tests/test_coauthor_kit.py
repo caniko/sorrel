@@ -1735,3 +1735,78 @@ def test_step4_queued_codex_fixes_replay_allocation_time_order_root_and_duration
     fallback_dur = load_phy_curation(phy_fallback)
     assert fallback_dur["total_samples"] == 961
     assert fallback_dur["total_samples_source"] == "spike_times_fallback"
+
+
+def test_pr112_codex_adjudication_fallback_and_explicit_pristine_labels(tmp_path: Path) -> None:
+    """Regression tests for PR #112 Codex review findings (P1 adjudication guard + P2 pristine labels)."""
+    from bench.coauthor_study._io import load_phy_curation, write_cluster_group_tsv
+    from bench.coauthor_study.adjudicate_discordances import _load_session_arms_for_adjudication
+    from bench.coauthor_study.extract_retrospective import _copy_pristine_to_temp
+
+    # 1. Explicit pristine directory keeps its genuine cluster_group.tsv in live automated workspaces.
+    explicit_pristine = tmp_path / "explicit_pristine"
+    explicit_pristine.mkdir()
+    (explicit_pristine / "params.py").write_text(
+        "dat_path = 'rec.dat'\nn_channels_dat = 2\ndtype = 'int16'\noffset = 0\nsample_rate = 30000.0\nhp_filtered = True\n",
+        encoding="utf-8",
+    )
+    write_npy(explicit_pristine / "spike_times.npy", [100, 200, 300, 400], dtype="<u8")
+    write_npy(explicit_pristine / "spike_clusters.npy", [0, 0, 1, 1], dtype="<i4")
+    write_npy(explicit_pristine / "spike_templates.npy", [0, 0, 1, 1], dtype="<i4")
+    write_cluster_group_tsv(explicit_pristine / "cluster_group.tsv", {0: "good", 1: "mua"})
+
+    pristine_explicit = load_phy_curation(explicit_pristine, use_templates_as_clusters=False)
+    assert pristine_explicit["reconstructed_from_templates"] is False
+    work_explicit = _copy_pristine_to_temp(
+        explicit_pristine, tmp_path / "scratch_explicit", pristine=pristine_explicit
+    )
+    assert (work_explicit / "cluster_group.tsv").is_file()
+    assert "good" in (work_explicit / "cluster_group.tsv").read_text(encoding="utf-8")
+
+    # 2. _load_session_arms_for_adjudication does NOT overwrite cached sorrel_auto with sorrel_mcp
+    #    replay, still reconstructs uncached sorrel_mcp, and works when sorrel_dir is omitted.
+    cached_auto = tmp_path / "cached_auto.json"
+    cached_auto.write_text(
+        json.dumps(
+            {
+                "format_version": "2",
+                "unit_ids": [0, 1],
+                "label_definitions": {"quality": {"name": "quality", "label_options": ["good", "mua", "noise"], "multi_label": False}},
+                "manual_labels": [{"unit_id": 0, "labels": {"quality": ["noise"]}}, {"unit_id": 1, "labels": {"quality": ["good"]}}],
+                "merges": [],
+                "splits": [],
+                "removed": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sorrel_dir = tmp_path / "sorrel_curated"
+    sorrel_dir.mkdir()
+    (sorrel_dir / ".sorrel").mkdir()
+    (sorrel_dir / ".sorrel" / "proposals.jsonl").write_text(
+        json.dumps({"entry": "proposal", "id": 1, "action": "relabel", "cluster": 0, "label": "mua"}) + "\n"
+        + json.dumps({"entry": "outcome", "id": 1, "outcome": "accepted"}) + "\n",
+        encoding="utf-8",
+    )
+    write_npy(sorrel_dir / "spike_clusters.npy", [0, 0, 1, 1], dtype="<i4")
+    write_cluster_group_tsv(sorrel_dir / "cluster_group.tsv", {0: "mua", 1: "mua"})
+
+    _, arms_with_sorrel = _load_session_arms_for_adjudication(
+        {
+            "pristine_dir": str(explicit_pristine),
+            "sorrel_dir": str(sorrel_dir),
+            "cached_arms": {"sorrel_auto": str(cached_auto)},
+        }
+    )
+    assert arms_with_sorrel["sorrel_auto"]["labels"][0] == "noise"
+    assert arms_with_sorrel["sorrel_mcp"]["labels"][0] == "mua"
+
+    # Cached-only session without sorrel_dir must not crash on read_proposals_jsonl(None).
+    _, arms_cached_only = _load_session_arms_for_adjudication(
+        {
+            "pristine_dir": str(explicit_pristine),
+            "cached_arms": {"sorrel_auto": str(cached_auto)},
+        }
+    )
+    assert arms_cached_only["sorrel_auto"]["labels"][0] == "noise"
+    assert "sorrel_mcp" not in arms_cached_only

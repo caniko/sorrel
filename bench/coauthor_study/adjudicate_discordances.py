@@ -563,6 +563,7 @@ def _load_session_arms_for_adjudication(entry: Dict[str, Any]) -> Tuple[Dict[str
                     sample_rate_override=sr,
                     total_samples_override=total_samples,
                 )
+        elif arm_name == "sorrel_mcp" and sorrel_dir is not None:
             props = read_proposals_jsonl(sorrel_dir)
             accepted_props = [
                 pr for pr in props if str(pr.get("outcome", "pending")).lower() == "accepted"
