@@ -79,6 +79,7 @@ pub type Opener = Box<
 >;
 
 pub struct Shell {
+    profile: Option<Box<crate::profile::Profile>>,
     ctx: egui::Context,
     tabs: Vec<Box<dyn Tab>>,
     active: usize,
@@ -131,6 +132,7 @@ impl Shell {
         }
         let recents = crate::settings::recent(&cc.egui_ctx);
         Self {
+            profile: crate::profile::Profile::from_env(),
             ctx: cc.egui_ctx.clone(),
             tabs: Vec::new(),
             active: 0,
@@ -434,6 +436,9 @@ impl eframe::App for Shell {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(p) = &mut self.profile {
+            p.begin(frame.wgpu_render_state());
+        }
         let ctx = root_ui.ctx().clone();
         self.shortcuts(&ctx);
         self.drops(&ctx);
@@ -490,7 +495,11 @@ impl eframe::App for Shell {
         }
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != self.active {
-                tab.popouts(&ctx);
+                if crate::profile::enabled() {
+                    crate::profile::inactive_tab(|| tab.popouts(&ctx));
+                } else {
+                    tab.popouts(&ctx);
+                }
             }
         }
         if let Some(warning) = crate::settings::shared(&ctx)
@@ -513,9 +522,15 @@ impl eframe::App for Shell {
                 }
             }
         }
+        if let Some(p) = &mut self.profile {
+            p.end(root_ui);
+        }
     }
 
     fn on_exit(&mut self) {
+        if let Some(p) = &mut self.profile {
+            p.finish();
+        }
         for t in &mut self.tabs {
             t.on_exit();
         }

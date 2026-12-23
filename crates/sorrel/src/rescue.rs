@@ -21,6 +21,7 @@ use sorrel_compute::rescue::{
     ridge_r2, Fdr, RidgeModel,
 };
 use sorrel_data::command::SpikeBatch;
+use sorrel_data::rescue_calibration::{CalibrationMode, DirectPcBasisOwned, RescuePcCalibrator};
 use sorrel_data::session::ApplyPhyLabel;
 use sorrel_data::{CurationCommand, Session};
 use sorrel_gpu::{GpuContext, GpuMatchedFilter, MatchedFilterBank};
@@ -206,9 +207,28 @@ fn y_row<P: DataProvider>(s: &Session<P>, k: &Kind, c: ClusterId, i: usize) -> O
 
 // ---- per-unit model --------------------------------------------------------
 
-struct Ridge {
-    model: RidgeModel,
-    r2: f32,
+enum FeatureModel {
+    Ridge { model: RidgeModel, r2: f32 },
+    Pc(RescuePcCalibrator),
+}
+
+impl FeatureModel {
+    fn r2(&self) -> f32 {
+        match self {
+            Self::Ridge { r2, .. } => *r2,
+            Self::Pc(cal) => cal.r2(),
+        }
+    }
+
+    fn predict(&self, raw_pc: Option<&[f32]>, summary_x: &[f32]) -> Result<Vec<f32>> {
+        match self {
+            Self::Ridge { model, .. } => Ok(ridge_predict(model, summary_x)),
+            Self::Pc(cal) => cal
+                .predict(raw_pc, NT, &[], summary_x)
+                .map(|p| p.pc_features_phy)
+                .ok_or_else(|| anyhow::anyhow!("failed to calibrate rescued PC features")),
+        }
+    }
 }
 
 struct Unit {
@@ -221,6 +241,8 @@ struct Unit {
     /// model describes it (only those are subtracted).
     fit: Vec<bool>,
     chans: Vec<u32>,
+    /// `pc_feature_ind[primary]` channels when direct PC-subspace projection is active.
+    pc_chans: Vec<u32>,
     /// `C x NT` channel-major raw-space (preprocessed) templates.
     global: Vec<f32>,
     blocks: Vec<Option<Vec<f32>>>,
@@ -229,7 +251,7 @@ struct Unit {
     mean: Vec<f32>,
     loads: Vec<Vec<f32>>,
     scales: Vec<f32>,
-    models: Vec<Ridge>,
+    models: Vec<FeatureModel>,
 }
 
 impl Unit {
@@ -243,11 +265,28 @@ impl Unit {
     /// The window on this unit's channels, channel-major, from an
     /// interleaved `buf` (`nc` channels) at window start `wl`.
     fn window(&self, buf: &[f32], nc: usize, wl: usize) -> Vec<f32> {
-        let mut v = Vec::with_capacity(self.chans.len() * NT);
-        for &ch in &self.chans {
+        Self::window_chans(&self.chans, buf, nc, wl)
+    }
+
+    fn window_chans(chans: &[u32], buf: &[f32], nc: usize, wl: usize) -> Vec<f32> {
+        let mut v = Vec::with_capacity(chans.len() * NT);
+        for &ch in chans {
             v.extend((0..NT).map(|k| buf[(wl + k) * nc + ch as usize]));
         }
         v
+    }
+
+    fn pc_calibrator(&self) -> Option<&RescuePcCalibrator> {
+        self.models.iter().find_map(|m| match m {
+            FeatureModel::Pc(cal) => Some(cal),
+            FeatureModel::Ridge { .. } => None,
+        })
+    }
+
+    fn uses_direct_pc(&self) -> bool {
+        self.pc_calibrator()
+            .is_some_and(|c| c.mode() == CalibrationMode::DirectPcProjection)
+            && !self.pc_chans.is_empty()
     }
 
     /// `[scale, PC scores...]`: the Sorrel feature vector the ridge fits use.
@@ -475,6 +514,7 @@ fn train<P: DataProvider>(
         times,
         fit,
         chans,
+        pc_chans: vec![],
         global,
         blocks,
         cov_inv,
@@ -524,22 +564,80 @@ fn train<P: DataProvider>(
     let xs: Vec<Vec<f32>> = (0..n).map(|j| u.feat(&vs[j], blk[j])).collect();
     u.scales = xs.iter().map(|x| x[0]).collect();
     let p = 1 + u.loads.len();
+    let (n_pcs, n_pc_ch) = s.cluster_index().pc_shape();
     for (kind, w) in groups {
         let (mut x, mut y, mut rows) = (vec![], vec![], 0);
-        for (j, (i, _)) in snips.iter().enumerate() {
+        let mut raw_pc_train = Vec::new();
+        let pc_chans = if matches!(kind, Kind::Pc) {
+            s.cluster_index().pc_channels(primary)
+        } else {
+            &[]
+        };
+        let can_extract_pc = matches!(kind, Kind::Pc)
+            && n_pcs > 0
+            && pc_chans.len() == n_pc_ch
+            && pc_chans.iter().all(|&ch| (ch as usize) < nc);
+        for (j, (i, snip)) in snips.iter().enumerate() {
             if let Some(r) = y_row(s, kind, id, *i).filter(|r| r.len() == *w) {
                 x.extend_from_slice(&xs[j]);
                 y.extend(r);
+                if can_extract_pc {
+                    for &ch in pc_chans {
+                        raw_pc_train.extend((0..NT).map(|k| snip[k * nc + ch as usize]));
+                    }
+                }
                 rows += 1;
             }
         }
         if rows < p + 3 {
             return None;
         }
-        let model = ridge_fit(&x, &y, rows, p, *w, 1e-4)?;
-        let r2s = ridge_r2(&model, &x, &y);
-        let r2 = r2s.iter().sum::<f32>() / r2s.len() as f32;
-        u.models.push(Ridge { model, r2 });
+        match kind {
+            Kind::Pc => {
+                let direct_basis = if can_extract_pc {
+                    let mut raw_template_pc = Vec::with_capacity(n_pc_ch * NT);
+                    for &ch in pc_chans {
+                        raw_template_pc.extend((0..NT).map(|k| mean_full[k * nc + ch as usize]));
+                    }
+                    s.provider.phy_dir().and_then(|dir| {
+                        DirectPcBasisOwned::from_kilosort_dir(
+                            dir,
+                            pc_chans,
+                            &raw_template_pc,
+                            nc,
+                            NT,
+                            n_pcs,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let raw_opt = can_extract_pc.then_some(raw_pc_train.as_slice());
+                let cal = RescuePcCalibrator::fit(
+                    direct_basis,
+                    raw_opt,
+                    NT,
+                    &[],
+                    &x,
+                    &y,
+                    rows,
+                    p,
+                    n_pcs,
+                    n_pc_ch,
+                    Some(0.5),
+                )?;
+                if cal.mode() == CalibrationMode::DirectPcProjection {
+                    u.pc_chans = pc_chans.to_vec();
+                }
+                u.models.push(FeatureModel::Pc(cal));
+            }
+            _ => {
+                let model = ridge_fit(&x, &y, rows, p, *w, 1e-4)?;
+                let r2s = ridge_r2(&model, &x, &y);
+                let r2 = r2s.iter().sum::<f32>() / r2s.len() as f32;
+                u.models.push(FeatureModel::Ridge { model, r2 });
+            }
+        }
     }
     Some(u)
 }
@@ -551,6 +649,8 @@ struct Cand {
     t: u64,
     de: f32,
     x: Vec<f32>,
+    /// Channel-major `[pc_ch, NT]` preprocessed snippet when direct PC projection is active.
+    pc_snip: Vec<f32>,
 }
 
 pub struct UnitReport {
@@ -562,6 +662,9 @@ pub struct UnitReport {
     pub isi_before: f32,
     pub isi_after: f32,
     pub min_r2: f32,
+    pub pc_calibration: &'static str,
+    pub pc_r2: Option<f32>,
+    pub mean_pc_residual_fraction: Option<f64>,
     pub note: &'static str,
     /// Hybrid recall: `[overall, low, mid, high]` amplitude tercile, and #injections.
     pub recall: Option<([f32; 4], usize)>,
@@ -903,10 +1006,16 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
                         for p in peaks {
                             let wl = p.t as usize;
                             let x = u.feat(&u.window(&buf, nc, wl), b);
+                            let pc_snip = if u.uses_direct_pc() {
+                                Unit::window_chans(&u.pc_chans, &buf, nc, wl)
+                            } else {
+                                Vec::new()
+                            };
                             real[ui].push(Cand {
                                 t: b0 as u64 + p.t,
                                 de: p.delta_e,
                                 x,
+                                pc_snip,
                             });
                         }
                     } else {
@@ -973,7 +1082,30 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
                 n,
             )
         });
-        let r2s: Vec<f32> = u.models.iter().map(|m| m.r2).collect();
+        let r2s: Vec<f32> = u.models.iter().map(FeatureModel::r2).collect();
+        let pc_cal = u.pc_calibrator();
+        let pc_calibration = pc_cal.map_or("none", |c| c.mode().as_str());
+        let pc_r2 = pc_cal.map(RescuePcCalibrator::r2);
+        let mean_pc_residual_fraction = pc_cal.and_then(|cal| {
+            if cal.mode() != CalibrationMode::DirectPcProjection {
+                return None;
+            }
+            if !kept.is_empty() {
+                let raw_pc: Vec<f32> = kept
+                    .iter()
+                    .flat_map(|c| c.pc_snip.iter().copied())
+                    .collect();
+                let x: Vec<f32> = kept.iter().flat_map(|c| c.x.iter().copied()).collect();
+                if let Some(pred) = cal.predict(Some(&raw_pc), NT, &[], &x) {
+                    if let Some(res) = pred.residual_fractions {
+                        if !res.is_empty() {
+                            return Some(res.iter().sum::<f64>() / res.len() as f64);
+                        }
+                    }
+                }
+            }
+            cal.mean_residual_fraction()
+        });
         reports.push(UnitReport {
             id: u.id.0,
             existing: u.times.len(),
@@ -991,6 +1123,9 @@ pub fn run<P: DataProvider<Label = PhyLabel>>(
                 isi_after
             },
             min_r2: r2s.iter().copied().fold(f32::INFINITY, f32::min),
+            pc_calibration,
+            pc_r2,
+            mean_pc_residual_fraction,
             note,
             recall,
         });
@@ -1031,14 +1166,16 @@ fn build_cmd<P: DataProvider<Label = PhyLabel>>(
     // preds[unit slot][group] = n x width
     let mut preds: Vec<Vec<Vec<f32>>> = vec![];
     for (slot, (ui, k)) in kept.iter().enumerate() {
+        let u = &units[*ui];
         let x: Vec<f32> = k.iter().flat_map(|c| c.x.iter().copied()).collect();
-        preds.push(
-            units[*ui]
-                .models
-                .iter()
-                .map(|m| ridge_predict(&m.model, &x))
-                .collect(),
-        );
+        let raw_pc: Option<Vec<f32>> = u
+            .uses_direct_pc()
+            .then(|| k.iter().flat_map(|c| c.pc_snip.iter().copied()).collect());
+        let mut unit_preds = Vec::with_capacity(u.models.len());
+        for m in &u.models {
+            unit_preds.push(m.predict(raw_pc.as_deref(), &x)?);
+        }
+        preds.push(unit_preds);
         rows.extend(
             k.iter()
                 .enumerate()
@@ -1122,6 +1259,9 @@ impl SessionVisitor for Rescue {
                         "theta": r.theta, "est_false_positives": r.false_positives,
                         "isi_before": r.isi_before, "isi_after": r.isi_after,
                         "min_r2": r.min_r2, "note": r.note,
+                        "pc_calibration": r.pc_calibration,
+                        "pc_r2": r.pc_r2,
+                        "mean_pc_residual_fraction": r.mean_pc_residual_fraction,
                         "hybrid": r.recall.map(|(v, n)| serde_json::json!({
                             "injected": n, "recall": v[0],
                             "recall_by_amplitude_tercile": [v[1], v[2], v[3]],

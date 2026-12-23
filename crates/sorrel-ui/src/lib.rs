@@ -20,6 +20,7 @@ pub mod lasso;
 pub mod layout;
 pub mod panzoom;
 pub mod prefs;
+pub mod profile;
 pub mod rehome_view;
 mod rerun_ui;
 pub mod selection;

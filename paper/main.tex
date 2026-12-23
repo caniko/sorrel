@@ -1,0 +1,79 @@
+% =============================================================================
+% Sorrel Manuscript — Main Compilation Root
+%
+% Dual-venue single-toggle architecture:
+%   \compactvenuefalse -> eLife (Tools & Resources) / PLOS Computational Biology
+%                         (11pt, single-column, 1.5 spacing, author-year natbib)
+%   \compactvenuetrue  -> Nature Methods / Cell Reports Methods
+%                         (10pt, two-column, compact margins, superscript natbib)
+%
+% Build via Makefile:
+%   make -C paper pdf         (eLife / PLOS Comp Bio layout -> paper/main.pdf)
+%   make -C paper compact     (Nature Methods layout -> paper/main_compact.pdf)
+%   make -C paper supplement  (Supplementary Information -> paper/supplement/supplement.pdf)
+% =============================================================================
+
+\newif\ifcompactvenue
+\compactvenuefalse % Toggle to \compactvenuetrue for Nature Methods / Cell Reports Methods
+\ifdefined\SORRELCOMPACTVENUE
+  \compactvenuetrue
+\fi
+
+\newif\ifreviewlines
+\reviewlinesfalse % Toggle to \reviewlinestrue to enable submission line numbers
+\ifdefined\SORRELREVIEWLINES
+  \reviewlinestrue
+\fi
+
+\ifcompactvenue
+  \documentclass[10pt,twocolumn,letterpaper]{article}
+\else
+  \documentclass[11pt,onecolumn,letterpaper]{article}
+\fi
+
+\input{preamble}
+
+% --- Title & Author Metadata ---
+\title{\textbf{Sorrel: A High-Performance, Provenance-Preserving Workbench for Reproducible Manual and Human--AI Co-Curation of Extracellular Electrophysiology}}
+
+\author{%
+  Can H.\ Tartanoglu\textsuperscript{1,*}\\[4pt]
+  {\small\textsuperscript{1}Independent Open-Source Researcher (\url{https://sorrel.beloda.co/})}\\
+  {\small\textit{Co-author contributors for wet-lab validation and benchmarking to be finalized per \code{CITATION.cff}}}\\
+  {\small\textsuperscript{*}Correspondence: \url{https://github.com/caniko/sorrel}}%
+}
+\date{Version 0.6.0 Manuscript Draft --- \today}
+
+\begin{document}
+
+\ifcompactvenue
+  \twocolumn[
+    \begin{@twocolumnfalse}
+      \maketitle
+      \input{sections/00_abstract}
+      \vspace{1em}
+    \end{@twocolumnfalse}
+  ]
+\else
+  \maketitle
+  \input{sections/00_abstract}
+\fi
+
+\input{sections/01_introduction}
+\input{sections/02_results_architecture_efficiency}
+\input{sections/03_results_provenance_and_mcp}
+\input{sections/04_results_coauthor_cocuration_study}
+\input{sections/05_results_recovery_and_dandi_audit}
+\input{sections/06_discussion}
+\input{sections/07_methods}
+
+\section*{Acknowledgments}
+We thank the Centre for Integrative Neuroplasticity (CINPLA) at the University of Oslo for providing Kilosort~2 tetrode recordings curated in \phytwo{} that were used during development to validate spike rescue, measure GPU versus CPU matched-filter runtime, and construct the development benchmark diagnostics. No raw recording data are distributed with \sorrel{}.
+
+\section*{Code and Data Availability}
+\sorrel{} (v0.6.0) is open-source software dual-licensed under MIT and Apache-2.0 at \url{https://github.com/caniko/sorrel} with documentation at \url{https://sorrel.beloda.co/}. Pre-built binaries target Linux (\code{x86\_64}, \code{aarch64}), macOS (Apple Silicon), and Windows (\code{x64}, \code{ARM64}), alongside \code{sorrel-py} Python bindings and Nix flake environments. Reproducible benchmark harnesses (\code{scripts/sysbench/}, \code{scripts/parity/}, \code{bench/coauthor\_study/}, and \code{.claude/skills/dandi-sorrel-review/}) and this manuscript's automated metric resolver (\code{paper/scripts/resolve\_metrics.py}) are version-controlled in the repository.
+
+\bibliographystyle{\SorrelBibStyle}
+\bibliography{references}
+
+\end{document}

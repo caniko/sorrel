@@ -35,9 +35,9 @@ use super::{
 };
 
 #[cfg(windows)]
-mod windows_job;
+use sorrel_data::rerun::windows_job;
 
-const SCRIPT: &str = include_str!("sorrel_rerun.py");
+const SCRIPT: &str = sorrel_data::rerun::RERUN_SCRIPT;
 const LOG_LIMIT: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 static CLI_CANCEL: AtomicBool = AtomicBool::new(false);

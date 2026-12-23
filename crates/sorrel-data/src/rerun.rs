@@ -5,10 +5,12 @@ use std::fs::{self, File};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::host::SessionHost;
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 pub use sorrel_compute::rerun::RerunMatchConfig;
 use sorrel_compute::rerun::{
     match_rerun_to_curated_cancellable, CellCorrespondence, CuratedSpikeEvent, RerunCoreWindow,
@@ -226,7 +228,7 @@ pub enum RerunPreflightError {
     Provenance(#[from] serde_json::Error),
 }
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct FileStamp {
     len: u64,
     modified: SystemTime,
@@ -742,6 +744,39 @@ where
     P: DataProvider + HasGeometry + ApplyPhyLabel,
     P::Label: PartialEq,
 {
+    plan_with(session, donor, config, cancel, |contacts, _| {
+        let Some(list) =
+            rehome_shortlist_cancellable(session, donor, &config.rehome_config, contacts, cancel)
+                .map_err(RerunPreflightError::Shortlist)?
+        else {
+            return Ok(None);
+        };
+        if list.pending {
+            return Err(RerunPreflightError::ShortlistPending);
+        }
+        Ok(Some(Anchors {
+            peak: list.donor_channels.first().copied(),
+            candidates: list
+                .candidates
+                .into_iter()
+                .map(|(info, _)| info.cluster)
+                .collect(),
+        }))
+    })
+}
+
+struct Anchors {
+    peak: Option<usize>,
+    candidates: Vec<ClusterId>,
+}
+
+fn plan_with<P: DataProvider + HasGeometry>(
+    session: &Session<P>,
+    donor: ClusterId,
+    config: &RerunPlanConfig,
+    cancel: &AtomicBool,
+    anchors: impl FnOnce(&[Contact], &Range<u64>) -> Result<Option<Anchors>, RerunPreflightError>,
+) -> Result<Option<RerunPlan>, RerunPreflightError> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
@@ -820,20 +855,16 @@ where
     if !verify_crop(p, pad_start..pad_end, cancel)? {
         return Ok(None);
     }
-    let Some(shortlist) =
-        rehome_shortlist_cancellable(session, donor, &config.rehome_config, &contacts, cancel)
-            .map_err(RerunPreflightError::Shortlist)?
-    else {
+    let Some(shortlist) = anchors(&contacts, &core)? else {
         return Ok(None);
     };
-    if shortlist.pending || p.pending_fetches() != 0 {
+    if p.pending_fetches() != 0 {
         return Err(RerunPreflightError::ShortlistPending);
     }
     let channels = match explicit {
         Some(specs) => specs,
         None => {
-            let channels =
-                automatic_specs(&contacts, shortlist.donor_channels.first().copied(), config)?;
+            let channels = automatic_specs(&contacts, shortlist.peak, config)?;
             validate_sorter_contacts(spec, &channels)?;
             channels
         }
@@ -855,11 +886,10 @@ where
     let donor_core_anchor_count = donor_range.len();
     extend_core_events(&mut curated, session, donor, donor_range);
     let mut candidate_anchors = Vec::with_capacity(shortlist.candidates.len());
-    for (info, _) in &shortlist.candidates {
+    for &cluster in &shortlist.candidates {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let cluster = info.cluster;
         let times = session.spike_times(cluster);
         let range = anchor_range(times, &core);
         let core_anchor_count = range.len();
@@ -890,7 +920,7 @@ where
         session,
         donor,
         &config.rehome_config,
-        shortlist.candidates.iter().map(|(info, _)| info.cluster),
+        shortlist.candidates.into_iter(),
     )
     .map_err(RerunPreflightError::Shortlist)?;
     let mut plan = RerunPlan {
@@ -1273,19 +1303,7 @@ impl RerunEvidenceReport {
         if self.plan_id != plan.plan_id || session.metrics_version() != plan.metrics_version {
             return Err("stale rerun plan or curation metrics; rerun the analysis".into());
         }
-        let trace = trace_input(&session.provider).map_err(|e| e.to_string())?;
-        let p = &plan.provenance;
-        if trace.stamp != plan.file_stamp
-            || trace.raw.path != p.raw_path
-            || trace.rate != p.sample_rate_hz
-            || trace.n_channels != p.n_raw_channels
-            || trace.n_frames < p.pad_end
-            || trace.raw.dtype.phy_name() != p.raw_dtype
-            || trace.raw.offset != p.raw_offset_bytes
-            || trace.raw.hp_filtered != p.already_highpassed
-        {
-            return Err("rerun raw recording changed after planning".into());
-        }
+        validate_recording(&session.provider, &plan.provenance, &plan.file_stamp)?;
         let unit = self
             .unit_for_candidate(dest, rerun_unit)
             .ok_or("no donor/candidate co-clustering for this rerun unit")?;
@@ -1303,7 +1321,7 @@ impl RerunEvidenceReport {
         let index = session.cluster_index();
         let live = index.global_indices(plan.donor);
         let times = index.all_spike_times();
-        let core = p.core();
+        let core = plan.provenance.core();
         if rows.is_empty()
             || !rows.windows(2).all(|p| p[0] < p[1])
             || rows.iter().any(|&row| {
@@ -1327,6 +1345,813 @@ impl RerunEvidenceReport {
             method,
         })
     }
+}
+
+pub(crate) const MAX_SECONDS: u32 = 60;
+pub(crate) const MAX_CHANNELS: usize = 16;
+pub(crate) const MAX_RADIUS_UM: u32 = 200;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 120_000;
+
+// No client-selected paths, device overrides, arbitrary parameters or
+// notmerge escape hatch. The server alone chooses the interpreter.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Crop {
+    donor: ClusterId,
+    sorter: SorterId,
+    start_s: Option<f64>,
+    duration_s: Option<u32>,
+    max_channels: Option<usize>,
+    radius_um: Option<u32>,
+    timeout_ms: Option<u64>,
+}
+
+fn validate_recording(
+    p: &impl DataProvider,
+    crop: &RerunProvenance,
+    stamp: &FileStamp,
+) -> Result<(), String> {
+    let trace = trace_input(p).map_err(|e| e.to_string())?;
+    if &trace.stamp != stamp
+        || trace.raw.path != crop.raw_path
+        || trace.rate != crop.sample_rate_hz
+        || trace.n_channels != crop.n_raw_channels
+        || trace.n_frames < crop.pad_end
+        || trace.raw.dtype.phy_name() != crop.raw_dtype
+        || trace.raw.offset != crop.raw_offset_bytes
+        || trace.raw.hp_filtered != crop.already_highpassed
+    {
+        return Err("rerun raw recording changed after planning".into());
+    }
+    Ok(())
+}
+
+// All connections share the host's session Arc. The call borrows the host
+// throughout, so its address cannot be recycled before returning the permit.
+static ACTIVE: std::sync::Mutex<BTreeSet<usize>> = std::sync::Mutex::new(BTreeSet::new());
+struct Permit(usize);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+// Core-local anchors avoid using a drifting unit's whole-recording peak.
+fn crop_anchors<P: DataProvider>(
+    s: &Session<P>,
+    donor: ClusterId,
+    contacts: &[Contact],
+    core: &Range<u64>,
+    radius: f64,
+    is_noise: impl Fn(&P::Label) -> bool,
+    cancel: &AtomicBool,
+) -> Result<Option<Anchors>, RerunPreflightError> {
+    let p = &s.provider;
+    let nc = p.n_channels() as usize;
+    let pre = (0.001 * p.sample_rate()).round() as usize;
+    let len = 2 * pre + 1;
+    if len * nc > 1_000_000 {
+        return Err(RerunPreflightError::InvalidConfig("anchor trace too large"));
+    }
+    let mut energy = vec![0f64; contacts.len()];
+    let mut peak = |id| -> Result<Option<usize>, RerunPreflightError> {
+        let train = s.spike_times(id);
+        let spikes = &train[anchor_range(train, core)];
+        let n = spikes.len().min(5);
+        if n == 0 {
+            return Ok(None);
+        }
+        energy.fill(0.);
+        for i in 0..n {
+            let t = spikes[(2 * i + 1) * spikes.len() / (2 * n)];
+            let start = t.0 - pre as u64;
+            let trace = p
+                .read_trace(SampleIndex(start), len as u32)
+                .map_err(|source| RerunPreflightError::TraceRead { start, source })?;
+            if trace.start.0 != start
+                || trace.samples.len() != len * nc
+                || trace.n_channels != p.n_channels()
+            {
+                return Err(RerunPreflightError::IncompleteTrace { start });
+            }
+            let samples = trace.samples.to_f32_centred();
+            for (e, ch) in energy.iter_mut().zip(contacts) {
+                let (lo, hi) = samples
+                    .chunks_exact(nc)
+                    .map(|row| row[ch.raw as usize])
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    });
+                if lo.is_finite() && hi.is_finite() {
+                    *e += f64::from(hi) - f64::from(lo);
+                }
+            }
+        }
+        Ok((0..energy.len())
+            .filter(|&i| energy[i] > 0.)
+            .max_by(|&a, &b| energy[a].total_cmp(&energy[b]).then(b.cmp(&a))))
+    };
+    let at = peak(donor)?.ok_or(RerunPreflightError::UnlocatedDonorShank)?;
+    let donor_contact = &contacts[at];
+    let [x, y] = donor_contact
+        .xy
+        .ok_or(RerunPreflightError::UnverifiedShank)?;
+    let mut ranked = Vec::new();
+    for c in (0..s.n_clusters()).map(ClusterId) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if c == donor || s.spike_times(c).is_empty() || s.label(c).as_ref().is_some_and(&is_noise) {
+            continue;
+        }
+        let Some(i) = peak(c)? else { continue };
+        let other = &contacts[i];
+        let [u, v] = other.xy.ok_or(RerunPreflightError::UnverifiedShank)?;
+        let distance = f64::from(x - u).hypot(f64::from(y - v));
+        if other.shank == donor_contact.shank && distance <= radius {
+            ranked.push((distance, c));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    Ok(Some(Anchors {
+        peak: Some(at),
+        candidates: ranked.into_iter().take(12).map(|(_, c)| c).collect(),
+    }))
+}
+
+/// Python sidecar script executed inside an isolated crop directory for local sorter reruns.
+pub const RERUN_SCRIPT: &str = include_str!("sorrel_rerun.py");
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows_job;
+
+// Keep the group leader unreaped until its workers have been signalled.
+// try_wait reaps the pid, making a subsequent killpg unsafe.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn supervise(
+    command: &mut std::process::Command,
+    deadline: Instant,
+) -> anyhow::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn killpg(group: i32, signal: i32) -> i32;
+        fn waitid(kind: i32, pid: u32, info: *mut std::ffi::c_void, options: i32) -> i32;
+    }
+    // P_PID, WEXITED | WNOHANG | WNOWAIT on these two ABIs.
+    #[cfg(target_os = "linux")]
+    const FLAGS: i32 = 4 | 1 | 0x01000000;
+    #[cfg(target_os = "macos")]
+    const FLAGS: i32 = 4 | 1 | 0x20;
+    let mut child = command
+        .process_group(0)
+        .spawn()
+        .context("spawn local sorter Python")?;
+    let outcome = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Err(anyhow::anyhow!("rerun_crop timed out"));
+        }
+        // SAFETY: Linux and Darwin siginfo_t fit in 256 bytes with <=8-byte
+        // alignment. Only si_signo, the leading int on both ABIs, is inspected.
+        let mut info = [0u64; 32];
+        let ptr = info.as_mut_ptr();
+        if unsafe { waitid(1, child.id(), ptr.cast(), FLAGS) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                break Err(e.into());
+            }
+        } else if unsafe { *ptr.cast::<i32>() } != 0 {
+            break Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    };
+    // SAFETY: process_group(0) reserved this positive group id. No wait
+    // above reaped the leader, even on a failed or successful exit.
+    if unsafe { killpg(child.id() as i32, 9) } != 0 {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("reap sorter")?;
+    outcome?;
+    Ok(status)
+}
+
+#[cfg(windows)]
+fn supervise(
+    command: &mut std::process::Command,
+    deadline: Instant,
+) -> anyhow::Result<std::process::ExitStatus> {
+    let (mut child, job) = windows_job::Job::spawn(command)?;
+    let result = loop {
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!("rerun_crop timed out"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => break Err(e.into()),
+        }
+    };
+    drop(job);
+    child.wait()?;
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn supervise(
+    _: &mut std::process::Command,
+    _: Instant,
+) -> anyhow::Result<std::process::ExitStatus> {
+    anyhow::bail!("no safe sorter process-tree supervision on this platform")
+}
+
+struct CropTempDir {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl CropTempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        #[cfg(not(windows))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for attempt in 0..128u32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("{prefix}{pid}-{nonce}-{seq}-{attempt}"));
+            #[cfg(windows)]
+            let created = windows_job::create_private_dir(&path);
+            #[cfg(not(windows))]
+            let created = builder.create(&path);
+            match created {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        removed: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not reserve a sorter crop directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn close(mut self) -> std::io::Result<()> {
+        self.removed = true;
+        fs::remove_dir_all(&self.path)
+    }
+}
+
+impl Drop for CropTempDir {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn run_local(
+    plan: &RerunPlan,
+    python: Option<&Path>,
+    deadline: Instant,
+) -> anyhow::Result<RerunOutputPayload> {
+    use std::process::{Command, Stdio};
+    let key = format!(
+        "SORREL_SORTER_PYTHON_{}",
+        plan.provenance.sorter.as_str().to_ascii_uppercase()
+    );
+    let python = python
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            [&key[..], "SORREL_SORTER_PYTHON", "SORREL_PYTHON"]
+                .iter()
+                .find_map(|k| std::env::var_os(k).map(PathBuf::from))
+        })
+        .with_context(|| {
+            format!("set {key} to an absolute local Python with the sorter installed")
+        })?;
+    ensure!(
+        python.is_absolute() && python.is_file(),
+        "sorter interpreter must be an absolute local file"
+    );
+    let tmp = CropTempDir::new("sorrel-crop-")?;
+    let root = tmp.path().canonicalize()?;
+    let script = root.join("sorrel_rerun.py");
+    fs::write(&script, RERUN_SCRIPT)?;
+    let input = root.join("plan.json");
+    let output = root.join("output.json");
+    fs::write(&input, serde_json::to_vec(plan)?)?;
+    let mut cmd = Command::new(python);
+    cmd.current_dir(&root)
+        .arg("-I")
+        .arg(script)
+        .arg("--plan")
+        .arg(input)
+        .arg("--out")
+        .arg(&output)
+        .arg("--work-dir")
+        .arg(root.join("sorter"))
+        .env("TMPDIR", &root)
+        .env("TEMP", &root)
+        .env("TMP", &root)
+        .env("OMP_NUM_THREADS", "1")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ensure!(
+        Instant::now() < deadline,
+        "rerun_crop timed out before sorter launch"
+    );
+    let status = supervise(&mut cmd, deadline)?;
+    ensure!(
+        status.success(),
+        "local sorter {} failed ({status}); check {key} with the sorter probe",
+        plan.provenance.sorter
+    );
+    let meta = output
+        .symlink_metadata()
+        .context("sorter produced no output.json")?;
+    ensure!(
+        meta.is_file() && meta.len() <= 8 * 1024 * 1024,
+        "expected regular sorter output up to 8 MiB"
+    );
+    let payload: RerunOutputPayload =
+        serde_json::from_slice(&fs::read(output)?).context("invalid sorter output")?;
+    ensure!(
+        payload.units.len() <= 256
+            && payload
+                .units
+                .iter()
+                .map(|u| u.crop_frames.len())
+                .sum::<usize>()
+                <= 100_000,
+        "sorter exceeded 256 units or 100000 detections; reduce duration_s"
+    );
+    tmp.close().context("remove sorter work directory")?;
+    Ok(payload)
+}
+
+pub(crate) struct Advisory {
+    plan: RerunPlan,
+    report: RerunEvidenceReport,
+    seq: u64,
+    records: u64,
+    head: Option<u64>,
+    handles: BTreeMap<String, (ClusterId, u32)>,
+}
+
+impl Advisory {
+    fn check<P: DataProvider>(&self, s: &Session<P>, seq: u64) -> anyhow::Result<()> {
+        ensure!(
+            self.seq == seq
+                && self.head == s.head()
+                && self.records == s.journal().n_records()
+                && self.plan.metrics_version == s.metrics_version(),
+            "stale rerun handle; rerun_crop on the current head"
+        );
+        Ok(())
+    }
+
+    pub fn resolve<P: DataProvider>(
+        &self,
+        s: &Session<P>,
+        seq: u64,
+        id: &str,
+    ) -> anyhow::Result<(RehomeCommitPlan, Value)> {
+        self.check(s, seq)?;
+        let &(dest, unit) = self
+            .handles
+            .get(id)
+            .context("stale rerun handle; request rerun_crop again")?;
+        let plan = self
+            .report
+            .commit_plan_for_candidate(
+                &self.plan,
+                s,
+                dest,
+                unit,
+                Method::Algo("rerun+rehome".into()),
+            )
+            .map_err(anyhow::Error::msg)?;
+        feedback(s, &plan.basis, plan.selected_global_rows.len())?;
+        let matched = self
+            .report
+            .unit_for_candidate(dest, unit)
+            .context("missing rerun unit")?;
+        let provenance = json!({"handle":id,"sorter":self.report.provenance,"unit":unit,"crop":self.plan.provenance,
+            "match":{"donor":matched.donor,"destination":matched.candidate,"contested":matched.contested_count},
+            "stamp":self.plan.file_stamp,"apply_digest":matched.apply_digest,
+            "records":self.records,"head":self.head,"seq":seq,"metrics_version":self.plan.metrics_version});
+        Ok((plan, provenance))
+    }
+
+    fn summary<P: DataProvider>(
+        &mut self,
+        s: &Session<P>,
+        seq: u64,
+        deadline: Instant,
+    ) -> anyhow::Result<Value> {
+        self.check(s, seq)?;
+        let p = &self.plan.provenance;
+        let m = &self.report.matrix;
+        let mut candidates = Vec::new();
+        let mut pairs = Vec::new();
+        let mut split_units = BTreeMap::<u32, Vec<u32>>::new();
+        for cell in &m.cells {
+            if cell.matched_count == 0 {
+                continue;
+            }
+            pairs.push(json!({"rerun_unit":cell.rerun_unit,"cluster":cell.curated_cluster,"evidence":RerunCellEvidence::from(cell)}));
+            if m.chance_shift_trials > 0 && cell.matched_count as f64 > cell.chance_p95_matches {
+                split_units
+                    .entry(cell.curated_cluster)
+                    .or_default()
+                    .push(cell.rerun_unit);
+            }
+        }
+        split_units.retain(|_, v| v.len() > 1);
+        for dest in &self.report.candidates {
+            for unit in &dest.rerun_units {
+                ensure!(
+                    Instant::now() < deadline,
+                    "rerun_crop timed out computing core metrics"
+                );
+                if !self.report.exceeds_chance(unit) {
+                    continue;
+                }
+                let rows = &unit.core_only_donor_global_rows;
+                let Some(basis) = self.plan.basis_set.basis_for(dest.cluster, rows) else {
+                    continue;
+                };
+                if feedback(s, &basis, rows.len()).is_err() {
+                    continue;
+                }
+                let id = format!("r{}.{}", self.plan.donor.0, crate::serve::random_token());
+                self.handles
+                    .insert(id.clone(), (dest.cluster, unit.rerun_unit));
+                candidates.push(json!({"candidate":id,"destination":dest.cluster,"rerun_unit":unit.rerun_unit,
+                    "rescued_core_spikes":rows.len(),"delta":core_delta(s,dest.cluster,rows,p.core())}));
+            }
+        }
+        // A reciprocal majority is unique on both sides, unlike co-clustering.
+        let one_to_one:Vec<_>=m.cells.iter().filter(|c|c.rerun_fraction>0.5 && c.curated_fraction>0.5)
+            .map(|c|json!({"rerun_unit":c.rerun_unit,"cluster":c.curated_cluster,"matched":c.matched_count})).collect();
+        Ok(
+            json!({"advisory":true,"applied":false,"sorter":p.sorter,"sorter_version":self.report.provenance.sorter_version,
+            "core":p.core(),"sample_rate_hz":p.sample_rate_hz,"channels":self.report.provenance.channel_raw_cols,
+            "one_to_one_matches":one_to_one,"overlap":pairs,"split_subclusters":split_units,"rerun_units":m.rerun_units,
+            "curated_units":m.curated_units,"contested":m.contested.len(),"candidates":candidates}),
+        )
+    }
+}
+
+pub(crate) fn feedback<P: DataProvider>(
+    s: &Session<P>,
+    basis: &crate::rehome::RehomeBasis,
+    count: usize,
+) -> anyhow::Result<()> {
+    let (donor, dest) = (basis.donor, basis.destination);
+    ensure!(
+        !basis.allow_notmerge_override,
+        "notmerge overrides are human-only"
+    );
+    ensure!(
+        count == s.spike_times(donor).len() || !s.tags(donor).iter().any(|t| t == "notsplit"),
+        "notsplit veto on donor {donor}"
+    );
+    for (a, b) in [(donor, dest), (dest, donor)] {
+        ensure!(
+            !s.tags(a).iter().any(|tag| tag
+                .strip_prefix("notmerge:")
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(b.0)),
+            "notmerge:{b} veto on {a}"
+        );
+    }
+    Ok(())
+}
+
+fn core_delta<P: DataProvider>(
+    s: &Session<P>,
+    dest: ClusterId,
+    rows: &[u32],
+    core: RerunCoreWindow,
+) -> Value {
+    let index = s.cluster_index();
+    let times = index.all_spike_times();
+    let amps = index.spike_amplitudes_global();
+    let dest_rows = index.global_indices(dest);
+    let lo = dest_rows.partition_point(|&r| times[r as usize].0 < core.core_start);
+    let hi = dest_rows.partition_point(|&r| times[r as usize].0 < core.core_end);
+    let mut merged = Vec::with_capacity(hi - lo + rows.len());
+    merged.extend_from_slice(&dest_rows[lo..hi]);
+    let stats = |ids: &[u32]| {
+        let train: Vec<_> = ids.iter().map(|&r| times[r as usize]).collect();
+        let values: Vec<_> = ids
+            .iter()
+            .filter_map(|&r| amps.get(r as usize).copied())
+            .collect();
+        let n = sorrel_compute::isi_violations(
+            &train,
+            s.refractory().fixed_samples(s.provider.sample_rate()),
+        );
+        (
+            n as i64,
+            (values.len() == ids.len()).then(|| sorrel_compute::amplitude_snr(&values)),
+        )
+    };
+    let before = stats(&merged);
+    merged.extend_from_slice(rows);
+    merged.sort_unstable_by_key(|&r| times[r as usize].0);
+    let after = stats(&merged);
+    json!({"destination_isi_violations":after.0-before.0,"destination_amplitude_snr":after.1.zip(before.1).map(|(a,b)|a-b)})
+}
+
+pub(crate) fn rerun_crop<P: DataProvider + HasGeometry + ApplyPhyLabel>(
+    host: &SessionHost<P>,
+    args: Crop,
+    python: Option<&Path>,
+    is_noise: impl Fn(&P::Label) -> bool,
+) -> anyhow::Result<(Advisory, Value)> {
+    let seconds = args.duration_s.unwrap_or(30);
+    let channels = args.max_channels.unwrap_or(MAX_CHANNELS);
+    let radius = args.radius_um.unwrap_or(MAX_RADIUS_UM);
+    let timeout = args.timeout_ms.unwrap_or(MAX_TIMEOUT_MS);
+    ensure!(
+        (10..=MAX_SECONDS).contains(&seconds),
+        "duration_s must be 10..={MAX_SECONDS}"
+    );
+    ensure!(
+        (4..=MAX_CHANNELS).contains(&channels),
+        "max_channels must be 4..={MAX_CHANNELS}"
+    );
+    ensure!(
+        (1..=MAX_RADIUS_UM).contains(&radius),
+        "radius_um must be 1..={MAX_RADIUS_UM}"
+    );
+    ensure!(
+        (1..=MAX_TIMEOUT_MS).contains(&timeout),
+        "timeout_ms must be 1..={MAX_TIMEOUT_MS}"
+    );
+    let key = std::sync::Arc::as_ptr(host.session()) as usize;
+    ensure!(
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key),
+        "rerun_crop already active on this host"
+    );
+    let _permit = Permit(key);
+    let deadline = Instant::now() + Duration::from_millis(timeout);
+    let read = || {
+        host.session()
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("session busy; retry rerun_crop after the edit"))
+    };
+    let cancel = AtomicBool::new(false);
+    let (stop, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let flag = &cancel;
+        scope.spawn(move || {
+            if rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let _stop = stop;
+        let (plan, seq, records, head) = {
+            let s = read()?;
+            ensure!(
+                s.provider.generative().is_none(),
+                "rerun_crop requires a classical local recording"
+            );
+            ensure!(
+                args.donor.0 < s.n_clusters() && !s.spike_times(args.donor).is_empty(),
+                "donor must be a live cluster"
+            );
+            let sr = s.provider.exact_sample_rate()?;
+            ensure!(
+                (1000.0..=200000.0).contains(&sr),
+                "rerun_crop requires 1–200 kHz"
+            );
+            let window_core = if let Some(start) = args.start_s {
+                ensure!(
+                    start.is_finite()
+                        && start >= 0.
+                        && (start + f64::from(seconds)) * sr <= s.provider.n_samples().0 as f64,
+                    "start_s and duration_s must fit the recording"
+                );
+                let start = (start * sr).round() as u64;
+                Some((
+                    start,
+                    start.saturating_add((f64::from(seconds) * sr).round() as u64),
+                ))
+            } else {
+                None
+            };
+            let config = RerunPlanConfig {
+                sorter: args.sorter,
+                window_core,
+                pad_sec: 5.,
+                max_channels: channels,
+                max_core_sec: seconds.into(),
+                ..Default::default()
+            };
+            let plan = plan_with(&s, args.donor, &config, &cancel, |contacts, core| {
+                crop_anchors(
+                    &s,
+                    args.donor,
+                    contacts,
+                    core,
+                    radius.into(),
+                    is_noise,
+                    &cancel,
+                )
+            })?
+            .context("rerun_crop timed out during preflight")?;
+            (
+                plan,
+                host.publication_seq(),
+                s.journal().n_records(),
+                s.head(),
+            )
+        };
+        let p = &plan.provenance;
+        let [x, y] = p.channels[0].pos_um;
+        ensure!(
+            p.channels.iter().all(|c| c.shank == p.channels[0].shank
+                && f64::from(c.pos_um[0] - x).hypot(f64::from(c.pos_um[1] - y))
+                    <= f64::from(radius)),
+            "channel crop exceeds radius_um; reduce max_channels"
+        );
+        ensure!(
+            (p.pad_end - p.pad_start) * p.channels.len() as u64 <= 64_000_000
+                && plan.curated.len() <= 100_000,
+            "crop exceeds sample or anchor budget; reduce duration_s or max_channels"
+        );
+        let payload = run_local(&plan, python, deadline)?;
+        let cfg = RerunMatchConfig::for_sample_rate(p.sample_rate_hz);
+        let report = evaluate_rerun_output_cancellable(&plan, &payload, &cfg, &cancel)
+            .map_err(anyhow::Error::msg)?
+            .context("rerun_crop timed out during matching")?;
+        let mut advisory = Advisory {
+            plan,
+            report,
+            seq,
+            records,
+            head,
+            handles: BTreeMap::new(),
+        };
+        let s = read()?;
+        let summary = advisory.summary(&s, host.publication_seq(), deadline)?;
+        ensure!(Instant::now() < deadline, "rerun_crop timed out");
+        Ok((advisory, summary))
+    })
+}
+
+/// Validate and atomically commit an already-taken `propose_rerun` proposal
+/// as a human edit. Used by both [`accept_rerun`] and the GUI's proposal
+/// acceptance path so neither can downgrade a two-unit move into a raw split.
+pub fn apply_rerun_proposal<P: DataProvider + ApplyPhyLabel>(
+    host: &SessionHost<P>,
+    p: &crate::proposals::Proposal,
+) -> anyhow::Result<crate::host::HostEvent> {
+    use crate::command::{Actor, CurationCommand};
+    use crate::proposals::{self, Outcome};
+    let result = host.apply_built(Actor::Human, |s| {
+        let a = &p.args;
+        ensure!(
+            a["action"] == "rerun_rehome" && p.outcome == Outcome::Pending,
+            "not a pending rerun proposal"
+        );
+        let plan: RehomeCommitPlan = serde_json::from_value(a["plan"].clone())?;
+        let evidence = &a["evidence"];
+        ensure!(
+            evidence["seq"] == host.publication_seq()
+                && evidence["records"] == s.journal().n_records()
+                && evidence["head"] == json!(s.head())
+                && evidence["metrics_version"] == s.metrics_version(),
+            "stale rerun proposal; rerun_crop again"
+        );
+        let source: RerunOutputProvenance = serde_json::from_value(evidence["sorter"].clone())?;
+        let crop: RerunProvenance = serde_json::from_value(evidence["crop"].clone())?;
+        let stamp = serde_json::from_value(evidence["stamp"].clone())?;
+        validate_recording(&s.provider, &crop, &stamp).map_err(anyhow::Error::msg)?;
+        let live = validate_rehome_basis(s, &plan.basis)?;
+        let times = s.cluster_index().all_spike_times();
+        let core = crop.core();
+        ensure!(
+            plan.selected_global_rows
+                .iter()
+                .all(|&row| times.get(row as usize).is_some_and(|t| core.contains(t.0))),
+            "rerun selection outside the scored core"
+        );
+        let donor = plan.basis.donor;
+        let target = plan.basis.destination;
+        let rows = &plan.selected_global_rows;
+        feedback(s, &plan.basis, rows.len())?;
+        let unit: u32 = serde_json::from_value(evidence["unit"].clone())?;
+        ensure!(
+            !rows.is_empty()
+                && rows.windows(2).all(|p| p[0] < p[1])
+                && proposals::basis_of(rows) == plan.basis.selection_basis
+                && evidence["apply_digest"] == apply_digest(&source.plan_id, target, unit, rows),
+            "invalid rerun selection"
+        );
+        let mut children = Vec::new();
+        // The standard proposal acceptance path labels human-reviewed
+        // agent edits before the split, so the child inherits the source.
+        for cluster in [donor, target] {
+            let mut tags = s.tags(cluster).to_vec();
+            tags.retain(|t| !t.starts_with("review:"));
+            for tag in [p.source.tag(), "src:human"] {
+                if !tags.iter().any(|t| t == tag) {
+                    tags.push(tag.into());
+                }
+            }
+            if tags != s.tags(cluster) {
+                children.push(CurationCommand::Tag { cluster, tags });
+            }
+        }
+        let moved = if rows == live {
+            donor
+        } else {
+            let child = ClusterId(s.n_clusters());
+            let spike_idx = local_indices(live, rows)?;
+            children.push(CurationCommand::Split {
+                cluster: donor,
+                spike_idx,
+                new_cluster: child,
+                by: Method::Algo("rerun+rehome".into()),
+            });
+            child
+        };
+        children.push(CurationCommand::Merge {
+            sources: vec![moved],
+            target,
+        });
+        Ok(Some(CurationCommand::Batch { children }))
+    });
+    result?.context("no rerun edit")
+}
+
+/// Accept a `propose_rerun` review as one checked, undoable edit. This is a
+/// human-side API, deliberately not an MCP command. A generic split acceptor
+/// cannot validate the destination or implement the second half of a move.
+pub fn accept_rerun<P: DataProvider + ApplyPhyLabel>(
+    host: &SessionHost<P>,
+    save_dir: &Path,
+    id: u64,
+) -> anyhow::Result<crate::host::HostEvent> {
+    use crate::proposals::{self, Outcome};
+    let p = host
+        .take_proposal(id)
+        .context("no pending proposal with this id")?;
+    match apply_rerun_proposal(host, &p) {
+        Ok(ev) => {
+            proposals::record_outcome(save_dir, id, Outcome::Accepted)
+                .context("rerun applied, but could not log acceptance")?;
+            Ok(ev)
+        }
+        Err(err) => {
+            host.propose(p);
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn local_indices(live: &[u32], rows: &[u32]) -> anyhow::Result<Vec<u32>> {
+    rows.iter()
+        .map(|r| {
+            live.binary_search(r)
+                .ok()
+                .map(|i| i as u32)
+                .context("stale donor spike")
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2445,5 +3270,29 @@ mod tests {
             .contains("stale"));
         drop(session);
         assert!(apply_rehome(&host, Actor::Human, &commit).is_err());
+    }
+
+    #[test]
+    fn crop_temp_dir_creates_private_dir_and_cleans_up() {
+        let first = CropTempDir::new("sorrel-crop-test-").unwrap();
+        let second = CropTempDir::new("sorrel-crop-test-").unwrap();
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().is_dir());
+        assert!(second.path().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(first.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let first_path = first.path().to_path_buf();
+        fs::write(first_path.join("plan.json"), b"{}").unwrap();
+        first.close().unwrap();
+        assert!(!first_path.exists());
+
+        let second_path = second.path().to_path_buf();
+        fs::write(second_path.join("plan.json"), b"{}").unwrap();
+        drop(second);
+        assert!(!second_path.exists());
     }
 }

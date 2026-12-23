@@ -1,0 +1,159 @@
+% !TEX root = main.tex
+% =============================================================================
+% Sorrel Manuscript — Dual-Venue Preamble
+%
+% Controlled by \ifcompactvenue (set in main.tex before \documentclass):
+%   \compactvenuefalse -> eLife (Tools & Resources) / PLOS Computational Biology
+%                         Single-column, 11pt, relaxed line spacing, author-year
+%                         citations, optional review line numbers.
+%   \compactvenuetrue  -> Nature Methods / Cell Reports Methods
+%                         Two-column, 10pt, compact margins, superscript numeric
+%                         citations, wide figure*/table* environments.
+% =============================================================================
+
+\makeatletter
+\@ifundefined{ifcompactvenue}{\newif\ifcompactvenue\compactvenuefalse}{}
+\@ifundefined{ifreviewlines}{\newif\ifreviewlines\reviewlinesfalse}{}
+\@ifundefined{ifdraftmetrics}{\newif\ifdraftmetrics\draftmetricstrue}{}
+\makeatother
+
+% --- Encoding & Fonts ---
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% --- Page Geometry & Line Spacing ---
+\ifcompactvenue
+  \usepackage[letterpaper,top=0.72in,bottom=0.78in,left=0.62in,right=0.62in,columnsep=0.22in]{geometry}
+  \usepackage{setspace}
+  \singlespacing
+\else
+  \usepackage[letterpaper,margin=1.0in]{geometry}
+  \usepackage{setspace}
+  \onehalfspacing
+\fi
+
+% --- Mathematics & Theorems ---
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{mathtools}
+
+% --- Tables, Lists, Algorithms ---
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{siunitx}
+\sisetup{
+  detect-all,
+  group-separator = {,},
+  group-minimum-digits = 4,
+  range-phrase = {--},
+  range-units = single
+}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+% --- Graphics, Colors & Vector TikZ ---
+\usepackage{graphicx}
+\usepackage[dvipsnames,svgnames,table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{
+  arrows.meta,
+  positioning,
+  shapes.geometric,
+  shapes.multipart,
+  fit,
+  backgrounds,
+  calc,
+  decorations.pathreplacing
+}
+
+% --- Sorrel Scientific Palette (Colorblind-Safe Okabe-Ito Derived) ---
+\definecolor{SorrelInk}{RGB}{18,33,54}
+\definecolor{SorrelLeaf}{RGB}{0,128,95}
+\definecolor{SorrelLeafLight}{RGB}{232,246,241}
+\definecolor{SorrelBlue}{RGB}{0,114,178}
+\definecolor{SorrelBlueLight}{RGB}{233,244,251}
+\definecolor{SorrelOrange}{RGB}{213,94,0}
+\definecolor{SorrelOrangeLight}{RGB}{254,242,232}
+\definecolor{SorrelPurple}{RGB}{128,64,136}
+\definecolor{SorrelPurpleLight}{RGB}{245,236,247}
+\definecolor{SorrelSlate}{RGB}{92,107,125}
+\definecolor{SorrelGrid}{RGB}{220,228,236}
+\definecolor{SorrelAmberBg}{RGB}{255,244,214}
+\definecolor{SorrelAmberBorder}{RGB}{186,120,0}
+\definecolor{SorrelAmberText}{RGB}{122,74,0}
+
+% --- Captions ---
+\usepackage[
+  font={small},
+  labelfont={bf,sf},
+  labelsep=period,
+  margin=4pt
+]{caption}
+\usepackage{subcaption}
+
+% --- Citations (Venue-Adaptive natbib) ---
+\ifcompactvenue
+  \usepackage[numbers,super,sort&compress]{natbib}
+  \newcommand{\SorrelBibStyle}{unsrtnat}
+\else
+  \usepackage[authoryear,round,sort&compress]{natbib}
+  \newcommand{\SorrelBibStyle}{plainnat}
+\fi
+
+% --- Line Numbers (Review Mode) ---
+\ifreviewlines
+  \usepackage{lineno}
+  \linenumbers
+\fi
+
+% --- Hyperlinks & Smart Cross-References ---
+\usepackage[
+  colorlinks=true,
+  linkcolor=SorrelBlue,
+  citecolor=SorrelBlue,
+  urlcolor=SorrelLeaf,
+  bookmarksnumbered=true,
+  pdfborder={0 0 0}
+]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+% --- Theorem Environments ---
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% --- Venue-Adaptive Wide Floats ---
+\ifcompactvenue
+  \newenvironment{venuefigure}[1][t!]{\begin{figure*}[#1]}{\end{figure*}}
+  \newenvironment{venuetable}[1][t!]{\begin{table*}[#1]}{\end{table*}}
+\else
+  \newenvironment{venuefigure}[1][t!]{\begin{figure}[#1]}{\end{figure}}
+  \newenvironment{venuetable}[1][t!]{\begin{table}[#1]}{\end{table}}
+\fi
+
+% --- Typography & Float Hygiene ---
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{2em}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+\setlist[itemize]{noitemsep,topsep=3pt,leftmargin=1.4em}
+\setlist[enumerate]{noitemsep,topsep=3pt,leftmargin=1.6em}
+
+% --- Project Macros & Metric Bindings ---
+\input{macros}
+\input{metrics_bindings}

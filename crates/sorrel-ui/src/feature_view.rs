@@ -766,7 +766,7 @@ impl Paint<'_> {
 
     /// The colour of selected point `p` under the colour mode.
     fn point_colour(&self, p: &FeaturePoint, time_range: (f32, f32)) -> Color32 {
-        let cluster = selection_colour(p.slot as usize);
+        let cluster = crate::theme::plot_colour(p.slot as usize, self.dark);
         match self.colour {
             ColourBy::Cluster => cluster,
             ColourBy::Time => ramp_colour(p.t, time_range.0, time_range.1),
@@ -871,13 +871,12 @@ fn brush_action(last: &mut BrushWant, want: BrushWant) -> BrushAction {
 /// Grey vertices per grid cell.
 type GhostVerts = Arc<Vec<Arc<Vec<ScatterVertex>>>>;
 
-/// The merge ghost's points per grid cell, grey under the selection.
+/// The merge candidate's points per grid cell, under the selection.
 #[derive(Default)]
 struct GhostCells {
     memo: FeatureMemo,
     /// `((ghost generation, set generation, dark), buffer generation, cells)`.
     built: Option<((u64, u64, bool), u64, GhostVerts)>,
-    generation: u64,
 }
 
 /// Temporal PC basis fitted on raw snippets, reused across selections.
@@ -1226,6 +1225,7 @@ pub struct FeatureInteractionSummary {
 /// Selected spikes inside the active/committed limit set.
 #[derive(Clone)]
 struct Hits {
+    hit_test_us: Option<u64>,
     generation: u64,
     selection: Vec<ClusterId>,
     limits: Vec<LimitKey>,
@@ -1848,7 +1848,12 @@ impl FeatureViewState {
     }
     /// Never carry bucket indices across a selection/reorder or a curation
     /// edit, including while the replacement feature worker is still loading.
-    fn sync_membership(&mut self, selection: &[ClusterId], version: u64, brushes: &mut Brushes) {
+    pub(crate) fn sync_membership(
+        &mut self,
+        selection: &[ClusterId],
+        version: u64,
+        brushes: &mut Brushes,
+    ) {
         let membership = (selection.to_vec(), version);
         if self.membership.as_ref() == Some(&membership) {
             return;
@@ -2147,6 +2152,24 @@ impl FeatureViewState {
     #[cfg(test)]
     pub(crate) fn set_test_lasso(&mut self) {
         self.limits.active = Lasso::new(0, vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+    }
+
+    pub(crate) fn clear_proposal(&mut self) {
+        if !self.km.previewing {
+            self.set_split_preview(None);
+        }
+    }
+
+    pub(crate) fn profile_polygon(&mut self) {
+        let Some((Ok(set), _)) = self.memo.memo.last() else {
+            return;
+        };
+        let (x, y) = set.cell_dims(1);
+        let (l, r) = set.bound(x);
+        let (b, t) = set.bound(y);
+        let mid = (l + r) * 0.5;
+        self.limits.active = Lasso::new(1, vec![[l, b], [mid, b], [mid, t], [l, t]]);
+        self.lasso_edited();
     }
 
     /// Replay the channel edits made before the first set loaded, on top of
@@ -2882,7 +2905,8 @@ pub fn feature_view<P: DataProvider>(
         (cfg, shanks)
     };
     let load_full = computed && !stored;
-    if load_full && state.split_requested {
+    let proposal = state.preview.is_some() && !state.km.previewing;
+    if load_full && (state.split_requested || proposal) {
         state.want_full = true;
     }
     // Loading every lassoed spike keeps the channels (and order) on screen.
@@ -2917,6 +2941,18 @@ pub fn feature_view<P: DataProvider>(
     };
     let basis = Arc::clone(&state.basis);
     let scalar_cache = Arc::clone(&state.scalar_cache);
+    if crate::profile::enabled() {
+        crate::profile::feature_request((
+            selection,
+            key.version,
+            key.basis,
+            key.full,
+            key.channels.as_deref(),
+            params.display_mode,
+            state.mode == ViewMode::Three,
+            state.preview_gen,
+        ));
+    }
     let job_key = key.clone();
     let bound_key = key.clone();
     let current = state.memo.ensure(key, jobs, move |s, cancel| {
@@ -3006,6 +3042,14 @@ pub fn feature_view<P: DataProvider>(
         depths,
         has_raw,
     );
+    if !state.km.previewing {
+        if let Some((c, members)) = &state.preview {
+            ui.colored_label(
+                crate::theme::candidate(theme.dark),
+                format!("Proposed split · c{} · {} spikes", c.0, members.len()),
+            );
+        }
+    }
     if params.basis != prev_basis
         || params.display_mode != prev_display_mode
         || params.same_shank_clusters != prev_same_shank
@@ -3081,12 +3125,19 @@ pub fn feature_view<P: DataProvider>(
         brushes.ghost,
         jobs,
     );
+    // A density texture cannot encode exact split membership. Temporarily
+    // show points, without changing the saved display preference.
+    let display_mode = if proposal {
+        FeatureDisplayMode::Points
+    } else {
+        params.display_mode
+    };
     prepare_density_textures(
         ui.ctx(),
         state,
         &set,
         selection.len(),
-        params.display_mode,
+        display_mode,
         dark,
         time,
         jobs,
@@ -3136,7 +3187,7 @@ pub fn feature_view<P: DataProvider>(
         windowed,
         shown,
         ghost,
-        display_mode: params.display_mode,
+        display_mode,
     };
     let mut nav = NavInput::default();
     match state.mode {
@@ -3147,7 +3198,37 @@ pub fn feature_view<P: DataProvider>(
             let compact = ui.available_width() < 480.0;
             show_3d(ui, &c, state, compact, brushes, depths);
         }
-        ViewMode::Two => two_d(ui, &c, state, &mut nav, wide),
+        ViewMode::Two => {
+            two_d(ui, &c, state, &mut nav, wide);
+            if crate::profile::enabled()
+                && !set.incomplete
+                && state.base_cells.as_ref().is_some_and(|(key, ..)| {
+                    *key == (set.generation, paint.key(), state.preview_gen)
+                })
+            {
+                let density = c.display_mode != FeatureDisplayMode::Points;
+                if !density
+                    || state
+                        .density_tex_key
+                        .as_ref()
+                        .is_some_and(|k| k.set_gen == set.generation && k.mode == c.display_mode)
+                {
+                    let active = c.base_cells.iter().map(|[_, selected]| selected.len());
+                    let panels = active.clone().filter(|&n| n != 0).count();
+                    let points = if density {
+                        set.local_rows.iter().map(Vec::len).sum()
+                    } else {
+                        active.max().unwrap_or_default()
+                    };
+                    crate::profile::scatter(
+                        points,
+                        panels,
+                        set.basis.label(),
+                        c.display_mode == FeatureDisplayMode::Contours,
+                    );
+                }
+            }
+        }
     }
     // Navigation settles after the whole frame was drawn: every projection
     // above used one transform, and the next frame shows the new one.
@@ -3220,7 +3301,7 @@ fn take_ready_split(
     None
 }
 
-/// The merge ghost's grey points, once its features are in (`brushes.ghost`
+/// The merge ghost's candidate points, once its features are in (`brushes.ghost`
 /// names a cluster that is not selected).
 fn ghost_cells<P: DataProvider>(
     state: &mut FeatureViewState,
@@ -3252,12 +3333,8 @@ fn ghost_cells<P: DataProvider>(
     })?;
     let built_key = (loaded.generation, set.generation, dark);
     if !matches!(&state.ghost.built, Some((k, ..)) if *k == built_key) {
-        // Weak grey at half alpha.
-        let grey = if dark {
-            pack_rgba(190, 190, 190, 128)
-        } else {
-            pack_rgba(110, 110, 110, 128)
-        };
+        let candidate = crate::theme::candidate(dark);
+        let ghost_color = pack_rgba(candidate.r(), candidate.g(), candidate.b(), 210);
         // Only the candidate itself: the loaded set also carries the other
         // spikes as background, which the background layer already draws.
         let mut order = display_order(&loaded, N_DISPLAY, false, &|_| false);
@@ -3277,15 +3354,16 @@ fn ghost_cells<P: DataProvider>(
                             let (x, y) = (loaded.value(i, dx), loaded.value(i, dy));
                             (x.is_finite() && y.is_finite()).then_some(ScatterVertex {
                                 pos: [x, y],
-                                color: grey,
+                                color: ghost_color,
                             })
                         })
                         .collect(),
                 )
             })
             .collect();
-        state.ghost.generation += 1;
-        state.ghost.built = Some((built_key, state.ghost.generation, Arc::new(cells)));
+        // The wgpu slot outlives membership changes and its GhostCells memo.
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        state.ghost.built = Some((built_key, generation, Arc::new(cells)));
     }
     state
         .ghost
@@ -3409,7 +3487,7 @@ fn current_base_cells<'a>(
     set: &FeatureSet,
 ) -> Option<(u64, &'a CellBuild)> {
     let (key, generation, built) = state.base_cells.as_ref()?;
-    (key.0 == set.generation).then_some((*generation, built.as_ref()))
+    (key.0 == set.generation && key.2 == state.preview_gen).then_some((*generation, built.as_ref()))
 }
 
 fn ensure_base_cells<P: DataProvider>(
@@ -3630,6 +3708,9 @@ fn show_3d<P: DataProvider>(
     let overlay = Overlay {
         focus: c.set.cell_dims(state.focus),
         km_part: c.coll.as_ref().map(|k| &k.fit.parts[k.part][..]),
+        proposal: state.preview.as_ref().and_then(|(cluster, ids)| {
+            (!state.km.previewing && c.selection == [*cluster]).then_some((state.preview_gen, ids))
+        }),
         limits,
         km_parts: c.fit.as_ref().map(|f| &f.parts[..]),
         brushed: c.brushed_overlay.as_ref().map(|o| &o.set),
@@ -4350,18 +4431,33 @@ fn draw_cell<P: DataProvider>(
         }
         return;
     }
-    painter.with_clip_rect(strip).text(
-        strip.left_center() + egui::vec2(2.0 * scale, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format!("{} × {}", grid_axis_label(dx), grid_axis_label(dy)),
-        egui::FontId::proportional(11.0 * scale),
-        theme.caption,
-    );
+    let axis = |dim| match dim {
+        Dim::Time => "t (s)".to_owned(),
+        _ => grid_axis_label(dim),
+    };
+    let unit = match dy {
+        Dim::Scalar { .. } if c.session.provider.generative().is_some() => " µV",
+        Dim::Scalar { .. } => " a.u.",
+        _ => "",
+    };
+    let font = egui::FontId::proportional(11.0 * scale);
+    let caption = format!("{} × {}{unit}", axis(dx), axis(dy));
+    let mut g = painter.layout_no_wrap(caption, font.clone(), theme.text);
+    if g.size().x + 3.0 * scale > strip.width() {
+        g = painter.layout_no_wrap(format!("{}×{}", axis(dx), axis(dy)), font, theme.text);
+    }
+    if g.size().x + 2.0 * scale <= strip.width() && g.size().y <= strip.height() {
+        let at = strip.left_center() + egui::vec2(2.0 * scale, -g.size().y * 0.5);
+        painter.galley(at, g, theme.text);
+    }
     let caption = strip.intersect(viewport);
     if caption.is_positive() {
         let mut description = format!("{} × {}", dim_label(dx, set), dim_label(dy, set));
         if let Some((g, ..)) = &c.ghost {
-            description.push_str(&format!("\nc{} (ghost): the merge candidate, in grey", g.0));
+            description.push_str(&format!(
+                "\nc{} (ghost): the merge candidate, in magenta",
+                g.0
+            ));
         }
         if c.display_mode != FeatureDisplayMode::Points && set.computed && !set.full {
             description.push_str("\nDensity computed from preview subsample");
@@ -4390,13 +4486,22 @@ fn draw_cell<P: DataProvider>(
     let density_tex = (c.display_mode != FeatureDisplayMode::Points)
         .then(|| state.density_textures.get(cell).and_then(Option::as_ref))
         .flatten();
-    // Background first (1 px, faint), the merge ghost (grey, a little
+    // Background first (1 px, faint), the merge ghost (magenta, a little
     // smaller), the selection (scatter points or density/contour texture)
     // and the brushed spikes (ink) ALWAYS on top.
     if let Some(gpu) = scatter_viewport(rect, viewport, x, y) {
         let ghost = c.ghost.as_ref().map(|(_, gen, cells)| (&cells[cell], *gen));
         let draw_scatter =
             |layer: &str, vertices: &Arc<Vec<ScatterVertex>>, generation: u64, radius: f32| {
+                if crate::profile::software() {
+                    crate::profile::dots(
+                        &painter,
+                        gpu.rect,
+                        radius * scale,
+                        vertices.iter().map(|v| (to_screen(v.pos), v.color)),
+                    );
+                    return;
+                }
                 painter.add(eframe::egui_wgpu::Callback::new_paint_callback(
                     gpu.rect,
                     ScatterCallback {
@@ -4499,13 +4604,20 @@ fn draw_cell<P: DataProvider>(
         );
     }
     if let Some((g, ..)) = &c.ghost {
-        painter.text(
-            rect.left_top() + egui::vec2(4.0, 4.0) * scale,
-            egui::Align2::LEFT_TOP,
+        let ink = crate::theme::candidate(theme.dark);
+        let label = painter.layout_no_wrap(
             format!("c{} (ghost)", g.0),
-            egui::FontId::proportional(10.0 * scale),
-            theme.caption,
+            egui::FontId::proportional(11.0 * scale),
+            ink,
         );
+        let backing = Rect::from_min_size(
+            rect.min + egui::vec2(2.0, 2.0) * scale,
+            label.size() + egui::vec2(4.0, 2.0),
+        );
+        if rect.contains_rect(backing) {
+            painter.rect_filled(backing, 2.0, theme.plot_bg);
+            painter.galley(backing.min + egui::vec2(2.0, 1.0), label, ink);
+        }
     }
     if cell == state.focus {
         painter.rect_stroke(
@@ -5215,6 +5327,10 @@ fn kmeans_update<P: DataProvider>(
     anchor: ClusterId,
     jobs: &JobCtx<Session<P>>,
 ) {
+    if state.preview.is_some() && !state.km.previewing {
+        state.km.requested = false;
+        return;
+    }
     // A previewed part is refitted on a new set (computed PCs: the full one)
     // so the brush and the split keep naming the part's members.
     if !(state.km.requested || state.km.auto_run || state.km.previewing) {
@@ -5346,6 +5462,9 @@ fn kmeans_row<P: DataProvider>(
 
 /// Lasso the fit's part `state.km.part` and highlight its exact members.
 fn apply_part(state: &mut FeatureViewState, set: &FeatureSet, fit: &KmFit, anchor: ClusterId) {
+    if state.preview.is_some() && !state.km.previewing {
+        return;
+    }
     let part = state.km.part.min(fit.parts.len() - 1);
     state.limits.active = fit.lassos[part].clone();
     state.limits.active_op = LimitOp::Include;
@@ -5416,6 +5535,7 @@ fn ensure_lasso_hits<P: DataProvider>(
     };
     let eval_limits = state.computed_limit_set();
     let active_axes = state.computed_active_axes(set);
+    let profile = crate::profile::enabled();
     if set.points.len() < 4096 {
         state.hit_jobs.cancel();
         state.hits = Some(compute_lasso_hits(
@@ -5424,6 +5544,7 @@ fn ensure_lasso_hits<P: DataProvider>(
             &eval_limits,
             active_axes,
             &AtomicBool::new(false),
+            profile,
         ));
     } else {
         let owned_set = Arc::clone(set);
@@ -5437,10 +5558,20 @@ fn ensure_lasso_hits<P: DataProvider>(
                     &eval_limits,
                     active_axes,
                     cancel,
+                    profile,
                 ))
             })
         {
             state.hits = Some((**hits).clone());
+        } else {
+            return;
+        }
+    }
+    if profile {
+        if let Some(hits) = &state.hits {
+            if let Some(us) = hits.hit_test_us {
+                crate::profile::lasso(us, set.local_rows.iter().map(Vec::len).sum(), hits.n);
+            }
         }
     }
 }
@@ -5451,7 +5582,9 @@ fn compute_lasso_hits(
     limits: &LimitSet,
     active_axes: Option<(AxisId, AxisId)>,
     cancel: &AtomicBool,
+    profile: bool,
 ) -> Hits {
+    let start = profile.then(std::time::Instant::now);
     let mut per: Vec<Vec<u32>> = vec![Vec::new(); key.selection.len()];
     for (i, p) in set.points.iter().enumerate() {
         if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
@@ -5464,6 +5597,7 @@ fn compute_lasso_hits(
         }
     }
     Hits {
+        hit_test_us: start.map(|t| t.elapsed().as_micros() as u64),
         generation: key.generation,
         selection: key.selection.clone(),
         limits: key.limits.clone(),
@@ -5506,6 +5640,7 @@ fn lasso_hits_cached<'a>(
             &eval_limits,
             active_axes,
             &AtomicBool::new(false),
+            false,
         ));
     }
     state.hits.as_ref().expect("just filled")
@@ -5671,7 +5806,7 @@ fn layer_vertices_cancellable(
         pack_rgba(190, 190, 190, 128)
     };
     // The proposed split is independent of the global spike brush.
-    let ink = if dark { [255, 255, 255] } else { [20, 20, 20] };
+    let ink = crate::theme::candidate(dark).to_array();
     // `order` is sorted background-first, so a stable partition keeps the
     // previewed split last within the selection.
     let layer = |which: usize| {
@@ -5709,7 +5844,7 @@ fn layer_vertices_cancellable(
                             };
                             return Some(ScatterVertex { pos: [x, y], color });
                         }
-                        _ if previewed(i) => (ink, 240.0),
+                        _ if previewed(i) => ([ink[0], ink[1], ink[2]], 255.0),
                         _ => {
                             let c = paint.point_colour(p, set.time_range);
                             ([c.r(), c.g(), c.b()], 255.0)
@@ -5902,7 +6037,7 @@ fn density_cell_image(
                 for (slot, norm) in norms.iter().enumerate() {
                     let t = norm[idx];
                     if t > 1e-4 {
-                        let c = selection_colour(slot);
+                        let c = crate::theme::plot_colour(slot, dark);
                         sr += c.r() as f32 * t;
                         sg += c.g() as f32 * t;
                         sb += c.b() as f32 * t;
@@ -5959,7 +6094,7 @@ fn density_cell_image(
                             viridis((level * 0.75).min(1.0))
                         }
                     } else {
-                        selection_colour(slot)
+                        crate::theme::plot_colour(slot, dark)
                     };
                     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 245)
                 }
@@ -7992,6 +8127,21 @@ mod tests {
         assert!(
             fit_kmeans(&set, 7, None).is_none(),
             "no points for that slot"
+        );
+    }
+
+    #[test]
+    fn automatic_fit_cannot_replace_a_read_only_proposal() {
+        let set = two_blobs();
+        let fit = fit_kmeans(&set, 0, Some(2)).unwrap();
+        let mut state = FeatureViewState::default();
+        state.km.auto_run = true;
+        state.set_split_preview(Some((ClusterId(0), vec![3, 11])));
+        apply_part(&mut state, &set, &fit, ClusterId(0));
+        assert!(!state.can_split());
+        assert_eq!(
+            state.preview,
+            Some((ClusterId(0), [3, 11].into_iter().collect()))
         );
     }
 
@@ -10167,7 +10317,7 @@ mod tests {
             "zero-density pixel must stay transparent"
         );
 
-        // Multi-slot -> tinted with selection_colour(slot).
+        // Multi-slot density uses the same slot colours as the points.
         let mut s0 = vec![0.0f32; res * res];
         let mut s1 = vec![0.0f32; res * res];
         s0[3 * res + 3] = 400.0;
@@ -10175,8 +10325,8 @@ mod tests {
         let img_multi = density_cell_image(&[s0, s1], res, FeatureDisplayMode::Density, true);
         let p0 = img_multi.pixels[3 * res + 3];
         let p1 = img_multi.pixels[12 * res + 12];
-        let c0 = selection_colour(0);
-        let c1 = selection_colour(1);
+        let c0 = crate::theme::plot_colour(0, true);
+        let c1 = crate::theme::plot_colour(1, true);
         assert_eq!(
             p0,
             Color32::from_rgba_unmultiplied(c0.r(), c0.g(), c0.b(), p0.a())
@@ -10336,6 +10486,7 @@ mod tests {
             &limits,
             active_axes,
             &AtomicBool::new(false),
+            false,
         );
         assert_eq!(hits.n, 1, "only selected spike may be hit by lasso");
         assert_eq!(hits.all, vec![(ClusterId(0), vec![0])]);

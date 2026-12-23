@@ -296,6 +296,19 @@ URL: a bare storage prefix doesn't provide the required object list. The same
 NWBs and series that local readers refuse are refused remotely. Default builds
 and release binaries include DANDI streaming.
 
+Streaming throughput depends strongly on upstream chunk layout: well-chunked
+NWB-Zarr v2 stores and time-chunked HDF5 assets stream small trace windows with
+low byte amplification, whereas channel-chunked or wide-chunk multi-GB remote
+HDF5 assets incur high byte amplification and chunk fanout. Large contiguous
+(unchunked ≥ 2 GiB) remote HDF5 datasets have 0 chunks / 1× calculated
+amplification and prefetch requested byte ranges, but trip an independent size
+threshold (`large_contiguous`). When `--nwb-series` is not specified, Sorrel
+inspects the HDF5 layout (`remote_hdf5_layout`) and automatically defers
+high-cost or large contiguous remote traces so units, spike times, and local
+curation journals open immediately; pass `--nwb-series <series>` to force
+streaming or `--nwb-series none` to skip it. See
+[DANDI remote streaming performance](backends.md#dandi-remote-streaming-performance).
+
 Sessions with DANDI inputs always open fresh without reusing a tab or session
 host. A session can't combine two distinct draft assets; this also applies to
 DANDI asset-ID download URLs without a version.
@@ -499,12 +512,25 @@ vice versa:
 
 ```python
 import sorrel
-s = sorrel.Session.open("my_run/phy")        # or a SortingAnalyzer binary_folder
+
+s = sorrel.open_sorting_analyzer("my_run/sorting_analyzer")  # or a SortingAnalyzer object
+# Or for phy/Kilosort: s = sorrel.Session.open("my_run/phy")
 s.qc()                                       # list of dicts, cluster_qc.tsv columns
 s.suggest()                                  # {"merges": [...], "splits": [...]}
 s.set_label(3, "good"); s.merge([4, 5], 6)   # journaled, undoable
 new = s.split(0, [1, 7, 9])                  # local spike indices → new cluster id
+doc = sorrel.export_curation_json(s)         # SpikeInterface curation document
 s.save()                                     # phy files + curation.json
+```
+
+To apply a Sorrel session or journal directly back onto a SpikeInterface
+`Sorting` or `SortingAnalyzer`, or write curated units to an `NWBFile`, pass
+the open `Session` directly (or release `del s` first so a path-based call can
+acquire the single-writer journal lock):
+
+```python
+curated = sorrel.apply_sorrel_journal_to_sorting(analyzer, s)
+units = sorrel.export_nwb_units(s, nwbfile, starting_time=0.0)
 ```
 
 **GUI launcher** — subprocesses the `sorrel` binary (egui needs the main
@@ -517,19 +543,20 @@ result_dir = sorrel.open_analyzer(sorting_analyzer)
 
 The directory it returns keeps the curation journal and, once you save
 in the GUI, `curation.json`; round-trip into SpikeInterface with
-`sc.apply_curation(analyzer, sorrel.read_curation(result_dir))`. The
+`sorrel.apply_sorrel_journal_to_sorting(analyzer, result_dir)` (or
+`sc.apply_curation(analyzer, sorrel.read_curation(result_dir))`). The
 temporary directory is kept by default so that file survives; pass
 `keep_temp=False` to discard it.
 
 ## Backend detection
 
-`sorrel open <DIR>` walks a small detector list:
-
-1. If `spike_times.npy` + `spike_clusters.npy` are present → phy/Kilosort.
-2. Else if `recording.json` + `sorting/` are present → SortingAnalyzer.
-3. Else fail with a helpful message.
-
-Override with `--backend kilosort|sorting-analyzer`.
+`sorrel open <PATH>` auto-detects remote DANDI/HTTPS NWB locators, Neuralynx
+`.ntt` files, NWB HDF5/Zarr, legacy MATLAB `rez.mat`, phy/Kilosort directories,
+SpikeInterface `SortingAnalyzer` (`binary_folder`), and Janus
+`janus-bundle/v1` directories. Override with `--backend kilosort |
+sorting-analyzer | janus | neuralynx | nwb | rez`. See
+[Backends & Inputs](backends.md#backend-detection) for the exact precedence
+order.
 
 [SpikeInterface]: https://spikeinterface.readthedocs.io
 [probeinterface]: https://github.com/SpikeInterface/probeinterface

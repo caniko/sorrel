@@ -57,19 +57,22 @@ makes gets the origin `Sorrel[LLM:<name>]`.
 
 ## Tools
 
-| Tool                                                                                                                              | What it does                                                                                                                                                                                      |
-| --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `brief`                                                                                                                           | Read the session as compact text. Level 1: header and flagged units. Level 2 (or `clusters`): one card per unit. Level 3: relations (merge components `m<k>`, split candidates `s<cluster>.<k>`). |
-| `eval`                                                                                                                            | Counterfactual of a merge (`merge` ids) or a handle (`candidate`), without applying it.                                                                                                           |
-| `probe`                                                                                                                           | Closed-grammar computations for hypotheses the brief did not anticipate (`acg`, `ccg`, `compare`, `window`, `split`, `eval`). One compact answer per query; no arbitrary code.                    |
-| `rules_eval`                                                                                                                      | Run a threshold rule set (TOML) on every unit. Returns label counts, margin units and disagreements with the auto classifiers.                                                                    |
-| `rules_apply`                                                                                                                     | Apply the rule set as relabels in one undo step. Remembered in `.sorrel/review_rules.toml`.                                                                                                       |
-| `decide`                                                                                                                          | Many decisions in one call: `[target, action, confidence, reasons]`. One undo step under **Direct**, one proposal per item under **Propose**.                                                     |
-| `list_clusters` (TSV), `metrics` (one row, JSON), `suggest`, `evidence`, `attention_queue`, `split_proposals`, `merge_candidates` | Read the session. Each points at the brief for the compact form.                                                                                                                                  |
-| `relabel`, `merge`, `split`                                                                                                       | Edit one thing. Journaled and undoable; queued as a proposal instead under **Propose**. `split` takes a handle.                                                                                   |
-| `tag`, `undo`, `save`, `export_phy`                                                                                               | Retag a cluster, undo the last edit, save, export a phy directory. Refused under **Propose**.                                                                                                     |
-| `propose`                                                                                                                         | Queue one relabel, merge, split or accept for a human, with a confidence and up to three reasons.                                                                                                 |
-| `select`, `selection`                                                                                                             | Move the human's selection in the GUI, or read it. These need the GUI.                                                                                                                            |
+| Tool                                                                                                                                                   | What it does                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `brief`                                                                                                                                                | Read the session as compact text. Level 1: header and flagged units. Level 2 (or `clusters`): one card per unit. Level 3: relations (merge components `m<k>`, split candidates `s<cluster>.<k>`). |
+| `eval`                                                                                                                                                 | Counterfactual of a merge (`merge` ids) or a handle (`candidate`), without applying it.                                                                                                           |
+| `probe`                                                                                                                                                | Closed-grammar computations for hypotheses the brief did not anticipate (`acg`, `ccg`, `compare`, `window`, `split`, `eval`). One compact answer per query; no arbitrary code.                    |
+| `rules_eval`                                                                                                                                           | Run a threshold rule set (TOML) on every unit. Returns label counts, margin units and disagreements with the auto classifiers.                                                                    |
+| `rules_apply`                                                                                                                                          | Apply the rule set as relabels in one undo step. Remembered in `.sorrel/review_rules.toml`.                                                                                                       |
+| `decide`                                                                                                                                               | Many decisions in one call: `[target, action, confidence, reasons]`. One undo step under **Direct**, one proposal per item under **Propose**.                                                     |
+| `list_clusters` (TSV), `metrics` (one row, JSON), `suggest`, `evidence`, `attention_queue`, `split_proposals`, `merge_candidates`, `rehome_candidates` | Read the session (including donor-scoped re-home shortlists). Each points at the brief for the compact form.                                                                                      |
+| `refractory`                                                                                                                                           | Read or update session refractory window / sweep parameters (`fixed_ms`, `sweep_min_ms`, `sweep_max_ms`, `sweep_step_ms`).                                                                        |
+| `relabel`, `merge`, `split`                                                                                                                            | Edit one thing. Journaled and undoable; queued as a proposal instead under **Propose** (`AgentPolicy::ProposeOnly`). `split` takes a handle.                                                      |
+| `apply_rehome`                                                                                                                                         | Commit a donor-scoped fragment re-home (`Merge` or atomic `Batch([Split, Merge])`). Refused under **Propose** (`AgentPolicy::ProposeOnly`).                                                       |
+| `remove_duplicates`, `tag`, `undo`, `save`, `export_phy`                                                                                               | Drop duplicate spikes, retag a cluster, undo the last edit, save, or export a phy directory. Refused under **Propose** (`AgentPolicy::ProposeOnly`).                                              |
+| `propose`                                                                                                                                              | Queue one relabel, merge, split or accept for a human, with a confidence and up to three reasons.                                                                                                 |
+| `select`, `selection`                                                                                                                                  | Move the human's selection in the GUI, or read it. These need the GUI.                                                                                                                            |
+| Janus bundle tools (`components`, `alternatives`, `events`, `notes`, `pending`, `suggest`, `save_journal`, `undo`, `redo`, `apply_command`)            | Available on `janus-bundle/v1` sessions. Mutating calls (`save_journal`, `undo`, `redo`, `apply_command`) are refused under **Propose** (`AgentPolicy::ProposeOnly`).                             |
 
 `render` and `features` are gone. They returned SVG coordinates and raw PC
 samples, which a model cannot read. The brief carries the numbers instead:
@@ -81,8 +84,9 @@ still writes the SVGs.
 `brief` level 3 and `suggest` name every merge component `m<k>` and every
 split candidate `s<cluster>.<k>`. Pass the handle as `candidate` to
 `split`, `propose` and `eval`, or as the target in `decide`. A handle
-records the spikes of the clusters it names and is refused as stale once any
-of them changed. Tools never return spike indices.
+of them changed. Brief, split, merge, and probe tools never return spike
+indices; `rehome_candidates` returns opaque `selected_global_rows` indices
+solely to bind exact donor rows when passed back to `apply_rehome`.
 
 ### `decide`
 
@@ -204,8 +208,12 @@ While the GUI serves agents, the top bar shows an agent strip:
 - **N to review**, which opens the Proposals pane;
 - **Direct | Propose**.
 
-Under **Direct** (the default), `relabel`, `merge` and `split` apply at once.
-Under **Propose**, they only queue a proposal. `propose` always queues.
+Under **Direct** (`AgentPolicy::Direct`, the default), `relabel`, `merge`, `split`,
+`decide`, `rules_apply`, and `apply_rehome` apply at once.
+Under **Propose** (`AgentPolicy::ProposeOnly`), `relabel`, `merge`, `split`,
+`decide`, and `rules_apply` queue reviewable proposals instead of mutating the
+journal, while `apply_rehome`, `remove_duplicates`, `tag`, `undo`, `save`,
+`export_phy`, and Janus bundle mutations are refused. `propose` always queues.
 
 ## What you see when an agent edits
 

@@ -33,6 +33,7 @@ use sorrel_ui::{OpenRequest, Opened, Opener, Shell, SorrelApp, Tab};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+mod audit;
 #[cfg(feature = "dev")]
 mod dev;
 #[cfg(feature = "hdf5")]
@@ -463,6 +464,27 @@ enum Client {
 // Parsed once at startup; boxing OpenArgs would buy nothing.
 #[allow(clippy::large_enum_variant)]
 enum JournalCmd {
+    /// Summarize active curation and the entire branching history
+    Stats {
+        /// Recording, sorting directory, or its adjacent v3 journal
+        session_path: PathBuf,
+        /// Maximum time credited between consecutive edits
+        #[arg(long, default_value_t = sorrel_data::telemetry::DEFAULT_IDLE_CAP_MS / 1000)]
+        idle_cap_secs: u64,
+        #[arg(long, value_enum, default_value_t = audit::Format::Text)]
+        format: audit::Format,
+        /// Write a new file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Write a versioned JSON provenance card after checking replay and spike assignments
+    AuditCard {
+        /// Recording, sorting directory, or its adjacent v3 journal
+        session_path: PathBuf,
+        /// New output file
+        #[arg(long, value_name = "FILE", default_value = "curation_audit.json")]
+        out: PathBuf,
+    },
     /// Validate and print committed records, oldest first (bundles also validate replay)
     Dump {
         /// Sorrel journal file, Janus bundle directory or v1 .jsonl journal
@@ -4047,6 +4069,12 @@ fn main() -> Result<()> {
             },
         ),
         Some(Cmd::Journal {
+            action: JournalCmd::Stats { session_path, idle_cap_secs, format, out },
+        }) => audit::run(session_path, idle_cap_secs, Some(format), out),
+        Some(Cmd::Journal {
+            action: JournalCmd::AuditCard { session_path, out },
+        }) => audit::run(session_path, sorrel_data::telemetry::DEFAULT_IDLE_CAP_MS / 1000, None, Some(out)),
+        Some(Cmd::Journal {
             action: JournalCmd::Dump { path, json },
         }) => journal_dump(&path, json),
         Some(Cmd::Journal {
@@ -4612,6 +4640,88 @@ mod tests {
             root: Some(path),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn journal_audits_are_read_only_and_refuse_partial_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = ntt_fixture(dir.path(), "TT1.ntt")?;
+        let root = open.root();
+        let provider = NttProvider::open(root)?;
+        let path = dir.path().join("TT1.ntt.sorrel.journal");
+        let mut journal = Journal::open_or_create(
+            &path,
+            baseline_hash(&provider.identity_bytes()),
+            provider.n_clusters(),
+        )?;
+        for id in 0..2u64 {
+            journal.append(&sorrel_data::Record::Node {
+                id,
+                parent: id.checked_sub(1),
+                actor: sorrel_data::Actor::Human,
+                ts_ms: id * 20_000,
+                cmd: sorrel_data::CurationCommand::Relabel {
+                    cluster: sorrel_io::ClusterId(0),
+                    op: sorrel_data::PhyLabelOp::SetGood,
+                },
+            })?;
+        }
+        let before = std::fs::read(&path)?;
+        for (name, marker) in [
+            ("text", "Active / all edits: 2 / 2"),
+            ("markdown", "| Active / all edits | 2 / 2 |"),
+            ("latex", r"\begin{tabular}"),
+            ("json", "\"active_ms\": 7000"),
+        ] {
+            let output = dir.path().join(name);
+            let Some(Cmd::Journal {
+                action:
+                    JournalCmd::Stats {
+                        session_path,
+                        idle_cap_secs,
+                        format,
+                        out,
+                    },
+            }) = parse(&[
+                "journal",
+                "stats",
+                root.to_str().unwrap(),
+                "--format",
+                name,
+                "--idle-cap-secs",
+                "7",
+                "--out",
+                output.to_str().unwrap(),
+            ])?
+            .cmd
+            else {
+                panic!("expected journal stats")
+            };
+            audit::run(session_path, idle_cap_secs, Some(format), out)?;
+            assert!(std::fs::read_to_string(output)?.contains(marker));
+        }
+        let Some(Cmd::Journal {
+            action: JournalCmd::AuditCard { session_path, out },
+        }) = parse(&["journal", "audit-card", path.to_str().unwrap()])?.cmd
+        else {
+            panic!("expected journal audit-card");
+        };
+        assert_eq!(out, Path::new("curation_audit.json"));
+        let output = dir.path().join(out);
+        audit::run(session_path, 180, None, Some(output.clone()))?;
+        let card: serde_json::Value = serde_json::from_slice(&std::fs::read(output)?)?;
+        assert_eq!(card["telemetry"]["active_path"]["active_ms"], 20_000);
+        assert_eq!(card["dataset"]["final_spikes"], 3);
+        assert_eq!(std::fs::read(&path)?, before);
+        drop(journal);
+        let mut torn = before;
+        torn.push(1);
+        std::fs::write(&path, &torn)?;
+        let out = dir.path().join("bad.json");
+        assert!(audit::run(root.to_owned(), 180, None, Some(out.clone())).is_err());
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(path)?, torn);
+        Ok(())
     }
 
     #[test]

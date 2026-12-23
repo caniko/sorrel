@@ -63,6 +63,98 @@ impl RefractoryExposure<'_> {
     }
 }
 
+/// SpikeInterface's unbounded linear Hill ratio and Bombcell's quadratic
+/// solution. Both use the same adjacent-ISI count and recorded duration.
+#[derive(Clone, Copy, Debug)]
+pub struct HillEstimate {
+    pub violations: usize,
+    pub ratio: f64,
+    pub quadratic: f64,
+}
+
+/// `t_c` is the sorter's assumed dead time, not a second filter on the
+/// observed ISIs: like SI, count even duplicates below `t_r`. Use
+/// `SpikeSegments::exposure` to exclude boundaries between recordings.
+/// All times and durations are in samples. No estimate without two spikes,
+/// positive exposure and `t_r > t_c`.
+pub fn hill_estimate<'a>(
+    times: &[SampleIndex],
+    exposure: impl Into<RefractoryExposure<'a>>,
+    t_r: u64,
+    t_c: u64,
+) -> Option<HillEstimate> {
+    let exposure = exposure.into();
+    if times.len() < 2 || exposure.samples == 0 || t_r <= t_c {
+        return None;
+    }
+    let violations = exposure.segments.isi_violations(times, t_r);
+    let ratio = violations as f64 * exposure.samples as f64
+        / (2.0 * (t_r - t_c) as f64 * (times.len() as f64).powi(2));
+    // Rationalise the smaller root to retain precision near zero.
+    let quadratic = if ratio > 0.25 {
+        1.0
+    } else {
+        2.0 * ratio / (1.0 + (1.0 - 4.0 * ratio).sqrt())
+    };
+    Some(HillEstimate {
+        violations,
+        ratio,
+        quadratic,
+    })
+}
+
+/// Fixed-window Llobet contamination estimates for the same recording.
+/// SI 0.106 counts every unordered pair with `dt <= t_r`, including
+/// coincident spikes. Bombcell 0.94 additionally requires `dt >= t_c`
+/// and excludes zero lags. Both reduce the exposure by `2 N t_c`.
+#[derive(Clone, Copy, Debug)]
+pub struct LlobetEstimate {
+    pub si_pairs: u64,
+    pub bombcell_pairs: u64,
+    pub spikeinterface: f64,
+    pub bombcell: f64,
+}
+
+/// Times must be sorted within segments; all windows are in samples.
+/// Unavailable without two spikes, positive effective duration or `t_r > t_c`.
+pub fn llobet_estimate<'a>(
+    times: &[SampleIndex],
+    exposure: impl Into<RefractoryExposure<'a>>,
+    t_r: u64,
+    t_c: u64,
+) -> Option<LlobetEstimate> {
+    let exposure = exposure.into();
+    let n = times.len() as f64;
+    let duration = exposure.samples as f64 - 2.0 * n * t_c as f64;
+    if n < 2.0 || duration <= 0.0 || t_r <= t_c {
+        return None;
+    }
+    let (mut si_pairs, mut bombcell_pairs) = (0u64, 0u64);
+    for train in exposure.segments.trains(times) {
+        let (mut lo, mut hi) = (0, 0);
+        for (i, t) in train.iter().enumerate() {
+            while lo < i && t.0 - train[lo].0 > t_r {
+                lo += 1;
+            }
+            while hi < i && t.0 - train[hi].0 >= t_c.max(1) {
+                hi += 1;
+            }
+            si_pairs += (i - lo) as u64;
+            bombcell_pairs += (hi - lo) as u64;
+        }
+    }
+    let estimate = |pairs: u64| {
+        let x = (pairs as f64 * duration / (n * n * (t_r - t_c) as f64)).min(1.0);
+        x / (1.0 + (1.0 - x).sqrt())
+    };
+    Some(LlobetEstimate {
+        si_pairs,
+        bombcell_pairs,
+        spikeinterface: estimate(si_pairs),
+        bombcell: estimate(bombcell_pairs),
+    })
+}
+
 /// Number of recorded sample pairs separated by a lag in `1..=max_lag`.
 pub fn positive_lag_exposure(span: &SessionSpan, max_lag: u64) -> u128 {
     lag_pair_samples(span, span.recorded_samples(), max_lag.saturating_add(1))
@@ -258,7 +350,24 @@ fn compute_evidence(
     let fixed_ratio = ratio(fixed);
     let fixed = if fixed_ratio > 0.0 { fixed } else { 0 };
     let (counts, fixed_count) = violation_counts(exposure.segments.trains(times), &edges, fixed);
-    let srp = if edges.is_empty() {
+    let srp = sliding_grid(n, sr, &edges, &counts, &ratios, false);
+    let posterior = if fixed > 0 {
+        posterior_from_count(fixed_count, n, fixed_ratio)
+    } else {
+        NO_POSTERIOR
+    };
+    (srp, posterior)
+}
+
+fn sliding_grid(
+    n: f64,
+    sr: f32,
+    edges: &[u64],
+    counts: &[u64],
+    ratios: &[f64],
+    inclusive: bool,
+) -> SlidingRp {
+    if edges.is_empty() {
         NO_SRP
     } else {
         let grid: [f64; 70] = std::array::from_fn(|i| (i + 1) as f64 / 200.0);
@@ -268,9 +377,16 @@ fn compute_evidence(
         let best_edge = |c| {
             edges
                 .iter()
-                .zip(counts.iter().zip(&ratios))
+                .zip(counts.iter().zip(ratios))
                 .map(|(&edge, (&v, &r))| (edge, poisson_log_cdf(v, expected_violations(n, r, c))))
-                .filter(|&(_, log_cdf)| -log_cdf.exp_m1() > 0.9)
+                .filter(|&(_, log_cdf)| {
+                    let confidence = -log_cdf.exp_m1();
+                    if inclusive {
+                        confidence >= 0.9
+                    } else {
+                        confidence > 0.9
+                    }
+                })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(edge, _)| edge)
         };
@@ -288,13 +404,63 @@ fn compute_evidence(
                 tested: true,
                 ..NO_SRP
             })
-    };
-    let posterior = if fixed > 0 {
-        posterior_from_count(fixed_count, n, fixed_ratio)
-    } else {
-        NO_POSTERIOR
-    };
-    (srp, posterior)
+    }
+}
+
+/// Bombcell 0.94 sliding-RP with a censor period in samples. Use the
+/// session's right-edge grid (choose sample-aligned windows). Independent
+/// segments contribute pairs separately; D = recorded samples - 2 N t_c.
+/// Positive lags in `[t_c, t_r)` count. Unlike Bombcell's 1.0 sentinel,
+/// no passing fraction gives `tested=true` and NaN.
+pub fn censored_sliding_rp<'a>(
+    times: &[SampleIndex],
+    exposure: impl Into<RefractoryExposure<'a>>,
+    sr: f32,
+    params: &RefractoryParams,
+    t_c: u64,
+) -> SlidingRp {
+    let exposure = exposure.into();
+    let n = times.len() as f64;
+    let duration = exposure.samples as f64 - 2.0 * n * t_c as f64;
+    if n < 2.0 || duration <= 0.0 || !sr.is_finite() || sr <= 0.0 {
+        return NO_SRP;
+    }
+    let mut edges = sweep_edges(params, sr);
+    edges.retain(|&e| e > t_c);
+    let ratios: Vec<_> = edges.iter().map(|&e| (e - t_c) as f64 / duration).collect();
+    let (counts, _) = count_lags(exposure.segments.trains(times), &edges, 0, t_c, false);
+    sliding_grid(n, sr, &edges, &counts, &ratios, true)
+}
+
+/// SpikeInterface 0.106 positive ACG half, using the supplied *actual*
+/// bin width in samples. Test bin centres above 0.5 ms, right edges up to
+/// 10 ms. The two orientations of a coincident pair both land in bin zero.
+pub fn si_sliding_rp<'a>(
+    times: &[SampleIndex],
+    exposure: impl Into<RefractoryExposure<'a>>,
+    sr: f32,
+    bin_samples: u64,
+) -> SlidingRp {
+    let exposure = exposure.into();
+    if times.len() < 2 || exposure.samples == 0 || !sr.is_finite() || sr <= 0.0 || bin_samples == 0
+    {
+        return NO_SRP;
+    }
+    let width_ms = bin_samples as f64 * 1000.0 / f64::from(sr);
+    let bins = (10.0 / width_ms).floor() as u64;
+    if bins > 1000 {
+        return NO_SRP;
+    }
+    let edges: Vec<_> = (1..=bins)
+        .filter(|&i| (i as f64 - 0.5) * width_ms > 0.5)
+        .filter_map(|i| i.checked_mul(bin_samples))
+        .collect();
+    let ratios: Vec<_> = edges
+        .iter()
+        .map(|&e| e as f64 / exposure.samples as f64)
+        .collect();
+    let (counts, _) = count_lags(exposure.segments.trains(times), &edges, 0, 0, true);
+    sliding_grid(times.len() as f64, sr, &edges, &counts, &ratios, false)
 }
 
 /// Count positive lags in `[0, edge)` as in IBL `computeACG`: each pair
@@ -307,11 +473,21 @@ fn violation_counts<'a>(
     edges: &[u64],
     fixed: u64,
 ) -> (Vec<u64>, u64) {
+    count_lags(trains, edges, fixed, 0, false)
+}
+
+fn count_lags<'a>(
+    trains: impl Iterator<Item = &'a [SampleIndex]>,
+    edges: &[u64],
+    fixed: u64,
+    t_c: u64,
+    ordered_zero_pairs: bool,
+) -> (Vec<u64>, u64) {
     let mut bins = vec![0_u64; edges.len()];
     let mut fixed_count = 0_u64;
     let sweep_max = edges.last().copied().unwrap_or(0);
     let max_lag = sweep_max.max(fixed);
-    if max_lag <= 1 {
+    if max_lag <= u64::from(!ordered_zero_pairs) {
         return (bins, 0);
     }
     for times in trains {
@@ -323,10 +499,16 @@ fn violation_counts<'a>(
                 j += 1;
             }
             let multiplicity = (j - i) as u64;
+            if ordered_zero_pairs && !bins.is_empty() {
+                bins[0] = bins[0].saturating_add(multiplicity.saturating_mul(multiplicity - 1));
+            }
             for later in &times[j..] {
                 let lag = later.0 - t;
                 if lag >= max_lag {
                     break;
+                }
+                if lag < t_c {
+                    continue;
                 }
                 if lag < fixed {
                     fixed_count = fixed_count.saturating_add(multiplicity);
@@ -400,6 +582,51 @@ fn poisson_log_cdf(v: u64, mean: f64) -> f64 {
 }
 
 fn posterior_from_count(violations: u64, n: f64, tau_over_duration: f64) -> ContaminationPosterior {
+    integrate_posterior(violations, n, tau_over_duration, PairLikelihood::Poisson)
+}
+
+/// The binomial option is a finite-pair approximation: shared spikes make
+/// the trials dependent. Neither model accounts for firing-rate drift.
+#[derive(Clone, Copy, Debug)]
+pub enum PairLikelihood {
+    Poisson,
+    Binomial,
+}
+
+/// Fixed-window extension using the same censored exposure and lag
+/// convention as [`censored_sliding_rp`]. Uniform prior on contamination,
+/// approximate shortest contiguous 95% credible interval. The binomial
+/// model uses N choose 2 trials with the same Llobet expectation as the
+/// Poisson model. Unavailable estimates have NaN mean and bounds.
+pub fn censored_posterior<'a>(
+    times: &[SampleIndex],
+    exposure: impl Into<RefractoryExposure<'a>>,
+    t_r: u64,
+    t_c: u64,
+    likelihood: PairLikelihood,
+) -> ContaminationPosterior {
+    let exposure = exposure.into();
+    let n = times.len() as f64;
+    let duration = exposure.samples as f64 - 2.0 * n * t_c as f64;
+    if n < 2.0 || t_r <= t_c.max(1) || duration <= 0.0 {
+        return NO_POSTERIOR;
+    }
+    let ratio = (t_r - t_c) as f64 / duration;
+    if matches!(likelihood, PairLikelihood::Binomial)
+        && expected_violations(n, ratio, 1.0 - 0.5 / n) >= n * (n - 1.0) / 2.0
+    {
+        return NO_POSTERIOR;
+    }
+    let (_, count) = count_lags(exposure.segments.trains(times), &[], t_r, t_c, false);
+    integrate_posterior(count, n, ratio, likelihood)
+}
+
+fn integrate_posterior(
+    violations: u64,
+    n: f64,
+    tau_over_duration: f64,
+    likelihood: PairLikelihood,
+) -> ContaminationPosterior {
     const STEPS: usize = 2000;
     // Integration stops where the density falls to e^-40 of its peak; with a
     // unimodal density the mass beyond is negligible but not formally bounded.
@@ -410,10 +637,13 @@ fn posterior_from_count(violations: u64, n: f64, tau_over_duration: f64) -> Cont
     // dips slightly above it; treating it as unimodal there is an approximation.
     let ll = |c: f64| {
         let mean = expected_violations(n, tau_over_duration, c);
-        if k == 0.0 {
-            -mean
-        } else {
-            k * mean.ln() - mean
+        let hits = if k == 0.0 { 0.0 } else { k * mean.ln() };
+        match likelihood {
+            PairLikelihood::Poisson => hits - mean,
+            PairLikelihood::Binomial => {
+                let trials = n * (n - 1.0) / 2.0;
+                hits + (trials - k) * (-mean / trials).ln_1p()
+            }
         }
     };
     // 100 halvings of [0, 1] reach f64 resolution.
@@ -464,6 +694,12 @@ fn posterior_from_count(violations: u64, n: f64, tau_over_duration: f64) -> Cont
     }
     let mass = cumulative[STEPS];
     let quantile = |p| {
+        if p <= 0.0 {
+            return c_lo;
+        }
+        if p >= 1.0 {
+            return c_hi;
+        }
         let target = p * mass;
         let i = cumulative.partition_point(|&x| x < target).max(1);
         let t = (target - cumulative[i - 1]) / (cumulative[i] - cumulative[i - 1]);
@@ -474,13 +710,13 @@ fn posterior_from_count(violations: u64, n: f64, tau_over_duration: f64) -> Cont
     // violations the density falls from C = 0, so it is [0, q(0.95)].
     let (lo95, hi95) = match k == 0.0 {
         true => (0.0, quantile(0.95)),
-        false => (0..=100)
-            .map(|j| {
-                let a = 0.05 * j as f64 / 100.0;
-                (quantile(a), quantile(a + 0.95))
-            })
-            .min_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
-            .unwrap_or((f64::NAN, f64::NAN)),
+        false => {
+            // d(q(a+.95)-q(a))/da = 1/f(hi) - 1/f(lo). Bisect to
+            // equal endpoint densities rather than quantising a: near
+            // zero even a small probability step can move q(a) substantially.
+            let a = bisect(0.0, 0.05, &|a| ll(quantile(a)) < ll(quantile(a + 0.95)));
+            (quantile(a), quantile(a + 0.95))
+        }
     };
     ContaminationPosterior {
         mean: (moment / mass) as f32,

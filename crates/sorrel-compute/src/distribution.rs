@@ -119,15 +119,18 @@ pub fn excess_kurtosis(values: &[f32]) -> f32 {
 /// mixing conventions (which biased the coefficient for the small clusters
 /// this tool targets).
 ///
-/// Returns 0 when the input has fewer than 4 samples.
+/// Returns 0 with fewer than 4 samples or no variation.
 pub fn bimodality_coefficient(values: &[f32]) -> f32 {
     if values.len() < 4 {
         return 0.0;
     }
     let n = values.len() as f64;
     let m = Moments::from_f32(values);
-    let g1 = m.skewness() as f64;
-    let g2 = m.excess_kurtosis() as f64;
+    if m.m2 == 0.0 {
+        return 0.0;
+    }
+    let g1 = m.m3 / m.m2.powf(1.5);
+    let g2 = m.m4 / (m.m2 * m.m2) - 3.0;
     // Bias-corrected sample skewness and excess kurtosis (the G1/G2 SAS uses).
     let big_g1 = g1 * (n * (n - 1.0)).sqrt() / (n - 2.0);
     let big_g2 = (n - 1.0) / ((n - 2.0) * (n - 3.0)) * ((n + 1.0) * g2 + 6.0);
@@ -204,13 +207,15 @@ pub fn ks_pvalue(d: f32, n: usize, m: usize) -> f32 {
     p as f32
 }
 
-/// Allen-Institute-style amplitude cutoff: estimate the fraction of spikes
-/// the sorter missed because their amplitudes fell below the detection
-/// threshold. Method (mirror-tail estimator, equivalent to Hill 2011 §3.2):
+/// Nonparametric mirror-tail estimate of missed spikes, in the Allen
+/// Institute / Siegle et al. (2021) / SpikeInterface histogram family.
+/// This is **not** Hill et al. (2011)'s parametric truncated-Gaussian fit.
+/// Sorrel mirrors bin positions after a three-bin moving average; for
+/// SI's Gaussian-smoothed density-level crossing see [`si_amplitude_cutoff`].
 ///
 ///   1. Build a (lightly smoothed) histogram of `amps` with `n_bins` bins.
 ///   2. Find the modal bin `m`. The "fully-observed" half of the
-///      distribution is at indices `>= m` (high amplitudes — never missed).
+///      distribution is assumed to be at indices `>= m`.
 ///   3. Mirror the high half around `m`: any mass beyond `2m` on the high
 ///      side has no counterpart on the low side, because the histogram
 ///      already starts at the *smallest observed* amplitude. That excess
@@ -219,21 +224,28 @@ pub fn ks_pvalue(d: f32, n: usize, m: usize) -> f32 {
 ///
 /// Returns a fraction in `[0, 0.5]`. Symmetric distributions (mode near the
 /// centre) score near 0; half-Gaussian distributions (mode at the lowest
-/// bin, hard cutoff) score near 0.5. The result is capped at 0.5 because a
-/// low-amplitude detection threshold can hide at most the unobserved half of
-/// the distribution — matching the Allen ecephys convention. Consumers
-/// (e.g. `quality::completeness_score`) rely on this 0.5 ceiling.
+/// bin, hard cutoff) score near 0.5. The 0.5 ceiling is a reporting
+/// convention, not a physical limit on the fraction missed.
 /// Returns `NaN` with fewer than 8 samples or bins.
 pub fn amplitude_cutoff(amps: &[f32], n_bins: usize) -> f32 {
-    let n = amps.len();
-    if n < 8 || n_bins < 8 {
+    let Some(h) = amplitude_histogram(amps, n_bins) else {
         return f32::NAN;
+    };
+    if h.is_empty() {
+        return 0.0;
+    }
+    mirror_tail(&h)
+}
+
+fn amplitude_histogram(amps: &[f32], n_bins: usize) -> Option<Vec<usize>> {
+    if amps.len() < 8 || n_bins < 8 {
+        return None;
     }
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for &v in amps {
         if !v.is_finite() {
-            return f32::NAN;
+            return None;
         }
         if v < lo {
             lo = v;
@@ -242,18 +254,23 @@ pub fn amplitude_cutoff(amps: &[f32], n_bins: usize) -> f32 {
             hi = v;
         }
     }
-    if hi - lo < 1e-9 {
-        return 0.0;
+    if hi == lo {
+        return Some(Vec::new());
     }
-    let inv = n_bins as f32 / (hi - lo);
-    let mut h = vec![0u32; n_bins];
+    let inv = n_bins as f64 / (f64::from(hi) - f64::from(lo));
+    let mut h = vec![0usize; n_bins];
     for &v in amps {
-        let mut i = ((v - lo) * inv) as usize;
+        let mut i = ((f64::from(v) - f64::from(lo)) * inv) as usize;
         if i >= n_bins {
             i = n_bins - 1;
         }
         h[i] += 1;
     }
+    Some(h)
+}
+
+fn mirror_tail(h: &[usize]) -> f32 {
+    let n_bins = h.len();
     // 3-bin smoothing so single-sample peaks don't pick a misleading mode.
     let mut s = vec![0.0_f32; n_bins];
     for (i, smoothed) in s.iter_mut().enumerate().take(n_bins) {
@@ -285,10 +302,43 @@ pub fn amplitude_cutoff(amps: &[f32], n_bins: usize) -> f32 {
         return 0.0;
     }
     let unmirrored: f32 = s[mirror_end..].iter().copied().sum();
-    // Cap at 0.5: a hard low-amplitude cutoff can mask at most half the
-    // distribution. This bound is part of the contract with consumers that
-    // rescale via `1 - cutoff*2` (see `quality::completeness_score`).
+    // Quality maps this range to completeness via `1 - cutoff*2`.
     (unmirrored / total).clamp(0.0, 0.5)
+}
+
+/// SpikeInterface 0.106 `amplitude_cutoff` with default smoothing (σ=3,
+/// nearest padding, integer histogram output) and five samples per bin
+/// minimum. As in [`amplitude_cutoff`], require at least eight bins.
+pub fn si_amplitude_cutoff(amps: &[f32], n_bins: usize) -> f32 {
+    if amps.len() / 5 < n_bins {
+        return f32::NAN;
+    }
+    let Some(h) = amplitude_histogram(amps, n_bins) else {
+        return f32::NAN;
+    };
+    if h.is_empty() {
+        return 0.0;
+    }
+    // scipy.ndimage.gaussian_filter1d truncates at 4σ.
+    let mut kernel: [f64; 13] = std::array::from_fn(|i| (-(i as f64).powi(2) / 18.0).exp());
+    let norm = kernel[0] + 2.0 * kernel[1..].iter().sum::<f64>();
+    for w in &mut kernel {
+        *w /= norm;
+    }
+    let smooth = |i: usize| {
+        let mut sum = kernel[0] * h[i] as f64;
+        for (j, w) in kernel.iter().enumerate().skip(1).rev() {
+            sum += w * (h[i.saturating_sub(j)] + h[(i + j).min(n_bins - 1)]) as f64;
+        }
+        sum as usize
+    };
+    let cutoff = smooth(0);
+    let missed: usize = (1..n_bins)
+        .rev()
+        .map(smooth)
+        .take_while(|&v| v < cutoff)
+        .sum();
+    (missed as f64 / (amps.len() + missed) as f64).min(0.5) as f32
 }
 
 /// Hartigan & Hartigan (1985) dip statistic — the maximum distance between
@@ -296,8 +346,8 @@ pub fn amplitude_cutoff(amps: &[f32], n_bins: usize) -> f32 {
 ///
 /// This is the real dip test (a faithful port of Maechler's reference
 /// `diptest` C implementation, AS 217), **not** a bimodality-coefficient
-/// proxy. It is `0` for perfectly unimodal data and grows with the depth of
-/// the "dip" between modes; values are bounded in `[0, 0.25]`. Use it as a
+/// proxy. It measures departure from unimodality, not a p-value. Even a
+/// unimodal population can produce a nonzero sample dip. Use it as a
 /// distribution-shape signal for over-merge / split detection where the
 /// bimodality coefficient's moment-based heuristic is too coarse.
 ///

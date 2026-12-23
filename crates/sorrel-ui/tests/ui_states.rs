@@ -1543,8 +1543,12 @@ fn text_position(h: &Harness<'static, App>, text: &str) -> Option<egui::Pos2> {
 fn assert_full_feature_grid(h: &Harness<'static, App>) {
     let cells: Vec<_> = (0..16)
         .map(|cell| {
-            h.get_by_label(format!("feature cell {cell}").as_str())
-                .rect()
+            // AccessKit applies the root pixel transform; paint shapes use points.
+            let bounds = h
+                .get_by_label(format!("feature cell {cell}").as_str())
+                .rect();
+            let ppp = h.output().pixels_per_point;
+            egui::Rect::from_min_max(bounds.min / ppp, bounds.max / ppp)
         })
         .collect();
     assert_eq!(h.query_all_by_label_contains("feature cell ").count(), 16);
@@ -1610,6 +1614,12 @@ fn tetrode_feature_grid_is_complete_at_narrow_default_wide_and_maximized_sizes()
         settle(&mut h);
         assert_full_feature_grid(&h);
         review_image(&mut h, &format!("tetrode-grid-maximized-{name}"));
+        h.set_pixels_per_point(2.0);
+        h.set_size(egui::vec2(SIZE[0], SIZE[1]));
+        settle(&mut h);
+        assert_eq!(h.output().pixels_per_point, 2.0);
+        assert_full_feature_grid(&h);
+        review_image(&mut h, &format!("tetrode-grid-hidpi-{name}"));
         h
     });
 }
@@ -2582,7 +2592,7 @@ fn features_navigation_keeps_layout_and_moves_projection_windows_as_a_group() {
             .expect("the original alternatives strip")
             .rect();
         let caption_before = [
-            text_position(&h, "t × 0A").expect("cell 0 caption"),
+            text_position(&h, "t (s) × 0A").expect("cell 0 caption"),
             text_position(&h, "0B × 0A").expect("cell 1 caption"),
         ];
         let data_before = {
@@ -2692,7 +2702,7 @@ fn features_navigation_keeps_layout_and_moves_projection_windows_as_a_group() {
             "vertical spacing scales with the squares"
         );
         let caption_after = [
-            text_position(&h, "t × 0A").expect("cell 0 caption after zoom"),
+            text_position(&h, "t (s) × 0A").expect("cell 0 caption after zoom"),
             text_position(&h, "0B × 0A").expect("cell 1 caption after zoom"),
         ];
         let caption_pitch_before = caption_before[1].x - caption_before[0].x;
@@ -3056,6 +3066,39 @@ fn proposals_pane() {
         snap(&mut h, "proposals_pane", name);
         h
     });
+}
+
+#[test]
+fn proposed_split_is_visible_and_dismissible_without_curating() {
+    if no_gpu() {
+        return;
+    }
+    use sorrel_data::proposals::{Action, Proposal, Source};
+    let mut h = fixture("proposed-split", 3, egui::Theme::Light);
+    let version = h.state().session().read().unwrap().version();
+    h.state().host().propose(Proposal::new(
+        Source::Agent,
+        Action::Split {
+            cluster: ClusterId(1),
+            spike_idx: (0..20).collect(),
+        },
+        0.8,
+        vec!["Second mode".into()],
+        Default::default(),
+    ));
+    click_tab(&mut h, "Proposals");
+    h.get_by_label("Preview split").click_accesskit();
+    settle(&mut h);
+    click_tab(&mut h, "Features");
+    h.get_by_label("Proposed split · c1 · 20 spikes");
+    review_image(&mut h, "proposed-split");
+    click_tab(&mut h, "Amplitudes");
+    h.get_by_label("Proposed split · c1 · 20 spikes");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Proposed split").is_none());
+    assert_eq!(h.state().host().proposals().len(), 1);
+    assert_eq!(h.state().session().read().unwrap().version(), version);
 }
 
 /// The History pane over a journal with a branch: you relabelled two
@@ -3758,7 +3801,7 @@ fn xtalk_merge_ghost() {
         return;
     }
     // Cross-talk: hovering a Similar row ghosts that cluster in Features
-    // (grey points, "cN (ghost)") and shows the merge's quality change.
+    // (magenta points, "cN (ghost)") and shows the merge's quality change.
     each_theme(|theme, name| {
         let root = dataset(&format!("xtalk-ghost-{name}"), 3);
         let mut h = harness_sized(theme, [2200.0, 1100.0], move || {

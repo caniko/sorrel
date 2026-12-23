@@ -1,0 +1,112 @@
+% !TEX root = ../main.tex
+% =============================================================================
+% Figure 1 — Sorrel Monomorphised Architecture & Provenance-First Data Flow
+% =============================================================================
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >=Stealth,
+  node distance=5mm and 7mm,
+  box/.style={
+    draw=SorrelInk!70,
+    rounded corners=3pt,
+    line width=0.7pt,
+    align=center,
+    inner sep=5pt,
+    fill=white
+  },
+  ioBox/.style={box, fill=SorrelBlueLight, draw=SorrelBlue, minimum width=30mm, minimum height=9mm},
+  coreBox/.style={box, fill=SorrelLeafLight, draw=SorrelLeaf, line width=0.95pt, minimum width=46mm, minimum height=12mm},
+  storeBox/.style={box, fill=SorrelOrangeLight, draw=SorrelOrange, minimum width=40mm, minimum height=11mm},
+  frontBox/.style={box, fill=SorrelPurpleLight, draw=SorrelPurple, minimum width=31mm, minimum height=10mm},
+  dagNode/.style={circle, draw=SorrelOrange, fill=white, line width=0.8pt, inner sep=1.8pt, font=\sffamily\scriptsize},
+  dagHead/.style={dagNode, fill=SorrelOrange, text=white, font=\sffamily\scriptsize\bfseries},
+  lane/.style={draw=SorrelGrid, dashed, rounded corners=5pt, line width=0.8pt, inner sep=7pt, fill=SorrelGrid!18},
+  arr/.style={->, line width=0.85pt, draw=SorrelInk!85},
+  darr/.style={<->, line width=0.85pt, draw=SorrelInk!85},
+  lbl/.style={font=\sffamily\scriptsize\bfseries, text=SorrelInk}
+]
+
+% --- Column 1: Multi-Backend I/O (sorrel-io) ---
+\node[ioBox] (io_ks) {\textbf{Kilosort / \phytwo}\\{\scriptsize mmap \code{.npy} + \code{.dat}}};
+\node[ioBox, below=3.5mm of io_ks] (io_si) {\textbf{\spikeinterface}\\{\scriptsize \code{SortingAnalyzer}}};
+\node[ioBox, below=3.5mm of io_si] (io_ntt) {\textbf{Neuralynx \code{.ntt}}\\{\scriptsize stored tetrode snippets}};
+\node[ioBox, below=3.5mm of io_ntt] (io_nwb) {\textbf{\nwb{} / \dandi{} / \code{rez.mat}}\\{\scriptsize local HDF5/Zarr + HTTPS range}};
+\node[ioBox, below=3.5mm of io_nwb] (io_raw) {\textbf{Raw Trace Sources}\\{\scriptsize SpikeGLX, Open Ephys, MDA}};
+
+% --- Column 2: Monomorphised Session Core ---
+\node[coreBox, right=14mm of io_si, yshift=-6mm, minimum height=22mm, minimum width=52mm] (session) {%
+  {\normalsize\textbf{\code{Session<P: DataProvider>}}}\\[2pt]
+  {\scriptsize Static monomorphisation (zero vtable on hot paths)}\\[2pt]
+  {\scriptsize \code{ClusterIndex} ($O(1)$ slice borrows) $\cdot$ \code{PhyLabel} (1 B/unit)}\\
+  {\scriptsize \code{CurationCommand} closed enum (9 core ops)}
+};
+
+\node[coreBox, below=9mm of session, minimum width=52mm, fill=white, draw=SorrelLeaf!85] (host) {%
+  {\textbf{\code{SessionHost<P>}}} \quad {\scriptsize (Single Writer Lock)}\\[1.5pt]
+  {\scriptsize Actor tagging $\cdot$ \code{HostEvent} pub-sub $\cdot$ \code{AgentPolicy} gate}
+};
+
+% --- Derived Cache & GPU Pipelines ---
+\node[storeBox, above=9mm of session, minimum width=52mm] (cache) {%
+  {\textbf{Rebuildable Derived Cache (\code{sorrel-cache})}}\\[1.5pt]
+  {\scriptsize Zero-copy \rkyv{} + \code{bytecheck} $\cdot$ content-addressed keys:}\\
+  {\scriptsize $\langle\text{provider\_id},\, \text{journal\_head},\, \text{algo\_ver},\, \text{params},\, \text{spike\_fp}\rangle$}
+};
+
+\node[box, below=9mm of host, minimum width=52mm, fill=SorrelBlueLight!55, draw=SorrelBlue] (gpu) {%
+  {\textbf{Compute \& Render (\code{sorrel-compute}, \code{sorrel-gpu}, \code{sorrel-render})}}\\[1.5pt]
+  {\scriptsize Shared \wgpu{} device: global CMR, biquad HP, mean snippets, matched filter}\\
+  {\scriptsize Host readback $\to$ LTTB vertex buffers $\cdot$ transparent CPU fallback}
+};
+
+% --- Column 3: Branching v3 Journal DAG & Frontends ---
+\node[frontBox, right=14mm of cache, yshift=-1mm] (fe_gui) {\textbf{Native \egui{}/\wgpu{} GUI}\\{\scriptsize 16+ dockable views, 3D lasso}};
+\node[frontBox, below=4.5mm of fe_gui] (fe_mcp) {\textbf{Headless CLI \& \mcp{}} \\{\scriptsize \code{sorrel mcp}, \code{qc}, \code{rehome}, \code{rerun}}};
+\node[frontBox, below=4.5mm of fe_mcp] (fe_py) {\textbf{\code{sorrel-py} \& Remote}\\{\scriptsize PyO3 bindings; QUIC/relay peer}};
+
+% Branching v3 Journal DAG box
+\node[storeBox, below=9mm of fe_py, minimum width=44mm, minimum height=26mm, align=left] (journal_box) {%
+  \begin{minipage}{40mm}\centering
+  \textbf{Branching v3 Journal DAG}\\[1pt]
+  {\scriptsize \code{SORREL\textbackslash0\textbackslash x03} (32 B hdr) $\cdot$ MessagePack}\\
+  {\scriptsize XXH3-64 node-chain $\cdot$ \code{fsync} (disk)}\\[11mm]
+  {\scriptsize \code{Head} checkout; \code{Seal} saves}
+  \end{minipage}
+};
+
+% Mini DAG inside journal_box
+\coordinate (dag_base) at ($(journal_box.center) + (-15mm,-2.2mm)$);
+\node[dagNode] (n0) at (dag_base) {0};
+\node[dagNode] (n1) at ($(n0)+(8mm,0)$) {1};
+\node[dagNode] (n2) at ($(n1)+(8mm,3.2mm)$) {2};
+\node[dagNode] (n3) at ($(n1)+(8mm,-3.2mm)$) {3};
+\node[dagHead] (n4) at ($(n3)+(8mm,0)$) {4};
+\draw[->, line width=0.7pt, draw=SorrelInk] (n0) -- (n1);
+\draw[->, line width=0.7pt, draw=SorrelInk] (n1) -- (n2);
+\draw[->, line width=0.7pt, draw=SorrelOrange] (n1) -- (n3);
+\draw[->, line width=0.7pt, draw=SorrelOrange] (n3) -- (n4);
+\node[font=\sffamily\tiny, text=SorrelSlate, right=1.5mm of n2] {branch A};
+\node[font=\sffamily\tiny\bfseries, text=SorrelOrange, right=1.2mm of n4] {HEAD};
+
+% --- Background Lane Enclosures ---
+\begin{scope}[on background layer]
+  \node[lane, fit=(io_ks)(io_si)(io_ntt)(io_nwb)(io_raw), label={[lbl]above:1. Unified Backends (\code{sorrel-io})}] (lane_io) {};
+  \node[lane, fit=(cache)(session)(host)(gpu), label={[lbl]above:2. Monomorphised Core, Cache \& GPU}] (lane_core) {};
+  \node[lane, fit=(fe_gui)(fe_mcp)(fe_py)(journal_box), label={[lbl]above:3. Frontends \& Durable Provenance}] (lane_fe) {};
+\end{scope}
+
+% --- Data & Control Flow Arrows ---
+\draw[arr] (lane_io.east |- session.west) -- node[above, font=\sffamily\scriptsize, text=SorrelBlue]{\code{P: DataProvider}} (session.west);
+\draw[darr] (session.north) -- node[right, font=\sffamily\scriptsize, text=SorrelOrange]{mmap / atomic write} (cache.south);
+\draw[darr] (session.south) -- node[right, font=\sffamily\scriptsize, text=SorrelLeaf]{step 2: mutate state} (host.north);
+\draw[arr] (host.south) -- node[right, font=\sffamily\scriptsize, text=SorrelBlue]{slice borrows / traces} (gpu.north);
+
+% Frontends to SessionHost
+\draw[darr] (fe_gui.west) -- ++(-5mm,0) |- ($(host.east)+(0,2.5mm)$);
+\draw[darr] (fe_mcp.west) -- ++(-5mm,0) |- (host.east);
+\draw[darr] (fe_py.west)  -- ++(-5mm,0) |- ($(host.east)+(0,-2.5mm)$);
+
+% Step 1 fsync-before-mutate arrow from SessionHost to Journal DAG
+\draw[arr, draw=SorrelOrange, line width=1.1pt] (host.east) -- ++(4mm,0) |- node[pos=0.72, above, font=\sffamily\scriptsize\bfseries, text=SorrelOrange]{step 1: append + \code{fsync}} (journal_box.west);
+
+\end{tikzpicture}

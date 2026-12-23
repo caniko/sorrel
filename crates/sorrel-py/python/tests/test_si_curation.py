@@ -344,3 +344,46 @@ def test_string_unit_ids_survive(tmp_path: Path) -> None:
     nwb = NWBFile("x", "x", datetime(2026, 1, 1, tzinfo=timezone.utc))
     df = add_units_to_nwbfile(s, nwb).to_dataframe()
     assert sorted(df["unit_name"]) == sorted(["unit_a", "007", "12", "13", "b"])
+
+
+def test_non_contiguous_int_ids_and_ergonomic_roundtrip(tmp_path: Path) -> None:
+    """Verify open_sorting_analyzer, export_curation_json, and
+    apply_sorrel_journal_to_sorting preserve non-contiguous integer unit IDs,
+    merge/split lineage, and unsaved journal edits end-to-end with SI."""
+    sparse_ids = [10, 42, 105, 200, 999]
+    analyzer, sort = make_analyzer(tmp_path, sparse_ids)
+    t = {u: np.sort(sort.get_unit_spike_train(u)) for u in sparse_ids}
+
+    s = sorrel.open_sorting_analyzer(analyzer)
+    assert [s.unit_id(c) for c in range(5)] == sparse_ids
+    s.set_label(0, "good")
+    s.merge([1], 2)  # merge 42 into 105
+    child = s.split(3, [0, 2], by="manual")  # split unit 200
+    assert s.parents(2) == [1]
+    assert s.parents(child) == [3]
+    assert s.origin(child) == "Sorrel[Manual]"
+    assert s.unit_id(child) == 1000
+
+    exported = tmp_path / "out_curation.json"
+    doc = sorrel.export_curation_json(s, out_path=exported)
+    assert exported.is_file()
+    assert sorrel.read_curation(exported) == doc
+    sa_dir = s.path
+    assert sa_dir is not None
+    del s  # intentionally without save(): apply_sorrel_journal_to_sorting replays journal
+
+    curated = sorrel.apply_sorrel_journal_to_sorting(analyzer, sa_dir).sorting
+    want = {
+        10: t[10],
+        105: np.sort(np.concatenate([t[42], t[105]])),
+        999: t[999],
+        1000: t[200][[0, 2]],
+        1001: np.delete(t[200], [0, 2]),
+    }
+    assert sorted(curated.unit_ids) == sorted(want)
+    for uid, spikes in want.items():
+        np.testing.assert_array_equal(
+            np.sort(curated.get_unit_spike_train(uid)), spikes
+        )
+    quality = dict(zip(curated.unit_ids, curated.get_property("quality")))
+    assert quality[10] == "good"

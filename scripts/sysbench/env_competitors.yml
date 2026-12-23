@@ -1,0 +1,26 @@
+# Reproducible Conda/Mamba environment for Sorrel head-to-head systems benchmarks.
+# Install with:
+#   mamba env create -f scripts/sysbench/env_competitors.yml
+#   conda activate sorrel-sysbench-competitors
+#   python scripts/sysbench/run_head_to_head.py --competitor-python "$(which python)" --out sysbench_results.json
+name: sorrel-sysbench-competitors
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - numpy>=1.26,<2.2
+  - scipy>=1.11
+  - pandas>=2.1
+  - h5py>=3.10
+  - zarr>=2.16,<3
+  - numcodecs>=0.12
+  - pyqt>=5.15,<6
+  - cython
+  - pip:
+      - phy>=2.0b6
+      - phylib>=2.4
+      - vispy>=0.14
+      - spikeinterface[full]>=0.101
+      - pynwb>=2.8
+      - hdmf-zarr>=0.9

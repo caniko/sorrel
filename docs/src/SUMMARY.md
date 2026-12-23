@@ -34,6 +34,7 @@
 
 - [Code signing policy](./project/code-signing.md)
 - [Citing Sorrel](./project/citing.md)
+- [Reviewer Quickstart & Reproducibility](./project/reproducibility-and-benchmarks.md)
 
 # Reference
 

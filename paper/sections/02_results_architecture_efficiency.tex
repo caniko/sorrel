@@ -1,0 +1,98 @@
+% !TEX root = ../main.tex
+\section{Results: Architecture, Multi-Backend Coverage, and Systems Efficiency}
+\label{sec:results_arch}
+
+\subsection{Monomorphised core, zero-copy storage, and GPU-accelerated compute}
+\label{sec:arch_core}
+
+\sorrel{} is structured as a modular Rust workspace comprising ten core crates (\code{sorrel-io}, \code{sorrel-cache}, \code{sorrel-compute}, \code{sorrel-gpu}, \code{sorrel-data}, \code{sorrel-render}, \code{sorrel-ui}, \code{sorrel-remote}, \code{sorrel-wasm-demo}, and the \code{sorrel} binary) alongside out-of-workspace PyO3 Python bindings (\code{sorrel-py}) (\cref{fig:architecture}). Every data backend implements the \code{DataProvider} trait in \code{sorrel-io}, and the session engine \code{Session<P: DataProvider>}, buffer builders, compute kernels, and \egui{} views are statically monomorphised over \code{P} at compile time. Static dispatch eliminates virtual-table indirection across hot paths including spike-train slicing, largest-triangle-three-buckets (LTTB) trace downsampling, correlogram binning, and vertex generation.
+
+\begin{venuefigure}[t!]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/fig1_architecture}}
+  \caption{\textbf{Monomorphised architecture and provenance-first data flow of \sorrel{} (v0.6.0).}
+  \textbf{(1)}~Unified read-only and memory-mapped backends in \code{sorrel-io} implement the \code{DataProvider} trait across \kilosort{}/\phytwo{}, \spikeinterface{} \code{SortingAnalyzer}, Neuralynx \code{.ntt} tetrodes, local and remote \nwb{}/\dandi{} (HDF5 and Zarr v2), legacy MATLAB \code{rez.mat}, and raw trace sources (SpikeGLX, Open Ephys, MDA).
+  \textbf{(2)}~Compile-time monomorphisation of \code{Session<P: DataProvider>} and \code{SessionHost<P>} eliminates dynamic dispatch on hot paths while coordinating an \rkyv{}-backed content-addressed derived cache and shared \wgpu{} compute/render pipelines with transparent CPU fallback.
+  \textbf{(3)}~Every frontend (native \egui{}/\wgpu{} GUI, headless CLI/\mcp{}, \code{sorrel-py}, and QUIC/relay remote peers) mutates state exclusively through \code{SessionHost::apply}, enforcing an \code{fsync}-before-mutate append on disk-backed v3 MessagePack journal DAGs with XXH3-64 node-chain hashes (Janus bundles stage edits in memory until explicit save).}
+  \label{fig:architecture}
+\end{venuefigure}
+
+To keep memory overhead bounded on multi-gigabyte recordings, \sorrel{} memory-maps large binary arrays (\code{spike\_times.npy}, \code{spike\_clusters.npy}, raw \code{.dat} files, and \code{.ntt} records) via \code{memmap2}, stores cluster labels in a compact 1-byte-per-cluster \code{Vec<PhyLabel>}, and buckets per-cluster indices once at load into a \code{ClusterIndex} exposing $O(1)$ slice borrows. Expensive derived artifacts---seeded amplitude buckets, per-cluster principal-component (PC) subspaces, isolation metrics, and directional correlograms---are cached under \code{<dataset>/.sorrel/cache/} as zero-copy \rkyv{} archives validated by \code{bytecheck} on read and written atomically via temporary file plus rename. Each cache key binds five content-derived components:
+\begin{equation}
+  \begin{aligned}
+    \kappa_{\mathrm{cache}} = \bigl\langle &\mathrm{provider\_id},\; \mathrm{journal\_head},\\
+                                           &\mathrm{algo\_version},\; \mathrm{params},\; \mathrm{spike\_fp} \bigr\rangle,
+  \end{aligned}
+  \label{eq:cache_key}
+\end{equation}
+where \code{provider\_id} hashes input content rather than filesystem paths, \code{journal\_head} invalidates stale derived views immediately upon any replay-visible edit, and \code{spike\_fp} fingerprints each cluster's current spike membership (or ordered cluster pair for directional cross-correlograms). Corrupt archives fall back silently to recomputation and eviction; open-time garbage collection enforces configurable byte and age limits (default 4\,GiB, 30~days) while scanning at most 1,000 files per open to prevent startup stalls. Critically, \rkyv{} is strictly confined to this rebuildable cache: external JSON ingest uses \code{serde\_json}, compute kernels stay codec-agnostic, and the durable curation journal uses \code{rmp-serde} MessagePack for schema evolution.
+
+Interactive trace preprocessing and rendering share one \wgpu{} device and queue with the \egui{} renderer. Three compute shaders---per-sample global channel common-median referencing (\code{cmr\_median.wgsl}), causal Butterworth biquad high-pass filtering (\code{biquad\_hp.wgsl}), and mean-snippet extraction (\code{mean\_snippet.wgsl})---execute on device alongside a fourth matched-filter shader (\code{matched\_filter.wgsl}) used during spike rescue. During trace-window assembly (\code{crates/sorrel-render/src/buffers.rs}), global CMR and biquad high-pass execute as separate GPU compute passes whose filtered float outputs are mapped and copied back to host memory prior to CPU LTTB downsampling and vertex upload; per-shank CMR, headless CLI invocations, and hosts lacking a \wgpu{} adapter fall back transparently to matching CPU kernels in \code{sorrel-compute}.
+
+\subsection{Unified multi-backend interoperability}
+\label{sec:arch_backends}
+
+A single \sorrel{} binary auto-detects and opens six sorting/spike formats and three recording-only trace formats without format conversion (\cref{fig:architecture}):
+\begin{itemize}
+  \item \textbf{\kilosort{} / \phytwo{}:} Reads native \phytwo{} and \kilosortfour{} \code{.npy}/\code{.tsv} outputs directly, achieving broad workflow parity with \phytwo{} TemplateGUI~v2.1 (\suppref{Table~S1}) while adding interactive 3D feature space, log-ISI refractory overlays, stable-epoch change-point markers, and live lasso tracking controls.
+  \item \textbf{\spikeinterface{} \code{SortingAnalyzer}:} Loads binary-folder analyzers (\code{recording.json}, \code{sorting/}, \code{probe.json}, and quality metric sidecars) and exports both single-dict and sequential list-form \code{curation.json} (\code{SequentialCuration}) with an explicit guard refusing order-dependent splits of equal-timestamp spikes across distinct source units. Unlike \phytwo{}, which depends on \spikeinterface{}'s \code{principal\_components} extension subsampled to at most 500 spikes per unit (e.g., 32,425 of 210,884 spikes on a tested 0.105 analyzer), \sorrel{} computes full-spike PC projections so interactive lasso cuts operate over every spike.
+  \item \textbf{Neuralynx \code{.ntt} tetrodes and \mclust{} workflow:} Opens individual 4-channel, 32-sample \code{.ntt} files directly, calibrates amplitudes to microvolts via \code{ADBitVolts} (honoring \code{InputInverted}), and supports iterative \mclust{}-style cluster cutting (\code{K} lasso cuts from unsorted pool cluster~0, multi-projection limit combinations, PC/energy/peak/valley feature bases, density contours, same-shank neighbors, duplicate removal, and pairwise separation review; \suppref{Table~S2}) while keeping the source \code{.ntt} byte-immutable and storing per-tetrode journals and sidecars beside it.
+  \item \textbf{Local and remote \nwb{}, \nwb{}-Zarr v2, and legacy \code{rez.mat}:} Bundles static HDF5 and pure-Rust Blosc1 Zarr~v2 decoding (LZ4, LZ4HC, Zstd, zlib, BloscLZ, Snappy) for local files and read-only HTTPS range streaming of \dandi{} assets (\code{dandi://} and \code{https://}), plus HDF5-backed MATLAB v7.3 \code{rez.mat}/\code{rez2.mat} readers and recording-only SpikeGLX, Open Ephys, and MountainSort MDA trace sources. Curated \nwb{} Units export via \code{sorrel-py} integrates with both PyNWB and NeuroConv.
+\end{itemize}
+
+\subsection{Head-to-head systems efficiency, memory accounting, and numeric parity}
+\label{sec:arch_efficiency}
+
+\paragraph{Archived local \nwb{} and \nwb{}-Zarr qualification receipt.}
+In an archived external Atlas qualification benchmark (recorded 2026-11-21 outside the tracked Git tree at commit \code{943e686} on an AMD Ryzen~9 9950X3D Linux workstation; 32 channels $\times$ 1,800,000 \code{int16} frames at 30\,kHz, 60\,s, 115.2\,MB uncompressed, 12 units, 5,948 spikes, chunk shape $(30{,}000, 32)$, deflate/zlib level~1; three fresh processes $\times$ 60 reads per cell under warm Linux page cache, BLAKE3-verified bit-identical decoded float32 windows across formats), \sorrel{} opened local HDF5 \nwb{} in a median of \verifiedreceipt{5.85\,ms} (sequential) and \verifiedreceipt{6.09\,ms} (random), sustaining \verifiedreceipt{178.7} one-second windows/s (\verifiedreceipt{343.2\,MB/s} effective raw throughput; read p50/p95 \verifiedreceipt{5.38/7.52\,ms}) sequentially and \verifiedreceipt{87.6} windows/s (\verifiedreceipt{168.1\,MB/s}; p50/p95 \verifiedreceipt{11.35/16.90\,ms}) under unaligned random seeks, with maximum peak RSS of \verifiedreceipt{38.2--38.3\,MiB} (\cref{fig:sysbench}C). On the matched consolidated \nwb{}-Zarr~v2 file (60.01\,MB vs.\ 60.01\,MB HDF5), \sorrel{} opened in \verifiedreceipt{8.50\,ms} (sequential) and \verifiedreceipt{9.57\,ms} (random), sustaining \verifiedreceipt{41.3} and \verifiedreceipt{31.9} windows/s (\verifiedreceipt{79.3} and \verifiedreceipt{61.3\,MB/s}) at \verifiedreceipt{46.2--48.8\,MiB} peak RSS. Across curated Units exports from both \phytwo{} and \spikeinterface{} \code{SortingAnalyzer} sources (via direct \code{add\_units\_to\_nwbfile} and NeuroConv \code{SorrelSortingInterface}), all four generated \nwb{} files passed PyNWB validation with \verifiedreceipt{0} errors and \nwb{} Inspector (default and DANDI profiles) with \verifiedreceipt{0} critical issues and \verifiedreceipt{0} best-practice violations (0/0/6 C/V/S, the six suggestions reflecting synthetic fixture metadata).
+
+\begin{venuefigure}[t!]
+  \centering
+  \includegraphics[width=\textwidth]{figures/generated/fig2_systems_efficiency.pdf}
+  \caption{\textbf{Multi-scale systems efficiency, separated memory accounting, local \nwb{} throughput, and GPU frame profiling.}
+  \textbf{(A)}~Head-to-head cold/warm open and random cluster-switch latency across Scale~T (tetrode), Scale~NP1 (Neuropixels~1.0, 10M spikes), and Scale~NP2 (Neuropixels~2.0, 40M spikes) comparing \sorrel{}, \phytwo{}, \spikeinterface{}, and \mclust{} (\code{sysbench\_receipt.json}).
+  \textbf{(B)}~Separated process memory accounting distinguishing anonymous private-dirty heap (\code{Private\_Dirty}) from clean file-backed \code{mmap} pages (\code{file\_clean\_mmap}) and proportional set size (PSS) so memory-mapped I/O is neither hidden nor conflated with heap allocation.
+  \textbf{(C)}~Archived local 32-channel \nwb{} HDF5 versus \nwb{}-Zarr~v2 sequential and random 1\,s trace-window throughput and peak RSS (external Atlas receipt 2026-11-21 at commit \code{943e686}, 180 reads/bar, BLAKE3-verified output identity).
+  \textbf{(D)}~Fence-completed \wgpu{} versus CPU-fallback frame and trace latency distributions (\code{frame\_profile\_np1.json}) alongside the verified offline numeric parity envelope ($\mathrm{rtol} \le 10^{-5}$ across 11/11 tests against \spikeinterface{}~0.106.1 and \bombcell{}~0.94).}
+  \label{fig:sysbench}
+\end{venuefigure}
+
+\paragraph{Multi-scale head-to-head benchmark suite.}
+To evaluate scaling beyond single-probe 32-channel fixtures without conflating OS page-cache residency with heap usage, our \code{sorrel.sysbench/v1} harness (\code{scripts/sysbench/run\_head\_to\_head.py}) benchmarks deterministic synthetic recordings at three canonical scales: Scale~T (4~ch, 30\,kHz, 1\,h, 12~units, 750,000~spikes, including \code{.ntt} and \mclust{}), Scale~NP1 (384~ch, 30\,kHz, 1\,h, $\approx 82.94$\,GB logical raw \code{.dat}, 500~units, 10M~spikes), and Scale~NP2 (384/768~ch, 30\,kHz, 3.5\,h, 1,500~units, 40M~spikes). Crucially, memory profiling samples Linux \code{/proc/<pid>/smaps\_rollup} at 50\,Hz to report anonymous private-dirty heap separately from clean memory-mapped file pages, and save benchmarks compare \sorrel{}'s native \code{fsync}-backed \code{save\_export} against \phytwo{} with explicit \code{os.fsync} parity (\code{save\_export\_fsync\_parity}). Across these scales (\cref{tab:sysbench}, \cref{fig:sysbench}A--B,D):
+\begin{itemize}
+  \item \textbf{Startup and tetrode cutting:} On Scale~T, \sorrel{} opens \phytwo{} directories in \TOneScaleTSorrelColdMs{} (cold) and \TOneScaleTSorrelWarmMs{} (warm) versus \TOneScaleTPhyColdMs{} for \phytwo{} and \TOneScaleTSIColdMs{} for \spikeinterface{}; on Neuralynx \code{.ntt} tetrodes, \sorrel{} loads in \TOneScaleTNttSorrelColdMs{} (cold) / \TOneScaleTNttSorrelWarmMs{} (warm) and executes lasso cuts in \TOneScaleTNttSorrelLassoMs{}, compared against \TOneScaleTMclustColdMs{} for MATLAB \mclust{}. At NP1 and NP2 scales, \sorrel{} cold/warm open latencies are \TOneNpOneSorrelColdMs{} / \TOneNpOneSorrelWarmMs{} (NP1) and \TOneNpTwoSorrelColdMs{} / \TOneNpTwoSorrelWarmMs{} (NP2), versus \TOneNpOnePhyColdMs{} / \TOneNpTwoPhyColdMs{} for \phytwo{} and \TOneNpOneSIColdMs{} / \TOneNpTwoSIColdMs{} for \spikeinterface{}.
+  \item \textbf{Separated heap versus \code{mmap} memory:} At NP1 and NP2, \sorrel{}'s peak anonymous private-dirty heap is \TOneNpOneSorrelHeapKib{} and \TOneNpTwoSorrelHeapKib{} (with clean file-backed \code{mmap} residency of \TOneNpOneSorrelMmapKib{} and \TOneNpTwoSorrelMmapKib{}), compared with \TOneNpOnePhyHeapKib{} / \TOneNpTwoPhyHeapKib{} for \phytwo{} and \TOneNpOneSIHeapKib{} / \TOneNpTwoSIHeapKib{} for \spikeinterface{}.
+  \item \textbf{Interactive switching, durable edits, QC throughput, and GPU frames:} Random cluster-switch p95 latency is \TOneNpOneSorrelSwitchPNinetyFiveMs{} (NP1) and \TOneNpTwoSorrelSwitchPNinetyFiveMs{} (NP2) for \sorrel{} versus \TOneNpOnePhySwitchPNinetyFiveMs{} and \TOneNpTwoPhySwitchPNinetyFiveMs{} for \phytwo{}. On NP1, durable journaled merge, split, undo, and \code{fsync}-backed save complete in medians of \TOneNpOneSorrelMergeMs{}, \TOneNpOneSorrelSplitMs{}, \TOneNpOneSorrelUndoMs{}, and \TOneNpOneSorrelSaveFsyncMs{} (versus \TOneNpOnePhySaveFsyncMs{} for \phytwo{} with \code{fsync} parity). Full quality-metric table computation sustains \TOneNpOneSorrelQcUps{} (NP1) and \TOneNpTwoSorrelQcUps{} (NP2) units/s versus \TOneNpOneSIQcUps{} and \TOneNpTwoSIQcUps{} units/s in \spikeinterface{}. Instrumented end-to-end UI frame profiling (\code{crates/sorrel-ui/src/profile.rs}) measures NP1 total frame p50/p99 of \TOneNpOneFramePFiftyUs{} / \TOneNpOneFramePNinetyNineUs{} (NP2 p99: \TOneNpTwoFramePNinetyNineUs{}), lasso hit-test p95 of \TOneNpOneLassoPNinetyFiveUs{}, and trace filter-and-draw p95 of \TOneNpOneTraceGpuPNinetyFiveUs{} on \wgpu{} versus \TOneNpOneTraceCpuPNinetyFiveUs{} on CPU fallback.
+\end{itemize}
+
+\begin{venuetable}[t!]
+  \centering
+  \caption{\textbf{Multi-scale systems efficiency, separated heap/\code{mmap} memory, and throughput across \sorrel{}, \phytwo{}, \spikeinterface{}, and \mclust{}.} All values are auto-populated from full-scale \code{sysbench\_receipt.json} (\code{sorrel.sysbench/v1}) and \code{frame\_profile\_*.json} via \code{resolve\_metrics.py}.}
+  \label{tab:sysbench}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{l l L L L L}
+    \toprule
+    \textbf{Scale} & \textbf{Metric} & \textbf{\sorrel{}} & \textbf{\phytwo{}} & \textbf{\spikeinterface{}} & \textbf{\mclust{}} \\
+    \midrule
+    \textbf{Scale T} & Cold / warm open & \TOneScaleTSorrelColdMs{} / \TOneScaleTSorrelWarmMs{} & \TOneScaleTPhyColdMs{} & \TOneScaleTSIColdMs{} & --- \\
+    (4 ch, 750k spk) & \code{.ntt} load / lasso & \TOneScaleTNttSorrelColdMs{} / \TOneScaleTNttSorrelLassoMs{} & --- & --- & \TOneScaleTMclustColdMs{} \\
+    \midrule
+    \textbf{Scale NP1} & Cold / warm open & \TOneNpOneSorrelColdMs{} / \TOneNpOneSorrelWarmMs{} & \TOneNpOnePhyColdMs{} & \TOneNpOneSIColdMs{} & --- \\
+    (384 ch, 10M spk, & Private dirty heap & \TOneNpOneSorrelHeapKib{} & \TOneNpOnePhyHeapKib{} & \TOneNpOneSIHeapKib{} & --- \\
+    500 units) & Clean file-mmap & \TOneNpOneSorrelMmapKib{} & --- & --- & --- \\
+    & Random switch p95 & \TOneNpOneSorrelSwitchPNinetyFiveMs{} & \TOneNpOnePhySwitchPNinetyFiveMs{} & --- & --- \\
+    & \code{fsync} save & \TOneNpOneSorrelSaveFsyncMs{} & \TOneNpOnePhySaveFsyncMs{} & --- & --- \\
+    & QC table (units/s) & \TOneNpOneSorrelQcUps{} & --- & \TOneNpOneSIQcUps{} & --- \\
+    \midrule
+    \textbf{Scale NP2} & Cold / warm open & \TOneNpTwoSorrelColdMs{} / \TOneNpTwoSorrelWarmMs{} & \TOneNpTwoPhyColdMs{} & \TOneNpTwoSIColdMs{} & --- \\
+    (384/768 ch, 40M spk, & Private dirty heap & \TOneNpTwoSorrelHeapKib{} & \TOneNpTwoPhyHeapKib{} & \TOneNpTwoSIHeapKib{} & --- \\
+    1,500 units) & Clean file-mmap & \TOneNpTwoSorrelMmapKib{} & --- & --- & --- \\
+    & Random switch p95 & \TOneNpTwoSorrelSwitchPNinetyFiveMs{} & \TOneNpTwoPhySwitchPNinetyFiveMs{} & --- & --- \\
+    & QC table (units/s) & \TOneNpTwoSorrelQcUps{} & --- & \TOneNpTwoSIQcUps{} & --- \\
+    \bottomrule
+  \end{tabularx}
+\end{venuetable}
+
+\paragraph{Verified numeric metric parity against \spikeinterface{} and \bombcell{}.}
+To verify that re-implementing quality metrics in Rust introduces no scientific drift, \code{scripts/\allowbreak parity/\allowbreak generate\_\allowbreak si\_\allowbreak golden.py} generates eight checked-in adversarial synthetic unit profiles (\code{clean\_sua}, \code{contaminated\_mua}, \code{drifting}, \code{bursty}, \code{discontinuous}, \code{duplicates}, \code{twins}, and \code{tiny}; stored under \code{crates/\allowbreak sorrel-compute/\allowbreak tests/\allowbreak fixtures/\allowbreak si\_golden/\allowbreak parity\_report.json}) evaluated with pinned \spikeinterface{}~0.106.1, \bombcell{}~0.94, \code{diptest}~0.12.0, SciPy~1.18.1, and scikit-learn~1.10.0. Running \code{cargo test -p sorrel-compute --test si\_metric\_parity} verifies all \verifiedreceipt{11/11} offline parity tests (the eight golden profiles plus three edge-case suites covering deficient covariances, silent/coincident trains, and independent segment boundaries)---spanning Hill linear and quadratic contamination, Llobet fixed-window contamination under both \spikeinterface{} and \bombcell{} pair conventions, IBL and censored sliding-RP sweeps, presence ratio, firing-rate range, $\mathrm{CV}_2$, extremum and peak-to-peak SNR, Gaussian-smoothed amplitude cutoff, Hartigan's dip, Sarle's bias-corrected bimodality coefficient, Mahalanobis Isolation Distance and L-ratio, LDA $d'$, and nearest-neighbor hit/miss rates---within scalar relative tolerance $\mathrm{rtol} \le 10^{-5}$, and verifies Poisson and Binomial fixed-window Bayesian contamination posteriors (mean and shortest 95\% HPD credible interval over 2,000 trapezoids versus 200,000 SciPy trapezoids) within $\mathrm{atol} \le 5 \times 10^{-4}$. Importantly, the \code{discontinuous} test verifies that multi-segment boundaries are never silently collapsed into spurious refractory violations.

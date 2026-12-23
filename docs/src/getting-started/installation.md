@@ -129,9 +129,10 @@ to the CPU on its own when a backend rejects the compute kernels.
 
 ## With Cargo
 
-Sorrel 0.6.0 enables both `phy-export` and `hdf5` by default when built with
-Cargo. It reads NWB and MATLAB v7.3 `rez.mat` and bundles HDF5 at build time.
-Use a C compiler and CMake 3.26 or newer; no system HDF5 library is needed.
+Sorrel 0.6.0 enables `phy-export`, `hdf5`, `zarr`, and `dandi` by default when
+built with Cargo. It reads NWB (HDF5/Zarr), DANDI remote assets, and MATLAB
+v7.3 `rez.mat`, and bundles HDF5 at build time. Use a C compiler and CMake 3.26
+or newer; no system HDF5 library is needed.
 
 ```bash
 cargo build --release -p sorrel

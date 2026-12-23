@@ -1,0 +1,86 @@
+% !TEX root = ../main.tex
+\section{Results: Provenance Journal and Auditable Human--AI Co-Curation}
+\label{sec:results_mcp}
+
+\subsection{Branching v3 MessagePack journal DAG with XXH3 node-chain hashing}
+\label{sec:journal_dag}
+
+In \sorrel{}, curation durability takes precedence over in-memory convenience on disk-backed sessions. Every mutation across the GUI, headless CLI, \mcp{} agents, Python scripts, and remote collaborators flows through a closed \code{CurationCommand} enum (\code{Relabel}, \code{Merge}, \code{Split}, \code{Note}, \code{Tag}, \code{AddSpikes}, \code{Batch}, \code{Undo}, \code{Redo}; plus generative bundle commands, which stage in memory until an explicit bundle save to \code{curation\_journal.jsonl}) mediated by \code{SessionHost::apply}. On disk-backed v3 journals, state transitions obey a strict two-phase protocol (\cref{fig:architecture}): first, a length-prefixed MessagePack record (\code{rmp-serde}) is appended and \code{fsync}ed to the journal file (32-byte header starting with magic \code{SORREL\textbackslash0\textbackslash x03}, format version~3, and an XXH3-64 baseline digest of the initial sort); second, and only if the durable write succeeds, the in-memory \code{ClusterIndex} and derived-cache invalidation log advance. If a crash intervenes between the two steps, reopening replays the journal from the immutable baseline (\code{sorrel\_original/} for \phytwo{} directories, or untouched \code{.ntt}/\nwb{} sources) and reconstructs the exact session state.
+
+Unlike flat append-only text logs such as \code{phy.log}, the v3 journal stores a rooted directed acyclic tree of three record variants: \code{Node\{id, parent, actor, ts\_ms, cmd\}}, \code{Head\{node\}}, and \code{Seal\{node, artifacts\}}. Executing \code{Undo} moves the checked-out \code{Head} pointer to \code{parent}; issuing a new edit after an undo forks a sibling branch under that parent rather than overwriting the undone history. Clicking any historical node in the GUI History pane computes the lowest common ancestor, undoes to the fork point, and replays down to the target node, recording the navigation as a durable \code{Head} move. Each \code{Record::Node} chains its parent node's key (starting from the baseline hash at root) with its encoded MessagePack payload using the fast non-cryptographic XXH3-64 hash:
+\begin{equation}
+  h_t = \mathrm{XXH3}_{64}\!\bigl(h_{\mathrm{parent}(t)} \;\|\; \mathrm{MsgPack}(\mathrm{Node}_t)\bigr),
+  \label{eq:chain_hash}
+\end{equation}
+while \code{Head} and \code{Seal} records are appended unchained and validated against the active node head alongside a whole-journal XXH3-64 digest (\code{crates/sorrel-data/src/telemetry.rs}). Cryptographic BLAKE3 hashes are reserved for \code{spike\_basis} handle verification and remote file integrity checks. Every \code{Node} explicitly records its \code{Actor} (local human user, named \mcp{} client under \directpolicy{}, statistical proposer, or remote peer) and UTC millisecond timestamp, enabling read-only telemetry audits via \code{sorrel audit} that export reproducible timing, branch counts, and actor-attributed command breakdowns in JSON, Markdown, or \LaTeX{}.
+
+\subsection{Decision-lossless \cmdbrief{}, closed-grammar \cmdprobe{}, and \proposeonly{} human gate}
+\label{sec:mcp_protocol}
+
+Connecting general-purpose large language models (LLMs) directly to raw electrophysiology directories creates three failure modes: context exhaustion from verbose per-unit JSON payloads, hallucinated or unverified code execution, and unreviewed mutation of scientific datasets. \sorrel{}'s \code{sorrel mcp} server (JSON-RPC~2.0 over stdio, authenticating via mode-\code{0600} local runtime tokens) addresses all three through a constrained four-stage co-curation protocol (\cref{fig:mcp_protocol}).
+
+\begin{venuefigure}[t!]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/fig3_mcp_protocol}}
+  \caption{\textbf{Human--AI co-curation protocol in \sorrel{} (\cmdbrief{}, \cmdprobe{}, staleness handles, and \proposeonly{} human gate).}
+  \textbf{(1)}~Progressive \cmdbrief{} encodes the live session into an L0 header (population quantiles, flag legend, and population mode $\Mode$), L1 flagged ledger with run-length-encoded clean units, L2 single-row cards with threshold-preserving quantisation $\Quant{x}$, MDL mode-delta flags $\Delta(f,\Mode)$, and 5-symbol SAX shape strings, and L3 relation handles (\code{m<k>}, \code{s<C>.<k>}), achieving a verified $\approx 44\times$ byte reduction (1.5\,MB $\to$ 34\,KB on 110 units).
+  \textbf{(2)}~Read-only closed-grammar \cmdprobe{} tests specific biophysical hypotheses (\code{acg}, \code{ccg}, \code{compare}, \code{waveform}, \code{window}, \code{epochs}, \code{split}, \code{eval}, and deterministic 640$\times$480 \code{plot}) without arbitrary code execution or exposing raw spike indices.
+  \textbf{(3--6)}~Agent \cmddecide{} batches undergo up-front validation and BLAKE3 \code{spike\_basis} staleness checks before queuing individual proposals sequentially into append-only \code{.sorrel/proposals.jsonl} under \proposeonly{} policy (or committing one atomic \code{Batch} under \directpolicy{}). Human acceptance in the GUI commits the edit as \code{Actor::Human} stamped with \code{src:agent} and \code{LLM:<client>} split provenance, whereas rejection logs \code{notmerge:<id>}/\code{notsplit} tags.}
+  \label{fig:mcp_protocol}
+\end{venuefigure}
+
+\paragraph{Progressive decision-lossless \cmdbrief{} and Proposition~1.}
+The \cmdbrief{} tool serializes the current session as a deterministic pure function of sorted cluster identifiers across four progressive levels: L0 emits a single session header containing recording metadata, population quantiles (p10/p50/p90), the legend of 16 metric flags plus 4 structural/review flags, and the population mode vector $\Mode$; L1 prints a compact ledger of units with any active flag or composite quality below $q_{\mathrm{clean}} = 0.7$, run-length encoding all remaining clean units as \code{clean(N)}; L2 emits single-row tabular cards carrying quantised metrics, mode-delta flags, 12-bin log-lag auto-correlogram (ACG) Symbolic Aggregate approXimation (SAX) strings \citep{lin2007sax} over edges $0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 30, 40, 50$\,ms, and 10-bin temporal amplitude SAX strings (alphabet \code{a..e}); and L3 lists merge components (\code{m<k>}) and split handles (\code{s<C>.<k>}) with counterfactual evaluations. On a verified 110-unit sort (\code{CHANGELOG.md}, v0.3.0), the full \cmdbrief{} requires \verifiedreceipt{34\,KB} compared with \verifiedreceipt{1.5\,MB} for legacy per-unit JSON tools---an approximately \verifiedreceipt{44$\times$} reduction in payload size (\suppref{Figure~S1A}).
+
+This compression preserves all rule and flag decisions over non-overflowing inputs:
+
+\begin{proposition}[Threshold-Preserving Decision-Lossless Quantisation and MDL Mode-Delta Coding --- Summary]
+\label{prop:brief_main}
+Let $x^{(u)} \in (\R \cup \{\NaN\})^d$ be the metric vector of unit $u \in \{1,\dots,U\}$, and let $\Rules = \{r_1,\dots,r_K\}$ be a finite set of axis-aligned predicates $x_j \bowtie \tau$ or $|x_j| \bowtie \tau$ ($\bowtie \in \{<,\le,>,\ge\}$) with per-coordinate effective threshold set $\Thresh{j}$ (augmenting $|\cdot|$ tests with $\pm\tau$). Define the coordinatewise quantiser $\QuantCoord{j}{\cdot}$ to select the coarsest finite-valued precision $p^*$ in a nested decimal or dyadic grid hierarchy $\{\Grid{p}\}$ (with exact fallback) such that $\sgn(\rho_{p^*}(x_j)-\tau) = \sgn(x_j-\tau)$ for all $\tau \in \Thresh{j}$ (sufficiently ensured whenever $x_j \notin \Thresh{j}$ and the closed quantisation cell does not straddle $\Thresh{j}$), and $\QuantCoord{j}{\NaN}=\NaN$. Then:
+\begin{enumerate}
+  \item \textbf{Decision invariance:} $\forall u \in \{1,\dots,U\}$ and $\forall r \in \Rules$, $r(\Quant{x^{(u)}}) = r(x^{(u)})$.
+  \item \textbf{Two-part MDL optimality and token complexity:} Let $f(u) \in \{0,1\}^K$ be unit $u$'s binary flag vector with firing counts $c_k = \sum_{u=1}^U f_k(u)$. The majority-threshold mode $\Mode_k = \ind{2 c_k > U}$ minimizes the two-part flag symbol length $\Hamm{m} + \sum_{u=1}^U \Hamm{f(u) \oplus m}$ over all $m \in \{0,1\}^K$ (uniquely except at $2 c_k = U + 1$ for odd $U$, where $m_k \in \{0,1\}$ tie). With header-once metadata of cost $\Theta(d+K)$, the non-sentinel flag-delta representation requires $O\!\bigl(d + K + \sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\bigr)$ tokens (or at most $O\!\bigl(d + K + U + \sum_{u=1}^U \Hamm{f(u) \oplus \Mode}\bigr)$ including explicit \code{=} sentinels on full cards), with distribution-free expected delta count bounded by $U \sum_{k=1}^K \min(p_k, 1 - p_k) \le UK/2$---strictly below naive dense $\Theta(UK)$ serialization whenever flag prevalence is skewed ($\frac{1}{K}\sum_k \min(p_k, 1-p_k) \ll 1$), while balanced $p_k = 1/2$ columns attain $UK/2$.
+\end{enumerate}
+\end{proposition}
+
+\noindent The formal definitions, unrestricted precision upper bound, IEEE-754 \code{f32} non-overflowing corollary (including the explicit \code{f32::MAX} rounding-to-infinity remark), and complete proof of \cref{prop:brief_main} are presented in \suppref{Note~S1}.
+
+\paragraph{Closed-grammar \cmdprobe{}, staleness handles, and \proposeonly{} human gate.}
+Whenever \cmdbrief{} flags an ambiguous unit or candidate relation, the agent invokes \cmdprobe{} with up to 20 read-only queries per call drawn from a fixed grammar (\code{acg}, \code{ccg}, \code{compare}, \code{waveform} reading at most 128 jittered raw snippets across up to 8 channels, \code{window}, \code{epochs}, \code{split by=amp|\allowbreak time|\allowbreak pc|\allowbreak kmeans|\allowbreak core|\allowbreak robust|\allowbreak axis}, and \code{eval}), plus optional multimodal \code{plot}, \code{plot-split}, and \code{plot-merge} commands (\code{crates/sorrel-data/src/probe\_plot.rs}) that deterministically rasterize 640$\times$480 indexed PNG plots with zero system-font or random-sampling variance. Every candidate split or merge handle (\code{s<C>.<k>}, \code{m<k>}) encapsulates a BLAKE3 \code{spike\_basis} digest of its constituent clusters' global spike indices; if any intervening edit alters cluster membership, the handle is refused as stale before execution, and raw spike indices are never exposed to the agent.
+
+Agent decisions enter via \cmddecide{}, which validates every item up front (requiring disjoint cluster targets, fresh handles, confidence, and at most three reason codes) before mutating or queueing anything. Under \code{AgentPolicy::Direct}, the validated items commit atomically as a single undoable \code{Batch} node attributed to \code{Actor::Agent}. Under \code{AgentPolicy::ProposeOnly}, edit commands never mutate the journal directly; instead, \cmddecide{} queues each validated item sequentially into append-only \code{.sorrel/proposals.jsonl} (\code{pending}, \code{accepted}, \code{rejected}, \code{superseded}; stopping and reporting progress if an I/O error interrupts queueing). A human curator reviews staged proposals in the GUI alongside full biophysical evidence: accepting commits the edit as \code{Actor::Human} (recording human approval authority in the journal) while stamping \code{src:agent} provenance tags and preserving \code{LLM:<client>} as the split method, whereas rejecting records \code{outcome="rejected"} and writes explicit \code{notmerge:<other>} or \code{notsplit} tags into the journal so neither humans nor subsequent agent runs silently repeat a rejected action.
+
+\subsection{Ablations and 3-regime benchmark against \bombcell{} and \unitrefine{}}
+\label{sec:mcp_benchmarks}
+
+To isolate the contributions of compact representation, deterministic visual probing, and model choice---and to benchmark \sorrel{}'s curation arms against standalone automated classifiers \bombcell{} \citep{fabre2023bombcell} and \unitrefine{} \citep{jain2025unitrefine}---our unified evaluation harness (\code{bench/regimes/run\_regimes.py} embedding \code{bench/ablations/run\_ablations.py}, emitting \code{regime\_eval\_summary.json}) evaluates three factorized ablations and three complementary curation regimes (\cref{tab:llm_bench}, \suppref{Table~S4}, \suppref{Figure~S1B}):
+
+\begin{itemize}
+  \item \textbf{Encoding ablation:} Comparing unquantised \code{raw\_json} (\TTwoRawJsonTokens{} mean input tokens, curation F1 \TTwoRawJsonFOne{}), flat \code{text\_table} (\TTwoTextTableTokens{} tokens, F1 \TTwoTextTableFOne{}), and \sorrel{} \code{brief\_mdl\_sax} (\TTwoBriefTokens{} tokens, compression ratio \TTwoBriefCompressionRatio{}$\times$, curation F1 \TTwoBriefFOne{}, audited across all \code{FLAGS} predicates with \TTwoBriefPredicateFlips{} predicate flips).
+  \item \textbf{Modality and local open-weight model ablations:} Comparing \code{text\_only} \cmdbrief{} (curation F1 \TTwoVisionTextOnlyFOne{}) against \code{multimodal\_png\_probe} deterministic 640$\times$480 plots (curation F1 \TTwoVisionPngProbeFOne{}, adding \TTwoVisionMeanTokens{} mean vision tokens). Replacing frontier cloud models (curation F1 \TTwoCloudModelFOne{}) with an offline local open-weight model (\TTwoLocalModelName{}, \$0 API cost, strict loopback privacy guard) yields curation F1 \TTwoLocalModelFOne{} at mean wall latency \TTwoLocalModelWallS{}\,s.
+  \item \textbf{Three-regime comparative benchmark:}
+    (i)~\emph{Regime~1: Biophysical 384-channel \mearec{} and hybrid-injected Neuropixels ground truth} \citep{buccino2021mearec}: SUA discovery F1 ($\ge 0.8$ spike overlap) reaches \TTwoRegOneBombcellFOne{} (\bombcell{}), \TTwoRegOneUnitRefineFOne{} (\unitrefine{}), \TTwoRegOneBcUrFOne{} (\bombcell{}+\unitrefine{}), \TTwoRegOneAutoFOne{} (\sorrel{} \code{auto}), \TTwoRegOneMcpFOne{} (\sorrel{} \mcp{}, macro spike F1 \TTwoRegOneMcpSpikeFOne{}, false-merge rate \TTwoRegOneMcpFalseMerge{}), and \TTwoRegOneMcpRecFOne{} (\sorrel{} \mcp{}+\cmdrehome{}+\cmdrerun{}, macro spike F1 \TTwoRegOneRecSpikeFOne{}, false-merge rate \TTwoRegOneRecFalseMerge{});
+    (ii)~\emph{Regime~2: Multi-rater silicon probes / Neuropixels~1.0 and~2.0} \citep{siegle2021allen,ibl2022spikesorting} anchored against the human pairwise inter-rater ceiling ($\kappa = \text{\TTwoRegTwoHumanKappa}$): Cohen's $\kappa$ versus individual human raters is \TTwoRegTwoBombcellKappa{} (\bombcell{}), \TTwoRegTwoUnitRefineKappa{} (\unitrefine{}), \TTwoRegTwoBcUrKappa{} (\bombcell{}+\unitrefine{}), \TTwoRegTwoAutoKappa{} (\sorrel{} \code{auto}), \TTwoRegTwoMcpKappa{} (\sorrel{} \mcp{}), and \TTwoRegTwoMcpRecKappa{} (\sorrel{} \mcp{}+\cmdrehome{}+\cmdrerun{}); and
+    (iii)~\emph{Regime~3: Legacy tetrode geometric ceiling and \cmdrehome{}+\cmdrerun{} recovery} (\cref{sec:active_recovery}): SUA discovery F1 ($\ge 0.8$) reaches \TSixRegThreeBombcellFOne{} (\bombcell{}), \TSixRegThreeAutoFOne{} (\sorrel{} \code{auto}), \TSixRegThreeMcpFOne{} (\sorrel{} \mcp{}), and \TSixRegThreeMcpRecFOne{} (\sorrel{} \mcp{}+\cmdrehome{}+\cmdrerun{}, false-merge rate \TSixRegThreeMcpRecFalseMerge{}).
+\end{itemize}
+
+\begin{venuetable}[t!]
+  \centering
+  \caption{\textbf{Three-regime comparative curation benchmark across \bombcell{}, \unitrefine{}, and \sorrel{} arms (Threads~2 and~6).} Values bind directly to \code{regime\_eval\_summary.json} (\code{bench/regimes/run\_regimes.py}). Standalone \bombcell{} and \unitrefine{} perform unit-level labeling without structural merges, splits, or local reruns.}
+  \label{tab:llm_bench}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{l L L L L}
+    \toprule
+    \textbf{Arm / Method} & \textbf{Regime~1: GT SUA F1 ($\ge 0.8$)} & \textbf{Regime~1: Spike F1 / FM} & \textbf{Regime~2: NP $\kappa$ vs.\ Humans} & \textbf{Regime~3: Tetrode SUA F1} \\
+    \midrule
+    Human pairwise ceiling & --- & --- & \TTwoRegTwoHumanKappa{} & --- \\
+    \bombcell{} \citep{fabre2023bombcell} & \TTwoRegOneBombcellFOne{} & --- & \TTwoRegTwoBombcellKappa{} & \TSixRegThreeBombcellFOne{} \\
+    \unitrefine{} \citep{jain2025unitrefine} & \TTwoRegOneUnitRefineFOne{} & --- & \TTwoRegTwoUnitRefineKappa{} & --- \\
+    \bombcell{} + \unitrefine{} & \TTwoRegOneBcUrFOne{} & --- & \TTwoRegTwoBcUrKappa{} & --- \\
+    \sorrel{} \code{auto} & \TTwoRegOneAutoFOne{} & --- & \TTwoRegTwoAutoKappa{} & \TSixRegThreeAutoFOne{} \\
+    \sorrel{} \mcp{} (\cmdbrief{}+\cmdprobe{}) & \TTwoRegOneMcpFOne{} & \TTwoRegOneMcpSpikeFOne{} / \TTwoRegOneMcpFalseMerge{} & \TTwoRegTwoMcpKappa{} & \TSixRegThreeMcpFOne{} \\
+    \sorrel{} \mcp{} + \cmdrehome{} + \cmdrerun{} & \TTwoRegOneMcpRecFOne{} & \TTwoRegOneRecSpikeFOne{} / \TTwoRegOneRecFalseMerge{} & \TTwoRegTwoMcpRecKappa{} & \TSixRegThreeMcpRecFOne{} \\
+    \bottomrule
+  \end{tabularx}
+\end{venuetable}
